@@ -317,6 +317,9 @@ function openPlaceModal(space, loc, ekey, afterKey) {
     if (!un.length) return toast("Everything here is already placed.");
     const lab = e => e.name ? `${e.name} (drawer, ${plural(e.items.length, "item")})` : `${assetLabel(e.items[0])} · ${subKeyOf(e.items[0])}`;
     const posOpts = [`<option value="0">At the top</option>`].concat(placed.map((e, i) => `<option value="${i + 1}" ${e.key === afterKey ? "selected" : ""}>After ${e.pos} · ${esc(e.label)}</option>`));
+    // v5.19: a loose asset can also go straight into a drawer that already exists here (placed or not).
+    const drawers = canEditCol("drawer") ? entitiesFor(space, loc).filter(e => e.name) : [];
+    if (drawers.length) posOpts.push(`<optgroup label="Or put it inside a drawer" id="pl-dr">${drawers.map(e => `<option value="in:${esc(e.name)}">Inside ${esc(e.name)} (${plural(e.items.length, "item")})</option>`).join("")}</optgroup>`);
     showModal({ title: "Place in rack", size: "sm", body: `
         <form id="pl-form" class="form-stack" novalidate>
             <div class="field"><label for="pl-asset">Asset or drawer</label><select id="pl-asset">${un.map(e => `<option value="${esc(e.key)}" ${e.key === ekey ? "selected" : ""}>${esc(lab(e))}</option>`).join("")}</select></div>
@@ -324,11 +327,21 @@ function openPlaceModal(space, loc, ekey, afterKey) {
             <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="submit" class="btn btn-primary">Place</button></div>
         </form>`,
         onMount(root) {
-            const pos = root.querySelector("#pl-pos");
+            const pos = root.querySelector("#pl-pos"), pick = root.querySelector("#pl-asset"), grp = root.querySelector("#pl-dr");
             if (!afterKey) pos.value = String(placed.length);   // default: bottom
+            // Drawers hold loose assets only, not other drawers.
+            const syncDr = () => { if (!grp) return; const dr = pick.value.startsWith("D:"); grp.disabled = dr; if (dr && pos.value.startsWith("in:")) pos.value = String(placed.length); };
+            pick.addEventListener("change", syncDr); syncDr();
             root.querySelector("#pl-form").addEventListener("submit", e => {
                 e.preventDefault();
-                const key = root.querySelector("#pl-asset").value, idx = Number(pos.value);
+                const key = root.querySelector("#pl-asset").value;
+                if (pos.value.startsWith("in:")) {
+                    const ent = un.find(x => x.key === key);
+                    closeDynModal();
+                    if (ent && !ent.name) setDrawer(ent.items, pos.value.slice(3));
+                    return;
+                }
+                const idx = Number(pos.value);
                 closeDynModal();
                 rackMoveEnt(space, loc, key, idx);   // "after N" means index N (0 = top)
             });

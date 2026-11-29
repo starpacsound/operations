@@ -540,6 +540,23 @@ function registerComboSources() {
             ...other.map(([k, v]) => ({ value: k, sub: [...v.spaces].filter(Boolean).join(", "), group: inSpace.length ? "Other locations" : "" }))
         ];
     });
+    // v5.19: drawers already named. Ones in the same space + location come first, then drawers in other racks.
+    Combo.register("drawer", inp => {
+        const val = id => { const el = id && $(id); return el ? lc(el.value).trim() : ""; };
+        const sp = val(inp.dataset.comboSpace), lo = val(inp.dataset.comboLoc);
+        const here = new Map(), other = new Map();
+        inventory.forEach(a => {
+            const d = dv(a.drawer).trim(); if (!d) return;
+            const same = (!sp || lc(dv(a.itemSpace)) === sp) && (!lo || lc(dv(a.itemLocation)) === lo);
+            const m = same ? here : other, k = same ? lc(d) : lc(d) + "|" + lc(dv(a.itemLocation));
+            const e = m.get(k) || { name: d, n: 0, loc: dv(a.itemLocation) }; e.n++; m.set(k, e);
+        });
+        const byName = (x, y) => x.name.localeCompare(y.name, undefined, { numeric: true });
+        return [
+            ...[...here.values()].sort(byName).map(e => ({ value: e.name, sub: plural(e.n, "item"), group: lo ? "In this rack" : "" })),
+            ...[...other.values()].sort(byName).map(e => ({ value: e.name, sub: [e.loc, plural(e.n, "item")].filter(Boolean).join(" · "), group: here.size ? "Other racks" : "" }))
+        ];
+    });
     Combo.register("borrower", () => uniq([...loans.map(l => l.borrowerName), ...loans.map(l => l.requestedByName), ...users.filter(u => u.status === "active").map(u => u.displayName)]).sort());
     Combo.register("vendor", () => uniq([...tickets.map(t => t.vendor),
         ...logs.map(l => (String(l.note || "").match(/Vendor: ([^·]+)/) || [])[1]).map(v => v && v.trim())]).sort());

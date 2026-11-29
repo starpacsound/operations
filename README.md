@@ -18,6 +18,7 @@ Try it with no setup: open `public/index.html?demo` (offline sample data, quick 
 - **Designation** (optional text on every asset, e.g. "BD 19", "Room A2"): in the add / edit form, the catalogue, Rack Layout list, search, CSV import / export (new last columns) and the Sheet backup.
 - **Drawer** (optional text, e.g. "Drawer 1"): assets in the same rack with the same Drawer name show as ONE block in the Rack picture. The block has one position (all its items share it), moves with the arrows / drag / Place, and opens to list its items. Racks without drawer names look exactly as before.
 - In Rack Layout with Edit on, tick rows and press **Move to drawer…** (or Take out of drawer). Needs the right to edit the Drawer column.
+- v5.19.1: the **Place in rack** window can also put a loose asset straight into a drawer that already exists, and the **Drawer** box in the asset form is a dropdown of drawers already used (this rack first, then other racks); new names can still be typed.
 - New columns are in the Access settings. Admins see them at once; for existing Co-Admins / Members tick Designation and Drawer under their column access (View all / Edit all do it in one click).
 - New Sheet columns: after `'rackPos'` add `'designation', 'drawer'` in the two column lists in Code.gs, then Full backup. No rules change.
 - No new reads: both fields live on the asset record, and nothing new is listened to. Writes happen only for assets that actually change.
