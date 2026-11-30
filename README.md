@@ -14,6 +14,9 @@ Try it with no setup: open `public/index.html?demo` (offline sample data, quick 
 
 ---
 
+## What's new in v5.22 - bulk move to a drawer
+- Rack Layout (Edit on): every list table has a **select all** box in its header, and the rack picture's **Unplaced** list has tick boxes and a **Select all**. Tick what you want, press **Move to drawer…**, type the drawer name: all of them move at once (one save per asset, no extra reads).
+
 ## What's new in v5.21 - no more zooming in on phone / iPad
 - iPhone and iPad Safari zoom the page in when a text box with text under 16px is tapped, and often stay zoomed. On touch screens every text box and dropdown is now 16px, and text-size auto-adjust / double-tap zoom are off. Pinch-zoom still works. Laptops are unchanged.
 

@@ -831,6 +831,7 @@ input[data-combo]:not([readonly]):not(:disabled) { background-image: linear-grad
 
 /* v5.19 drawers + designation */
 .leaf-sel { width: 2rem; text-align: center; }
+.rack-u > .rack-sel { flex: 0 0 auto; margin-right: .2rem; }
 .rack-selbar { display: inline-flex; align-items: center; gap: .4rem; flex-wrap: wrap; margin-left: auto; font-size: var(--fs-sm); }
 .rack-selbar.hidden { display: none; }
 .rack-u { flex-wrap: wrap; }

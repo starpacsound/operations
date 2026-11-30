@@ -130,7 +130,7 @@ function renderTree(mode) {
         const posCell = isCheck ? "" : selCell(a) + posCellHtml(a);
         return `<tr class="${done && isCheck ? "is-checked" : ""}">${posCell}${checkCell}${cells.join("")}${by}${assetActions(a, extra)}</tr>`;
     };
-    const headRow = `<tr>${isCheck ? `<th class="leaf-check">✓</th>` : `${canDrawer() ? '<th class="leaf-sel"></th>' : ""}<th class="leaf-pos" title="Position in the rack: 1 is the top">Pos</th>`}${cols.map((c, i) => (i === nameCol ? `<th>Model</th>` : "") + `<th>${esc(c.label)}</th>`).join("")}${nameCol === cols.length ? "<th>Model</th>" : ""}${isCheck ? "<th>Checked</th>" : ""}<th></th></tr>`;
+    const headRow = `<tr>${isCheck ? `<th class="leaf-check">✓</th>` : `${canDrawer() ? '<th class="leaf-sel"><input type="checkbox" class="rack-sel-all" aria-label="Select all rows in this table" title="Select all"></th>' : ""}<th class="leaf-pos" title="Position in the rack: 1 is the top">Pos</th>`}${cols.map((c, i) => (i === nameCol ? `<th>Model</th>` : "") + `<th>${esc(c.label)}</th>`).join("")}${nameCol === cols.length ? "<th>Model</th>" : ""}${isCheck ? "<th>Checked</th>" : ""}<th></th></tr>`;
 
     const locCount = [...tree.values()].reduce((n, m) => n + m.size, 0);
     // Opening a location or category redraws only that location (locHtml), not the whole tree.
@@ -284,14 +284,16 @@ function rackPicHtml(space, loc, shown) {
             ${open ? `<div class="u-items">${e.items.map(itemLine).join("")}</div>` : ""}
         </div>`;
     };
+    const usel = e => !e.name && canDrawer() ? `<input type="checkbox" class="rack-sel" data-rack-sel="${esc(e.items[0].id)}" ${rackSel.has(e.items[0].id) ? "checked" : ""} aria-label="Select ${esc(assetLabel(e.items[0]))}">` : "";
     const urow = e => `<div class="rack-u is-un ${e.name ? "is-drawer" : ""}" data-ek="${esc(e.key)}" ${drag ? 'draggable="true"' : ""}>
-            <span class="u-pos">-</span><span class="u-main">${mainOf(e)}</span>${condOf(e)}
+            ${usel(e)}<span class="u-pos">-</span><span class="u-main">${mainOf(e)}</span>${condOf(e)}
             ${arr ? `<span class="u-acts"><button type="button" class="btn btn-sm btn-primary" data-rackact="place" data-ek="${esc(e.key)}">Place…</button></span>` : ""}
             ${e.name && drawerOpen.has([space, loc, lc(e.name)].join("|")) ? `<div class="u-items">${e.items.map(itemLine).join("")}</div>` : ""}</div>`;
     return `<div class="rack-pic" data-space="${esc(space)}" data-loc="${esc(loc)}">
         <div class="rack-frame">${placed.length ? placed.map(row).join("") : `<div class="empty-state">Nothing placed yet.${arr ? " Use Place… on an asset below, or Number in order." : ""}</div>`}</div>
         ${unplaced.length ? `<div class="rack-unplaced" data-drop-remove="1"><div class="rack-un-head"><b>Unplaced</b> <span class="muted small">(${unplaced.length})${drag ? " - drag one into the rack above, or drop a rack row here to take it out" : ""}</span>
-            ${arr ? `<button type="button" class="btn btn-sm" data-rackact="number" title="Give every unplaced asset or drawer the next numbers, in name order">Number in order</button>` : ""}</div>
+            ${arr ? `<button type="button" class="btn btn-sm" data-rackact="number" title="Give every unplaced asset or drawer the next numbers, in name order">Number in order</button>` : ""}
+            ${canDrawer() && unplaced.some(e => !e.name) ? `<label class="check-inline"><input type="checkbox" class="rack-sel-all" aria-label="Select all unplaced assets"> Select all</label>${selBarHtml()}` : ""}</div>
             ${unplaced.map(urow).join("")}</div>` : ""}
     </div>`;
 }
@@ -401,6 +403,13 @@ document.addEventListener("click", e => {
 });
 // Typing a number in the Pos column moves the asset (or its drawer) there; blank / 0 takes it out. Ticking a row selects it.
 document.addEventListener("change", e => {
+    const all = e.target.closest && e.target.closest(".rack-sel-all");
+    if (all) {
+        const box = all.closest("table, .rack-unplaced");
+        if (box) box.querySelectorAll(".rack-sel").forEach(c => { c.checked = all.checked; all.checked ? rackSel.add(c.dataset.rackSel) : rackSel.delete(c.dataset.rackSel); });
+        refreshSelBars();
+        return;
+    }
     const sel = e.target.closest && e.target.closest("[data-rack-sel]");
     if (sel) { sel.checked ? rackSel.add(sel.dataset.rackSel) : rackSel.delete(sel.dataset.rackSel); refreshSelBars(); return; }
     const i = e.target.closest && e.target.closest("[data-rack-pos]");
