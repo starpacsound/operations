@@ -14,8 +14,9 @@ Try it with no setup: open `public/index.html?demo` (offline sample data, quick 
 
 ---
 
-## What's new in v5.23 - Software and IP addresses
-- Asset Edit window: optional **Software / firmware** box and an **IP addresses** list (address + what it is for, **+ Add IP** for more). A bad address stops the save; an address already used elsewhere only warns.
+## What's new in v5.23 / v5.24 - Software Version and IP addresses
+- v5.24: rows on the two pages never open an editor by themselves; switch **Edit** on to get a ✎ pencil per row. The box is now called **Software Version** and adds the V for you; Software Version and "what it's for" offer the 10 most recent entries as a list.
+- Asset Edit window: optional **Software Version** box and an **IP addresses** list (address + what it is for, **+ Add IP** for more). A bad address stops the save; an address already used elsewhere only warns.
 - New side-menu pages under Operations: **IP Allocation** (every IP sorted by number, clashes in red, next free addresses per network, Networks button for the IP ranges) and **Software** (current version and the date it last changed).
 - No extra reads: both pages use the assets already loaded; the Networks list is one small record read only when IP Allocation is opened.
 - New columns are ticked per person in People & Access like the others; a new "IP Allocation & Software" row controls the two pages. Rules and Code.gs both need the update.

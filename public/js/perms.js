@@ -28,7 +28,7 @@ const ROW_COLUMNS = [
     // v5.19: the drawer an asset sits in inside a rack (optional).
     { key: "drawer", label: "Drawer", ph: "Drawer" },
     // v5.23: current software / firmware version, and IP addresses (one per line: "192.168.1.20 Control"). Both optional.
-    { key: "software", label: "Software / firmware", ph: "Version" },
+    { key: "software", label: "Software version", ph: "Version" },
     { key: "ips", label: "IP addresses", ph: "IP addresses" }
 ];
 const ALL_FIELDS = [...GROUP_FIELDS, ...ROW_COLUMNS];
@@ -50,8 +50,8 @@ const PERM_MODULES = [
         { key: "view", label: "See the tab" },
         { key: "arrange", label: "Arrange assets in racks (positions)", srv: true, hint: "On for Co-Admins unless you untick it" }
     ] },
-    { key: "net", label: "IP Allocation & Software", features: [
-        { key: "view", label: "See the IP Allocation and Software pages", hint: "Needs the IP / Software columns ticked above to see the values" },
+    { key: "net", label: "IP Allocation & Software Version", features: [
+        { key: "view", label: "See the IP Allocation and Software Version pages", hint: "Needs the IP / Software columns ticked above to see the values" },
         { key: "manage", label: "Edit the Networks list (IP ranges)", srv: true }
     ] },
     { key: "check", label: "Inventory Check", features: [

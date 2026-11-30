@@ -547,6 +547,7 @@ function closeModal() { Combo.close(); $("asset-modal").classList.add("hidden");
 async function saveAsset(e) {
     e.preventDefault();
     const id = $("asset-id").value;
+    if ($("form-software")) $("form-software").value = swNorm($("form-software").value);
     const read = field => $(FORM_IDS[field]).value.trim();
     try {
         if (!id) {
@@ -690,13 +691,13 @@ $("form-model").addEventListener("combo:pick", () => {
 // =====================================================================
 // CSV: export, import
 // =====================================================================
-const CSV_HEADERS = ["Type", "Category", "Brand", "Model", "Description", "Code", "Serial No.", "Asset No.", "Internal Asset No.", "Quantity", "Item Space", "Item Location", "Condition", "Year of Purchase", "Remarks", "Designation", "Drawer", "Software", "IP addresses"];
+const CSV_HEADERS = ["Type", "Category", "Brand", "Model", "Description", "Code", "Serial No.", "Asset No.", "Internal Asset No.", "Quantity", "Item Space", "Item Location", "Condition", "Year of Purchase", "Remarks", "Designation", "Drawer", "Software Version", "IP addresses"];
 const CSV_FIELDS = ["kind", "category", "brand", "model", "description", "code", "serialNo", "assetNo", "internalAssetNo", "qty", "itemSpace", "itemLocation", "condition", "yearOfPurchase", "remarks", "designation", "drawer", "software", "ips"];
 const HEADER_ALIASES = {
     type: "kind", kind: "kind", category: "category", brand: "brand", model: "model", modelname: "model", description: "description",
     code: "code", aev: "code", codeaev: "code", serialno: "serialNo", serial: "serialNo", assetno: "assetNo",
     internalassetno: "internalAssetNo", quantity: "qty", qty: "qty", totalqty: "qty", itemspace: "itemSpace", itemlocation: "itemLocation",
-    condition: "condition", yearofpurchase: "yearOfPurchase", year: "yearOfPurchase", purchaseyear: "yearOfPurchase", remarks: "remarks", designation: "designation", drawer: "drawer", software: "software", softwarefirmware: "software", ipaddresses: "ips", ipaddress: "ips", ips: "ips"
+    condition: "condition", yearofpurchase: "yearOfPurchase", year: "yearOfPurchase", purchaseyear: "yearOfPurchase", remarks: "remarks", designation: "designation", drawer: "drawer", software: "software", softwareversion: "software", softwarefirmware: "software", version: "software", ipaddresses: "ips", ipaddress: "ips", ips: "ips"
 };
 const csvCell = v => `"${String(v === undefined || v === null ? "" : v).replace(/"/g, '""')}"`;
 const csvBlob = text => new Blob(["﻿" + text], { type: "text/csv;charset=utf-8;" });
@@ -759,7 +760,7 @@ function csvRowsToItems(rows) {
             category: rec.category || "Unassigned", brand: rec.brand || (general ? "Generic" : ""), model: rec.model || "Unassigned Model",
             description: rec.description || "", code: rec.code || "", serialNo: rec.serialNo || "", assetNo: rec.assetNo || "",
             internalAssetNo: rec.internalAssetNo || (general ? `${rec.model} · bulk` : ""), itemSpace: rec.itemSpace || "", itemLocation: rec.itemLocation || "",
-            condition: cond, yearOfPurchase: year, remarks: rec.remarks || "-", designation: rec.designation || "", drawer: rec.drawer || "", software: rec.software || "", ips: ipsFromCsv(rec.ips), ...(general ? { qty: qty > 0 ? qty : 1 } : {})
+            condition: cond, yearOfPurchase: year, remarks: rec.remarks || "-", designation: rec.designation || "", drawer: rec.drawer || "", software: swNorm(rec.software), ips: ipsFromCsv(rec.ips), ...(general ? { qty: qty > 0 ? qty : 1 } : {})
         });
     });
     return { items, skipped, fixedCondition };

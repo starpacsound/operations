@@ -149,7 +149,7 @@
                 <div class="nav-group" data-group="operations">
                     <div class="nav-heading">Operations</div>
                     <a href="#ip" class="nav-item" data-view="ip"><span class="ni">⌗</span>IP Allocation</a>
-                    <a href="#sw" class="nav-item" data-view="sw"><span class="ni">⬆</span>Software</a>
+                    <a href="#sw" class="nav-item" data-view="sw"><span class="ni">⬆</span>Software Version</a>
                     <a href="#maintenance" class="nav-item" data-view="maintenance"><span class="ni">⚙</span>Faults &amp; Repairs<span class="nav-badge hidden" id="badge-maintenance"></span></a>
                     <a href="#loans" class="nav-item" data-view="loans"><span class="ni">⇄</span>Equipment Loans<span class="nav-badge hidden" id="badge-loans"></span></a>
                     <a href="#shows" class="nav-item" data-view="shows"><span class="ni">♪</span>Show Sign-Out<span class="nav-badge hidden" id="badge-shows"></span></a>
@@ -299,8 +299,8 @@
             <section id="view-ip" class="view hidden">
                 <div class="view-top stick">
                 <div class="view-head">
-                    <div><h1>IP Allocation</h1><p class="view-sub">Every IP address given to equipment. Pick the next free one for new gear. Edit an address from the asset's Edit window.</p></div>
-                    <div class="toolbar"><button type="button" class="btn net-manage-only" onclick="openNetworks()">Networks…</button></div>
+                    <div><h1>IP Allocation</h1><p class="view-sub">Every IP address given to equipment. Pick the next free one for new gear. Switch Edit on, then press ✎ to change an address.</p></div>
+                    <div class="toolbar"><button type="button" class="edit-toggle editor-only" aria-pressed="false" onclick="toggleEditMode()"><span class="switch"><span class="knob"></span></span><span class="edit-toggle-label">Edit: Off</span></button><button type="button" class="btn net-manage-only" onclick="openNetworks()">Networks…</button></div>
                 </div>
                 </div>
                 <div class="filter-bar">
@@ -316,11 +316,12 @@
             <section id="view-sw" class="view hidden">
                 <div class="view-top stick">
                 <div class="view-head">
-                    <div><h1>Software</h1><p class="view-sub">Current software or firmware version of each device. Edit a version from the asset's Edit window.</p></div>
+                    <div><h1>Software Version</h1><p class="view-sub">Current software or firmware version of each device. Switch Edit on, then press ✎ to change one.</p></div>
+                    <div class="toolbar"><button type="button" class="edit-toggle editor-only" aria-pressed="false" onclick="toggleEditMode()"><span class="switch"><span class="knob"></span></span><span class="edit-toggle-label">Edit: Off</span></button></div>
                 </div>
                 </div>
                 <div class="filter-bar">
-                    <input type="search" id="sw-search" class="filter-input" oninput="renderSoftware()" placeholder="Search device, ID, version…" aria-label="Search software">
+                    <input type="search" id="sw-search" class="filter-input" oninput="renderSoftware()" placeholder="Search device, ID, software version…" aria-label="Search software">
                     <select id="sw-loc" class="filter-select" onchange="renderSoftware()" aria-label="Location"></select>
                     <select id="sw-sort" class="filter-select" onchange="renderSoftware()" aria-label="Sort"><option value="OLD">Oldest update first</option><option value="NEW">Newest update first</option><option value="NAME">Device name</option></select>
                 </div>
@@ -547,8 +548,8 @@
                         <input type="text" id="form-drawer" data-field="drawer" data-combo="drawer" data-combo-space="form-item-space" data-combo-loc="form-item-location" maxlength="60" autocomplete="off" placeholder="e.g. Drawer 1">
                     </div>
                     <div class="field span2">
-                        <label for="form-software">Software / firmware <span class="hint">optional, current version</span></label>
-                        <input type="text" id="form-software" data-field="software" maxlength="60" autocomplete="off" placeholder="e.g. v 2.14.1">
+                        <label for="form-software">Software version <span class="hint">optional, current version. A V is added for you</span></label>
+                        <input type="text" id="form-software" data-field="software" data-combo="swver" maxlength="60" autocomplete="off" placeholder="e.g. 2.14.1">
                     </div>
                     <div class="field span2">
                         <label>IP addresses <span class="hint">optional, one per network the unit uses</span></label>

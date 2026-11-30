@@ -44,6 +44,32 @@ const daysAgo = iso => { const d = iso ? new Date(iso) : null; return d && !isNa
 const sgDate = iso => { const d = iso ? new Date(iso) : null; return d && !isNaN(d) ? d.toLocaleDateString("en-GB", { timeZone: "Asia/Singapore", day: "2-digit", month: "short", year: "numeric" }) : ""; };
 const ageText = days => days === null ? "" : days >= 60 ? `${Math.floor(days / 30)} months` : `${Math.max(1, Math.floor(days / 30 * 4))} weeks`;
 
+// ---------- software version: always starts with a V; the last 10 versions / purposes are offered as a list ----------
+function swNorm(v) {
+    const t = String(v || "").trim();
+    if (!t) return "";
+    if (/^v\s*\d/i.test(t)) return "V" + t.slice(1).trim();
+    return /^\d/.test(t) ? "V" + t : t;
+}
+document.addEventListener("input", e => {
+    const el = e.target;
+    if (el && el.id === "form-software" && /^\d/.test(el.value)) el.value = "V" + el.value;   // typing 2.14 shows V2.14
+});
+document.addEventListener("change", e => { const el = e.target; if (el && el.id === "form-software") el.value = swNorm(el.value); });
+// the 10 most recently saved distinct values (shared by everyone, taken from the assets already loaded: no reads)
+function recentValues(pairs, n) {   // pairs: [[value, isoDate]]
+    const seen = new Map();
+    pairs.forEach(([v, at]) => { const k = lc(v); const e = seen.get(k); if (!e) seen.set(k, { v, at: at || "", n: 1 }); else { e.n++; if ((at || "") > e.at) { e.at = at || ""; e.v = v; } } });
+    return [...seen.values()].sort((a, b) => b.at.localeCompare(a.at) || a.v.localeCompare(b.v)).slice(0, n);
+}
+Combo.register("swver", () => recentValues(inventory.filter(a => dv(a.software).trim()).map(a => [dv(a.software).trim(), a.softwareAt]), 10)
+    .map(e => ({ value: e.v, sub: plural(e.n, "asset"), group: "Recent versions" })));
+Combo.register("ipwhy", () => {
+    const pairs = [];
+    inventory.forEach(a => { if (a.ips && a.ips !== "-") parseIps(a.ips).forEach(r => { if (r.why) pairs.push([r.why, a.ipsAt]); }); });
+    return recentValues(pairs, 10).map(e => ({ value: e.v, sub: plural(e.n, "IP"), group: "Recent" }));
+});
+
 // ---------- the IP boxes in the Edit window ----------
 let ipRows = [], ipFormId = "", ipFormOff = false;
 function ipFormLoad(value, disabled, id) {
@@ -58,7 +84,7 @@ function ipFormDraw() {
     if (!box) return;
     box.innerHTML = ipRows.map((r, i) => `<div class="ip-row">
         <input type="text" class="ip-in mono" data-ipi="${i}" data-k="ip" value="${esc(r.ip)}" placeholder="192.168.1.20" inputmode="decimal" maxlength="15" autocomplete="off" aria-label="IP address ${i + 1}" ${ipFormOff ? "disabled" : ""}>
-        <input type="text" class="ip-why" data-ipi="${i}" data-k="why" value="${esc(r.why)}" placeholder="What it is for" maxlength="40" autocomplete="off" aria-label="What IP ${i + 1} is for" ${ipFormOff ? "disabled" : ""}>
+        <input type="text" class="ip-why" data-combo="ipwhy" data-ipi="${i}" data-k="why" value="${esc(r.why)}" placeholder="What it is for" maxlength="40" autocomplete="off" aria-label="What IP ${i + 1} is for" ${ipFormOff ? "disabled" : ""}>
         <button type="button" class="btn btn-sm ip-del" onclick="ipDelRow(${i})" title="Remove this IP" aria-label="Remove IP ${i + 1}" ${ipFormOff ? "disabled" : ""}>✕</button>
     </div>`).join("");
     const add = $("ip-add");
@@ -221,12 +247,13 @@ function renderIp() {
     const body = $("ip-body");
     if (!all.length) { body.innerHTML = `<div class="empty-state">No IP addresses yet. Add one in an asset's Edit window.</div>`; return; }
     if (!rows.length) { body.innerHTML = `<div class="empty-state">Nothing matches.</div>`; return; }
-    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table ip-table"><thead><tr><th>IP address</th><th>For</th><th>Device</th><th>Where</th><th>Status</th></tr></thead><tbody>${rows.map(e => {
+    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table ip-table"><thead><tr><th>IP address</th><th>For</th><th>Device</th><th>Where</th><th>Status</th>${editToggleOn() ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(e => {
         const canEdit = canEditCell(e.it, "ips");
-        const status = e.retired ? `Reserved (${esc(e.it.condition)})` : e.old ? `Not checked in ${ageText(e.age)}${canEdit ? ` · <button type="button" class="link-btn" data-ipconfirm="${esc(e.it.id)}">Confirm</button>` : ""}` : "In use";
-        return `<tr class="${e.clash ? "ip-clash" : ""} ${e.old || e.retired ? "ip-old" : ""}" data-ipasset="${esc(e.it.id)}"><td class="mono ip-addr">${esc(e.ip)}${e.ok ? "" : ` <span class="ip-tag">check format</span>`}</td><td>${esc(e.why)}</td><td>${esc(assetLabel(e.it))}${e.clash ? ` <span class="ip-tag">clash</span>` : ""}</td><td>${esc([dv(e.it.itemSpace), dv(e.it.itemLocation)].filter(Boolean).join(" › "))}${dv(e.it.designation) ? ` · ${esc(dv(e.it.designation))}` : ""}</td><td>${status}</td></tr>`;
+        const status = e.retired ? `Reserved (${esc(e.it.condition)})` : e.old ? `Not checked in ${ageText(e.age)}${canEdit && editToggleOn() ? ` · <button type="button" class="link-btn" data-ipconfirm="${esc(e.it.id)}">Confirm</button>` : ""}` : "In use";
+        return `<tr class="${e.clash ? "ip-clash" : ""} ${e.old || e.retired ? "ip-old" : ""}"><td class="mono ip-addr">${esc(e.ip)}${e.ok ? "" : ` <span class="ip-tag">check format</span>`}</td><td>${esc(e.why)}</td><td>${esc(assetLabel(e.it))}${e.clash ? ` <span class="ip-tag">clash</span>` : ""}</td><td>${esc([dv(e.it.itemSpace), dv(e.it.itemLocation)].filter(Boolean).join(" › "))}${dv(e.it.designation) ? ` · ${esc(dv(e.it.designation))}` : ""}</td><td>${status}</td>${editToggleOn() ? `<td>${canEdit ? pencilBtn(e.it.id, "Edit IP addresses") : ""}</td>` : ""}</tr>`;
     }).join("")}</tbody></table></div></div>`;
 }
+const pencilBtn = (id, tip) => `<button type="button" class="icon-btn ip-pencil" data-ipedit="${esc(id)}" title="${tip}" aria-label="${tip}">✎</button>`;
 document.addEventListener("click", async e => {
     const c = e.target.closest("[data-ipconfirm]");
     if (c) {   // one small write: "these addresses are still right"
@@ -235,8 +262,8 @@ document.addEventListener("click", async e => {
         try { await commitOps([{ op: "update", col: "inventory", id: it.id, data: { ipsAt: nowIso(), ...meta() } }]); toast("Confirmed"); } catch (err) { console.error(err); toast(friendlyError(err), "err"); }
         return;
     }
-    const r = e.target.closest("#ip-body tr[data-ipasset], #sw-body tr[data-ipasset]");
-    if (r && !e.target.closest("button, a")) editAsset(r.dataset.ipasset);
+    const pen = e.target.closest("[data-ipedit]");
+    if (pen && editToggleOn()) editAsset(pen.dataset.ipedit);   // only with Edit switched on: a stray tap on a row never opens an editor
 });
 
 // ---------- Software page ----------
@@ -255,8 +282,8 @@ function renderSoftware() {
     const body = $("sw-body");
     if (!all.length) { body.innerHTML = `<div class="empty-state">No software versions yet. Add one in an asset's Edit window.</div>`; return; }
     if (!rows.length) { body.innerHTML = `<div class="empty-state">Nothing matches.</div>`; return; }
-    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>Model</th><th>Where</th><th>Version</th><th>Version updated</th></tr></thead><tbody>${rows.map(a => {
+    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>Model</th><th>Where</th><th>Software version</th><th>Version updated</th>${editToggleOn() ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(a => {
         const age = daysAgo(a.softwareAt), old = age !== null && age > IP_OLD_DAYS;
-        return `<tr class="${old || age === null ? "ip-old" : ""}" data-ipasset="${esc(a.id)}"><td>${esc(assetLabel(a))}</td><td>${esc(`${dv(a.brand)} ${dv(a.model)}`.trim())}</td><td>${esc([dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › "))}${dv(a.designation) ? ` · ${esc(dv(a.designation))}` : ""}</td><td><b>${esc(a.software)}</b></td><td>${age === null ? "Date not recorded" : esc(sgDate(a.softwareAt)) + (old ? ` · ${ageText(age)} ago` : "")}</td></tr>`;
+        return `<tr class="${old || age === null ? "ip-old" : ""}"><td>${esc(assetLabel(a))}</td><td>${esc(`${dv(a.brand)} ${dv(a.model)}`.trim())}</td><td>${esc([dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › "))}${dv(a.designation) ? ` · ${esc(dv(a.designation))}` : ""}</td><td><b>${esc(a.software)}</b></td><td>${age === null ? "Date not recorded" : esc(sgDate(a.softwareAt)) + (old ? ` · ${ageText(age)} ago` : "")}</td>${editToggleOn() ? `<td>${canEditCell(a, "software") ? pencilBtn(a.id, "Edit software version") : ""}</td>` : ""}</tr>`;
     }).join("")}</tbody></table></div></div>`;
 }
