@@ -496,6 +496,7 @@ function openAddItemModal() {
     $("form-condition").value = "Available";
     $("form-year").innerHTML = yearOptions("");
     $("asset-perm-note").classList.add("hidden");
+    showLastEdit(null);
     assetErr("");
     $("asset-modal").classList.remove("hidden");
     focusSoon($("form-category"), 40);
@@ -518,8 +519,24 @@ function editAsset(id) {
         el.closest(".field").classList.toggle("hidden", hide);
     });
     $("asset-perm-note").classList.toggle("hidden", !locked);
+    showLastEdit(it);
     assetErr("");
     $("asset-modal").classList.remove("hidden");
+}
+// v5.20: when the asset was last saved (Singapore time) and by whom. Shown only inside the Edit window.
+// It also moves when a rack position or drawer changes, since those are saved on the asset too.
+function lastEditText(it) {
+    const d = it && it.updatedAt ? new Date(it.updatedAt) : null;
+    if (!d || isNaN(d)) return "";
+    const when = d.toLocaleString("en-GB", { timeZone: "Asia/Singapore", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) + " SGT";
+    const u = users.find(x => x.email === it.updatedBy);
+    const who = u ? (u.displayName || String(u.email).split("@")[0]) : (it.updatedBy || "");
+    return `Last updated ${when}${who ? ` · by ${who}` : ""}`;
+}
+function showLastEdit(it) {
+    const el = $("asset-last-edit"), t = it ? lastEditText(it) : "";
+    el.textContent = t;
+    el.classList.toggle("hidden", !t);
 }
 
 function closeModal() { Combo.close(); $("asset-modal").classList.add("hidden"); }

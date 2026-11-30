@@ -783,6 +783,8 @@ with sync_playwright() as p:
 
     # ================= v5.0: availability month copy for the team grid =================
     go(page, "availability"); page.click("[data-av-tab=team]"); page.wait_for_timeout(400)
+    if ev(page, "availGrid.length") == 0:   # late in a month the demo days fall in the next month
+        page.click("[data-av-month='1']"); page.wait_for_timeout(500)
     am = ev(page, "availMonth")
     copy = ev(page, f"store.getDoc('availMonths', '{am}')")
     check("avail bundle: opening the team grid saves one copy of the month", copy and copy["n"] == ev(page, "availGrid.length") and copy["n"] > 0)
@@ -1546,6 +1548,15 @@ with sync_playwright() as p:
     ev(page, f"editAsset({ids_now[2]!r})"); page.wait_for_selector("#asset-form")
     page.click("#form-drawer"); page.wait_for_timeout(250)
     check("v5.19b: the Drawer box shows a dropdown with Drawer 1", "Drawer 1" in page.inner_text(".combo-pop"))
+    # v5.20: last-edit line inside the Edit asset window only
+    ev(page, "document.getElementById('asset-modal').classList.add('hidden')")
+    ev(page, f"(() => {{ const a = inventory.find(x => x.id === {ids_now[2]!r}); a.updatedAt = '2026-11-28T07:59:00.000Z'; a.updatedBy = 'nobody@x.com'; }})()")
+    ev(page, f"editAsset({ids_now[2]!r})"); page.wait_for_selector("#asset-form")
+    txt = page.inner_text("#asset-last-edit")
+    check("v5.20: Edit window shows the last update in Singapore time and who", "28 Nov 2026, 15:59 SGT" in txt and "nobody@x.com" in txt)
+    ev(page, "closeModal(); openAddItemModal()"); page.wait_for_timeout(150)
+    check("v5.20: the Add window does not show it", not page.is_visible("#asset-last-edit"))
+    ev(page, "closeModal()")
     check("no console / page errors, no native dialogs", not errors)
     if errors:
         print("\n".join(errors[:10]))

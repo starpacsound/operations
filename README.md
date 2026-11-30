@@ -14,6 +14,9 @@ Try it with no setup: open `public/index.html?demo` (offline sample data, quick 
 
 ---
 
+## What's new in v5.20 - last edit shown in the Edit window
+- Opening an asset's Edit window shows a small grey line at the bottom: "Last updated 28 Nov 2026, 15:59 SGT · by <name>". It is not shown in any list, only inside Edit. It moves whenever the asset is saved, including a rack position or drawer change.
+
 ## What's new in v5.19 - Designation and Drawer
 - **Designation** (optional text on every asset, e.g. "BD 19", "Room A2"): in the add / edit form, the catalogue, Rack Layout list, search, CSV import / export (new last columns) and the Sheet backup.
 - **Drawer** (optional text, e.g. "Drawer 1"): assets in the same rack with the same Drawer name show as ONE block in the Rack picture. The block has one position (all its items share it), moves with the arrows / drag / Place, and opens to list its items. Racks without drawer names look exactly as before.
