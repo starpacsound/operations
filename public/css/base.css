@@ -292,3 +292,10 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 #toast-stack { position: fixed; bottom: 1.1rem; right: 1.1rem; display: flex; flex-direction: column; gap: .45rem; align-items: flex-end; z-index: 90; pointer-events: none; max-width: calc(100vw - 32px); }
 .toast { background: var(--surface-3); border: 1px solid var(--border); color: var(--text); padding: .6rem .95rem; border-radius: var(--r); font-size: var(--fs-sm); box-shadow: var(--shadow); }
 .toast.err { border-color: color-mix(in srgb, var(--bad) 96%, var(--surface)); color: var(--bad); }
+
+/* v5.21: iPhone / iPad Safari zooms the whole page in when a box with text smaller than 16px gets the cursor, and often stays zoomed.
+   On touch screens every text box is therefore 16px (pinch-zoom itself is left on). */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; touch-action: manipulation; }
+@media (pointer: coarse) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]), select, textarea { font-size: 16px !important; }
+}

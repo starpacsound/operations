@@ -14,6 +14,9 @@ Try it with no setup: open `public/index.html?demo` (offline sample data, quick 
 
 ---
 
+## What's new in v5.21 - no more zooming in on phone / iPad
+- iPhone and iPad Safari zoom the page in when a text box with text under 16px is tapped, and often stay zoomed. On touch screens every text box and dropdown is now 16px, and text-size auto-adjust / double-tap zoom are off. Pinch-zoom still works. Laptops are unchanged.
+
 ## What's new in v5.20 - last edit shown in the Edit window
 - Opening an asset's Edit window shows a small grey line at the bottom: "Last updated 28 Nov 2026, 15:59 SGT · by <name>". It is not shown in any list, only inside Edit. It moves whenever the asset is saved, including a rack position or drawer change.
 
