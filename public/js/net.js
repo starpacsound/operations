@@ -247,10 +247,11 @@ function renderIp() {
     const body = $("ip-body");
     if (!all.length) { body.innerHTML = `<div class="empty-state">No IP addresses yet. Add one in an asset's Edit window.</div>`; return; }
     if (!rows.length) { body.innerHTML = `<div class="empty-state">Nothing matches.</div>`; return; }
-    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table ip-table"><thead><tr><th>IP address</th><th>For</th><th>Device</th><th>Where</th><th>Status</th>${editToggleOn() ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(e => {
+    const anyEdit = rows.some(e => canEditCell(e.it, "ips"));
+    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table ip-table"><thead><tr><th>IP address</th><th>For</th><th>Device</th><th>Where</th><th>Status</th>${anyEdit ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(e => {
         const canEdit = canEditCell(e.it, "ips");
-        const status = e.retired ? `Reserved (${esc(e.it.condition)})` : e.old ? `Not checked in ${ageText(e.age)}${canEdit && editToggleOn() ? ` · <button type="button" class="link-btn" data-ipconfirm="${esc(e.it.id)}">Confirm</button>` : ""}` : "In use";
-        return `<tr class="${e.clash ? "ip-clash" : ""} ${e.old || e.retired ? "ip-old" : ""}"><td class="mono ip-addr">${esc(e.ip)}${e.ok ? "" : ` <span class="ip-tag">check format</span>`}</td><td>${esc(e.why)}</td><td>${esc(assetLabel(e.it))}${e.clash ? ` <span class="ip-tag">clash</span>` : ""}</td><td>${esc([dv(e.it.itemSpace), dv(e.it.itemLocation)].filter(Boolean).join(" › "))}${dv(e.it.designation) ? ` · ${esc(dv(e.it.designation))}` : ""}</td><td>${status}</td>${editToggleOn() ? `<td>${canEdit ? pencilBtn(e.it.id, "Edit IP addresses") : ""}</td>` : ""}</tr>`;
+        const status = e.retired ? `Reserved (${esc(e.it.condition)})` : e.old ? `Not checked in ${ageText(e.age)}${canEdit ? ` · <button type="button" class="link-btn" data-ipconfirm="${esc(e.it.id)}">Confirm</button>` : ""}` : "In use";
+        return `<tr class="${e.clash ? "ip-clash" : ""} ${e.old || e.retired ? "ip-old" : ""}"><td class="mono ip-addr">${esc(e.ip)}${e.ok ? "" : ` <span class="ip-tag">check format</span>`}</td><td>${esc(e.why)}</td><td>${esc(assetLabel(e.it))}${e.clash ? ` <span class="ip-tag">clash</span>` : ""}</td><td>${esc([dv(e.it.itemSpace), dv(e.it.itemLocation)].filter(Boolean).join(" › "))}${dv(e.it.designation) ? ` · ${esc(dv(e.it.designation))}` : ""}</td><td>${status}</td>${anyEdit ? `<td>${canEdit ? pencilBtn(e.it.id, "Edit IP addresses") : ""}</td>` : ""}</tr>`;
     }).join("")}</tbody></table></div></div>`;
 }
 const pencilBtn = (id, tip) => `<button type="button" class="icon-btn ip-pencil" data-ipedit="${esc(id)}" title="${tip}" aria-label="${tip}">✎</button>`;
@@ -263,7 +264,7 @@ document.addEventListener("click", async e => {
         return;
     }
     const pen = e.target.closest("[data-ipedit]");
-    if (pen && editToggleOn()) editAsset(pen.dataset.ipedit);   // only with Edit switched on: a stray tap on a row never opens an editor
+    if (pen) editAsset(pen.dataset.ipedit);   // only the pencil opens the editor: a stray tap on a row does nothing
 });
 
 // ---------- Software page ----------
@@ -282,8 +283,9 @@ function renderSoftware() {
     const body = $("sw-body");
     if (!all.length) { body.innerHTML = `<div class="empty-state">No software versions yet. Add one in an asset's Edit window.</div>`; return; }
     if (!rows.length) { body.innerHTML = `<div class="empty-state">Nothing matches.</div>`; return; }
-    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>Model</th><th>Where</th><th>Software version</th><th>Version updated</th>${editToggleOn() ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(a => {
+    const anyEdit = rows.some(a => canEditCell(a, "software"));
+    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>Model</th><th>Where</th><th>Software version</th><th>Version updated</th>${anyEdit ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(a => {
         const age = daysAgo(a.softwareAt), old = age !== null && age > IP_OLD_DAYS;
-        return `<tr class="${old || age === null ? "ip-old" : ""}"><td>${esc(assetLabel(a))}</td><td>${esc(`${dv(a.brand)} ${dv(a.model)}`.trim())}</td><td>${esc([dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › "))}${dv(a.designation) ? ` · ${esc(dv(a.designation))}` : ""}</td><td><b>${esc(a.software)}</b></td><td>${age === null ? "Date not recorded" : esc(sgDate(a.softwareAt)) + (old ? ` · ${ageText(age)} ago` : "")}</td>${editToggleOn() ? `<td>${canEditCell(a, "software") ? pencilBtn(a.id, "Edit software version") : ""}</td>` : ""}</tr>`;
+        return `<tr class="${old || age === null ? "ip-old" : ""}"><td>${esc(assetLabel(a))}</td><td>${esc(`${dv(a.brand)} ${dv(a.model)}`.trim())}</td><td>${esc([dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › "))}${dv(a.designation) ? ` · ${esc(dv(a.designation))}` : ""}</td><td><b>${esc(a.software)}</b></td><td>${age === null ? "Date not recorded" : esc(sgDate(a.softwareAt)) + (old ? ` · ${ageText(age)} ago` : "")}</td>${anyEdit ? `<td>${canEditCell(a, "software") ? pencilBtn(a.id, "Edit software version") : ""}</td>` : ""}</tr>`;
     }).join("")}</tbody></table></div></div>`;
 }
