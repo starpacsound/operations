@@ -26,7 +26,10 @@ const ROW_COLUMNS = [
     { key: "yearOfPurchase", label: "Year of Purchase" },
     { key: "remarks", label: "Remarks", ph: "Remarks" },
     // v5.19: the drawer an asset sits in inside a rack (optional).
-    { key: "drawer", label: "Drawer", ph: "Drawer" }
+    { key: "drawer", label: "Drawer", ph: "Drawer" },
+    // v5.23: current software / firmware version, and IP addresses (one per line: "192.168.1.20 Control"). Both optional.
+    { key: "software", label: "Software / firmware", ph: "Version" },
+    { key: "ips", label: "IP addresses", ph: "IP addresses" }
 ];
 const ALL_FIELDS = [...GROUP_FIELDS, ...ROW_COLUMNS];
 const ALL_FIELD_KEYS = ALL_FIELDS.map(f => f.key);
@@ -46,6 +49,10 @@ const PERM_MODULES = [
     { key: "rack", label: "Rack Layout", features: [
         { key: "view", label: "See the tab" },
         { key: "arrange", label: "Arrange assets in racks (positions)", srv: true, hint: "On for Co-Admins unless you untick it" }
+    ] },
+    { key: "net", label: "IP Allocation & Software", features: [
+        { key: "view", label: "See the IP Allocation and Software pages", hint: "Needs the IP / Software columns ticked above to see the values" },
+        { key: "manage", label: "Edit the Networks list (IP ranges)", srv: true }
     ] },
     { key: "check", label: "Inventory Check", features: [
         { key: "view", label: "See the tab & tick assets", srv: true },
@@ -114,7 +121,7 @@ const permWith = (base, overrides) => {
 
 const BUILTIN_TEMPLATES = {
     "Co-Admin": {
-        perm: permWith(permAll(true), { catalogue: { delete: false }, admin: { conditions: false, resetPw: false } }),
+        perm: permWith(permAll(true), { catalogue: { delete: false }, net: { manage: false }, admin: { conditions: false, resetPw: false } }),
         viewCols: [...ROW_KEYS], editCols: [...ALL_FIELD_KEYS], viewCats: [], editCats: []
     },
     "Member": {
@@ -163,7 +170,12 @@ function withEventsDefault(stored) {
     const a = stored.avail || {};
     return { ...stored, events: { view: a.view !== false, viewAll: !!(a.viewAll || a.book) } };
 }
-const effectivePerm = u => applyLocks(u.role, mergePerm(permAll(false), withEventsDefault(u.perm) || ((u.tabs || u.can) ? permFromV3(u) : {})));
+// v5.23: profiles saved before IP Allocation existed: Co-Admins can see the pages (not edit the Networks list); everyone else cannot.
+function withNetDefault(stored, role) {
+    if (!stored || stored.net) return stored;
+    return { ...stored, net: { view: role === "Co-Admin", manage: false } };
+}
+const effectivePerm = u => applyLocks(u.role, mergePerm(permAll(false), withNetDefault(withEventsDefault(u.perm), u.role) || ((u.tabs || u.can) ? permFromV3(u) : {})));
 
 // True when a user's permissions differ from their role template.
 function differsFromTemplate(u, tpl) {

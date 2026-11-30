@@ -14,6 +14,12 @@ Try it with no setup: open `public/index.html?demo` (offline sample data, quick 
 
 ---
 
+## What's new in v5.23 - Software and IP addresses
+- Asset Edit window: optional **Software / firmware** box and an **IP addresses** list (address + what it is for, **+ Add IP** for more). A bad address stops the save; an address already used elsewhere only warns.
+- New side-menu pages under Operations: **IP Allocation** (every IP sorted by number, clashes in red, next free addresses per network, Networks button for the IP ranges) and **Software** (current version and the date it last changed).
+- No extra reads: both pages use the assets already loaded; the Networks list is one small record read only when IP Allocation is opened.
+- New columns are ticked per person in People & Access like the others; a new "IP Allocation & Software" row controls the two pages. Rules and Code.gs both need the update.
+
 ## What's new in v5.22 - bulk move to a drawer
 - Rack Layout (Edit on): every list table has a **select all** box in its header, and the rack picture's **Unplaced** list has tick boxes and a **Select all**. Tick what you want, press **Move to drawer…**, type the drawer name: all of them move at once (one save per asset, no extra reads).
 

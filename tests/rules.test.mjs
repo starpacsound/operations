@@ -11,13 +11,13 @@ const env = await initializeTestEnvironment({
     firestore: { rules: readFileSync(new URL("../firestore.rules", import.meta.url), "utf8") }
 });
 
-const ROW = ["internalAssetNo", "qty", "assetNo", "serialNo", "code", "itemSpace", "itemLocation", "condition", "yearOfPurchase", "remarks"];
+const ROW = ["internalAssetNo", "qty", "assetNo", "serialNo", "code", "itemSpace", "itemLocation", "condition", "yearOfPurchase", "remarks", "software", "ips"];
 const ALL = ["category", "brand", "model", "description", ...ROW];
 const MODS = {
     catalogue: ["view", "addDetailed", "addGeneral", "import", "export", "delete"], rack: ["view"],
     check: ["view", "report", "rounds", "review", "history", "deleteHistory"],
     maintenance: ["view", "submit", "viewAll", "viewWork", "verify", "repair"],
-    loans: ["view", "request", "viewAll", "manage", "catalogue"], shows: ["view", "signOut", "viewAll"], avail: ["view", "edit", "viewAll", "book"], events: ["view", "viewAll"], logs: ["view", "pdf"]
+    loans: ["view", "request", "viewAll", "manage", "catalogue"], shows: ["view", "signOut", "viewAll"], avail: ["view", "edit", "viewAll", "book"], events: ["view", "viewAll"], logs: ["view", "pdf"], net: ["view", "manage"]
 };
 const permAll = v => Object.fromEntries(Object.entries(MODS).map(([m, fs]) => [m, Object.fromEntries(fs.map(f => [f, v]))]));
 const permWith = (base, o) => { const p = JSON.parse(JSON.stringify(base)); Object.entries(o).forEach(([m, fs]) => Object.assign(p[m], fs)); return p; };
@@ -35,6 +35,7 @@ await env.withSecurityRulesDisabled(async ctx => {
     await put("users/primary", prof("primary@x.com", "Admin", { isPrimary: true }));
     await put("users/admin2", prof("admin2@x.com", "Admin"));
     await put("users/co", prof("co@x.com", "Co-Admin"));
+    await put("users/co2", prof("co2@x.com", "Co-Admin", { perm: permWith(CO, { net: { manage: false } }) }));
     await put("users/coRO", prof("coro@x.com", "Co-Admin", { editCols: [] }));
     await put("users/verifier", prof("ver@x.com", "Member", { perm: permWith(MEM, { maintenance: { viewAll: true, verify: true } }) }));
     await put("users/repairer", prof("rep@x.com", "Member", { perm: permWith(MEM, { maintenance: { viewWork: true, repair: true } }) }));
@@ -280,6 +281,19 @@ await t("member can't turn booking emails on", assertFails(setDoc(doc(mem, "sett
 await t("admin turns booking emails on", assertSucceeds(setDoc(doc(as("primary"), "settings/availability"), { emailOnBooking: true })));
 
 // ---------- shared venue list ----------
+// ---------- v5.23: networks list + software / IP fields ----------
+const netDoc = { list: [{ name: "Control", start: "192.168.1.0", end: "192.168.1.255" }], updatedAt: "t", updatedBy: "a@x.com" };
+await t("admin saves the networks list", assertSucceeds(setDoc(doc(as("primary"), "settings/networks"), netDoc)));
+await t("co-admin with the Networks tick saves it", assertSucceeds(setDoc(doc(co, "settings/networks"), netDoc)));
+await t("co-admin without the Networks tick can't", assertFails(setDoc(doc(as("co2"), "settings/networks"), netDoc)));
+await t("member reads the networks list", assertSucceeds(getDoc(doc(mem, "settings/networks"))));
+await t("member can't change the networks list", assertFails(setDoc(doc(mem, "settings/networks"), netDoc)));
+await t("networks list can't carry other fields", assertFails(setDoc(doc(as("primary"), "settings/networks"), { ...netDoc, x: 1 })));
+await t("pending user can't read the networks list", assertFails(getDoc(doc(as("pend"), "settings/networks"))));
+await t("co-admin saves software + IPs with their dates", assertSucceeds(updateDoc(doc(co, "inventory/wired1"), { software: "v 2.1", softwareAt: "t", ips: "192.168.1.20 Control", ipsAt: "t", updatedAt: "t", updatedBy: "co@x.com" })));
+await t("someone who can't edit anything can't set software or its date", assertFails(updateDoc(doc(coRO, "inventory/wired1"), { software: "v 9", softwareAt: "u", updatedAt: "u", updatedBy: "coro@x.com" })));
+await t("a date alone can't be forged by a member with no edit rights", assertFails(updateDoc(doc(mem, "inventory/wired1"), { ipsAt: "u", updatedAt: "u", updatedBy: "mem@x.com" })));
+
 // ---------- asset conditions ----------
 const condList = { list: [{ name: "Upgraded", short: "Upgr", color: "warn", retired: false }], updatedAt: "t", updatedBy: "a@x.com" };
 await t("admin saves the condition list", assertSucceeds(setDoc(doc(as("primary"), "settings/conditions"), condList)));

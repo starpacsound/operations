@@ -15,6 +15,8 @@ const VIEWS = {
     catalogue: { tab: "catalogue", render: renderCatalogue },
     rack: { tab: "rack", render: renderRack },
     check: { tab: "check", render: renderCheck },
+    ip: { tab: "net", render: renderIp },
+    sw: { tab: "net", render: renderSoftware },
     maintenance: { tab: "maintenance", render: renderMaintenance },
     loans: { tab: "loans", render: renderLoans },
     shows: { tab: "shows", render: renderShows },
@@ -177,7 +179,7 @@ function teardown() {
     stopData();
     if (profileUnsub) { profileUnsub(); profileUnsub = null; }
     profile = null; inventory = []; tickets = []; loans = []; liveLoans = []; oldLoans = []; oldLoansAt = 0; shows = []; showsOld = []; showsOldAt = 0; availMine = []; reminders = []; askToastShown = false; availMonth = ""; availTab = "mine"; crewRoleMap = {}; myJobs = []; showOpen.clear(); stopAvailGrid(); stopMonthJobs(); settings.rosterLists = null; settings.availability = null; checks = {}; audits = []; discrepancies = []; logs = []; users = [];
-    settings.roles = null; settings.venues = null; settings.conditions = null; applyConditions(null); selectedRound = null;
+    settings.roles = null; settings.venues = null; settings.conditions = null; netReset(); applyConditions(null); selectedRound = null;
     Object.keys(viewScroll).forEach(k => delete viewScroll[k]);
     appRunning = false; permKey = ""; invLoaded = false; editMode = false; brandDraft = null;
     openDrawers.clear();

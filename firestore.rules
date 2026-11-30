@@ -136,6 +136,14 @@ service cloud.firestore {
         && request.resource.data.list is list
         && request.resource.data.list.size() <= 60;
     }
+    // v5.23: IP ranges for the IP Allocation page ({ list: [{ name, start, end }], updatedAt, updatedBy }). Admins, or Co-Admins ticked "Edit the Networks list".
+    match /settings/networks {
+      allow read: if active();
+      allow write: if (isAdmin() || (me().role == 'Co-Admin' && can('net', 'manage')))
+        && request.resource.data.keys().hasOnly(['list', 'updatedAt', 'updatedBy'])
+        && request.resource.data.list is list
+        && request.resource.data.list.size() <= 100;
+    }
     // Shared venue list for Show Sign-Out. People who sign gear out may only ADD venues.
     match /settings/venues {
       allow read: if active();
@@ -212,7 +220,10 @@ service cloud.firestore {
         || isRackArrange()
         || isAdmin()
         || (active() && canSeeCat(resource.data.category) && canEditCat(resource.data.category)
-            && changed().hasOnly(myEditCols())
+            && changed().hasOnly(myEditCols().concat(['softwareAt', 'ipsAt']))
+            // v5.23: the Software / IP dates only move together with the box they belong to
+            && (!changed().hasAny(['softwareAt']) || 'software' in me().get('editCols', []))
+            && (!changed().hasAny(['ipsAt']) || 'ips' in me().get('editCols', []))
             && canEditCat(request.resource.data.category))   // can't move an asset into a category you can't edit
         || isWorkflowWrite();
 

@@ -841,3 +841,20 @@ input[data-combo]:not([readonly]):not(:disabled) { background-image: linear-grad
 .rack-u .u-tag-d { color: var(--accent, #d4af37); border-color: currentColor; }
 .u-drawer-btn { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; display: inline-flex; align-items: baseline; gap: .35rem; text-align: left; min-height: 32px; }
 .rack-u.is-drawer { background: var(--surface-2); }
+
+/* v5.23 software + IP addresses */
+.ip-rows { display: flex; flex-direction: column; gap: .4rem; margin-bottom: .3rem; }
+.ip-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: .5rem; align-items: center; }
+.ip-warn { margin: .4rem 0 0; padding: .4rem .6rem; border-radius: var(--r-sm); background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); font-size: var(--fs-sm); }
+.ip-warn.bad { background: color-mix(in srgb, var(--bad) 16%, transparent); color: var(--bad); }
+.ip-warn.hidden { display: none; }
+.ip-free { margin: .6rem 0; padding: .55rem .8rem; border-radius: var(--r-sm); background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--text); font-size: var(--fs-sm); }
+.ip-table tbody tr, #sw-body tbody tr { cursor: pointer; }
+.ip-addr { white-space: nowrap; }
+tr.ip-clash td { background: color-mix(in srgb, var(--bad) 13%, transparent); }
+tr.ip-clash td.ip-addr { color: var(--bad); font-weight: 700; }
+tr.ip-old td { color: var(--muted); }
+.ip-tag { display: inline-block; margin-left: .3rem; padding: 0 .45rem; border-radius: 99px; font-size: .7rem; font-weight: 700; background: color-mix(in srgb, var(--bad) 22%, transparent); color: var(--bad); }
+.nw-rows { display: flex; flex-direction: column; gap: .4rem; margin-bottom: .4rem; }
+.nw-row { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: .4rem; }
+@media (max-width: 560px) { .nw-row { grid-template-columns: 1fr 1fr auto; } .nw-row input:first-child { grid-column: 1 / -1; } }

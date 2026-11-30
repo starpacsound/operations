@@ -260,7 +260,7 @@ function renderCatalogue() {
         const first = items[0];
         const open = openDrawers.has(key);
         const hasGeneral = items.some(isGeneral);
-        const cols = visibleColumns(null, hasGeneral).filter(c => c.key !== "drawer"); // the drawer shows in Rack Layout, not in this wide table
+        const cols = visibleColumns(null, hasGeneral).filter(c => c.key !== "drawer" && c.key !== "software" && c.key !== "ips"); // drawer: Rack Layout; software + IPs: their own pages and the Edit window, so this table stays slim
         const condCounts = {};
         items.forEach(it => { condCounts[it.condition] = (condCounts[it.condition] || 0) + units(it); });
         const badges = Object.keys(condCounts).map(c =>
@@ -482,7 +482,8 @@ const FORM_IDS = {
     category: "form-category", brand: "form-brand", model: "form-model", description: "form-description",
     internalAssetNo: "form-internal-no", assetNo: "form-asset-no", serialNo: "form-serial-no", code: "form-code",
     itemSpace: "form-item-space", itemLocation: "form-item-location", condition: "form-condition",
-    yearOfPurchase: "form-year", qty: "form-qty", remarks: "form-remarks", designation: "form-designation", drawer: "form-drawer"
+    yearOfPurchase: "form-year", qty: "form-qty", remarks: "form-remarks", designation: "form-designation", drawer: "form-drawer",
+    software: "form-software", ips: "form-ips"
 };
 const assetErr = m => { $("asset-error").textContent = m || ""; $("asset-error").classList.toggle("hidden", !m); };
 
@@ -497,6 +498,7 @@ function openAddItemModal() {
     $("form-year").innerHTML = yearOptions("");
     $("asset-perm-note").classList.add("hidden");
     showLastEdit(null);
+    ipFormLoad("", false, "");
     assetErr("");
     $("asset-modal").classList.remove("hidden");
     focusSoon($("form-category"), 40);
@@ -519,6 +521,7 @@ function editAsset(id) {
         el.closest(".field").classList.toggle("hidden", hide);
     });
     $("asset-perm-note").classList.toggle("hidden", !locked);
+    ipFormLoad(dv(it.ips), $(FORM_IDS.ips).disabled, it.id);
     showLastEdit(it);
     assetErr("");
     $("asset-modal").classList.remove("hidden");
@@ -552,7 +555,10 @@ async function saveAsset(e) {
             data.category = data.category || "General";
             data.remarks = data.remarks || "-";
             data.kind = "detailed";
+            if (data.software) data.softwareAt = nowIso();   // v5.23: when the version was set
+            if (data.ips) data.ipsAt = nowIso();
             if (!data.brand || !data.model) return assetErr("Brand and model name are required.");
+            const ipBad = ipFormProblem(); if (ipBad) return assetErr(ipBad);
             if (!isAdmin() && pList("editCats").length && !pList("editCats").includes(data.category))
                 return assetErr(`You can only add assets in: ${pList("editCats").join(", ")}.`);
             const newId = store.newId("inventory");
@@ -574,6 +580,7 @@ async function saveAsset(e) {
                 patch[k] = read(k);
             });
             if (patch.category === "") patch.category = "General";
+            if (patch.ips !== undefined) { const ipBad = ipFormProblem(); if (ipBad) return assetErr(ipBad); }
             // Changed to Faulty: save the other edits, then open the fault report (it sets the condition).
             const fault = patch.condition === "Faulty" && faultReportFirst(it);
             if (fault) delete patch.condition;
@@ -683,13 +690,13 @@ $("form-model").addEventListener("combo:pick", () => {
 // =====================================================================
 // CSV: export, import
 // =====================================================================
-const CSV_HEADERS = ["Type", "Category", "Brand", "Model", "Description", "Code", "Serial No.", "Asset No.", "Internal Asset No.", "Quantity", "Item Space", "Item Location", "Condition", "Year of Purchase", "Remarks", "Designation", "Drawer"];
-const CSV_FIELDS = ["kind", "category", "brand", "model", "description", "code", "serialNo", "assetNo", "internalAssetNo", "qty", "itemSpace", "itemLocation", "condition", "yearOfPurchase", "remarks", "designation", "drawer"];
+const CSV_HEADERS = ["Type", "Category", "Brand", "Model", "Description", "Code", "Serial No.", "Asset No.", "Internal Asset No.", "Quantity", "Item Space", "Item Location", "Condition", "Year of Purchase", "Remarks", "Designation", "Drawer", "Software", "IP addresses"];
+const CSV_FIELDS = ["kind", "category", "brand", "model", "description", "code", "serialNo", "assetNo", "internalAssetNo", "qty", "itemSpace", "itemLocation", "condition", "yearOfPurchase", "remarks", "designation", "drawer", "software", "ips"];
 const HEADER_ALIASES = {
     type: "kind", kind: "kind", category: "category", brand: "brand", model: "model", modelname: "model", description: "description",
     code: "code", aev: "code", codeaev: "code", serialno: "serialNo", serial: "serialNo", assetno: "assetNo",
     internalassetno: "internalAssetNo", quantity: "qty", qty: "qty", totalqty: "qty", itemspace: "itemSpace", itemlocation: "itemLocation",
-    condition: "condition", yearofpurchase: "yearOfPurchase", year: "yearOfPurchase", purchaseyear: "yearOfPurchase", remarks: "remarks", designation: "designation", drawer: "drawer"
+    condition: "condition", yearofpurchase: "yearOfPurchase", year: "yearOfPurchase", purchaseyear: "yearOfPurchase", remarks: "remarks", designation: "designation", drawer: "drawer", software: "software", softwarefirmware: "software", ipaddresses: "ips", ipaddress: "ips", ips: "ips"
 };
 const csvCell = v => `"${String(v === undefined || v === null ? "" : v).replace(/"/g, '""')}"`;
 const csvBlob = text => new Blob(["﻿" + text], { type: "text/csv;charset=utf-8;" });
@@ -703,6 +710,7 @@ function exportDataCSV() {
         const f = CSV_FIELDS[i];
         if (f === "kind") return csvCell(isGeneral(it) ? "General" : "Detailed");
         if (f === "qty") return csvCell(units(it));
+        if (f === "ips") return csvCell(ipsToCsv(it.ips));
         return csvCell(f === "condition" ? (it.condition || "Available") : dv(it[f]));
     }).join(","));
     saveFile(`Inventory_Export_${today()}.csv`, csvBlob([head, ...rows].join("\n")));
@@ -751,7 +759,7 @@ function csvRowsToItems(rows) {
             category: rec.category || "Unassigned", brand: rec.brand || (general ? "Generic" : ""), model: rec.model || "Unassigned Model",
             description: rec.description || "", code: rec.code || "", serialNo: rec.serialNo || "", assetNo: rec.assetNo || "",
             internalAssetNo: rec.internalAssetNo || (general ? `${rec.model} · bulk` : ""), itemSpace: rec.itemSpace || "", itemLocation: rec.itemLocation || "",
-            condition: cond, yearOfPurchase: year, remarks: rec.remarks || "-", designation: rec.designation || "", drawer: rec.drawer || "", ...(general ? { qty: qty > 0 ? qty : 1 } : {})
+            condition: cond, yearOfPurchase: year, remarks: rec.remarks || "-", designation: rec.designation || "", drawer: rec.drawer || "", software: rec.software || "", ips: ipsFromCsv(rec.ips), ...(general ? { qty: qty > 0 ? qty : 1 } : {})
         });
     });
     return { items, skipped, fixedCondition };

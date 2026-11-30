@@ -443,6 +443,8 @@ async function updateAsset(id, patch, note) {
     const changes = diffFields(it, patch);
     if (!changes.length) return true;
     const clean = Object.fromEntries(changes.map(c => [c.field, c.field === "remarks" && !dv(patch.remarks) ? "-" : patch[c.field]]));
+    if (clean.software !== undefined) clean.softwareAt = nowIso();   // v5.23: "version updated" date; not part of the change log line
+    if (clean.ips !== undefined) clean.ipsAt = nowIso();
     if (clean.condition !== undefined && isAdmin() && (it.faultStatus || it.condBefore)) { clean.faultStatus = ""; clean.condBefore = ""; }
     try {
         await commitOps([
