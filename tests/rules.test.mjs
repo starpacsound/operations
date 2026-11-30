@@ -515,10 +515,402 @@ await t("rack position: right unticked, Co-Admin can't", assertFails(updateDoc(d
 await t("rack position: a Member can't", assertFails(updateDoc(doc(mem, "inventory/spk1"), { rackPos: 2, updatedAt: "now", updatedBy: "mem@x.com" })));
 await t("rack position: Admin can", assertSucceeds(updateDoc(doc(as("primary"), "inventory/spk1"), { rackPos: 2, updatedAt: "now", updatedBy: "primary@x.com" })));
 
+// ===== Stage 2 (R2, R3, R4) =====
+// Every new query shape the app now runs, as each role that runs it, against the UNCHANGED rules.
+await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    const put = (p, d) => setDoc(doc(db, p), d);
+    await put("audits/H1", { status: "closed", venue: "Warehouse", name: "Aug", closedAt: "2026-08-30T10:00:00Z", summary: { total: 1, checked: 1, items: [] } });
+    await put("audits/H2", { status: "closed", venue: "Mic Store", name: "Jul", closedAt: "2026-07-30T10:00:00Z", summary: { total: 1, checked: 0, items: [] } });
+    await put("discrepancies/s2d", { status: "approved", byUid: "mem", assetId: "spk1", at: "2026-11-20T10:00:00Z" });
+    await put("loans/s2L", { status: "returned", requestedByUid: "mem", assigned: [] });
+    await put("shows/s2S", { status: "in", createdByUid: "mem", showDate: "2026-06-01", items: [] });
+    await put("reminders/s2R", { month: "2026-12", uids: ["mem"], byUid: "co", byName: "C", at: "now" });
+    await put("jobs/s2J", { kind: "show", date: "2026-05-02", month: "2026-05", title: "Old", crew: [{ uid: "mem", name: "M", role: "ST" }], crewUids: ["mem"] });
+    await put("avail/co_2026-11", { uid: "co", month: "2026-11", name: "C", casualId: "", avail: [], soft: [], conf: [], withdrawn: [] });
+});
+const s2 = { mem, co, admin: as("primary") };
+const OPEN_ST = ["request", "confirmed", "repairing"], LOAN_OPEN = ["requested", "approved", "collected", "returnRequested"], LOAN_DONE = ["returned", "rejected", "cancelled"];
+const MONTHS = ["2026-10", "2026-11", "2026-12", "2027-01", "2027-02", "2027-03", "2027-04", "2027-05"];
+const q2 = (db, col, ...c) => getDocs(query(collection(db, col), ...c));
+// R3: open rounds live for anyone with the tab; finished rounds load on the History tab (newest first, then older), only with history.
+for (const [who, db] of Object.entries(s2)) await t(`s2 ${who}: open rounds only`, assertSucceeds(q2(db, "audits", where("status", "==", "open"))));
+for (const who of ["co", "admin"]) {
+    await t(`s2 ${who}: history, newest finished rounds`, assertSucceeds(q2(s2[who], "audits", orderBy("closedAt", "desc"), limit(20))));
+    await t(`s2 ${who}: history, load older rounds`, assertSucceeds(q2(s2[who], "audits", where("closedAt", "<", "2026-08-01"), orderBy("closedAt", "desc"), limit(20))));
+}
+await t("s2 member without history: can't list finished rounds", assertFails(q2(mem, "audits", orderBy("closedAt", "desc"), limit(20))));
+// R4: a submitter's own open tickets
+await t("s2 member: own open tickets", assertSucceeds(q2(mem, "maintenance", where("requestedByUid", "==", "mem"), where("stage", "in", OPEN_ST))));
+await t("s2 member: not someone else's open tickets", assertFails(q2(mem, "maintenance", where("requestedByUid", "==", "mem2"), where("stage", "in", OPEN_ST))));
+// R4: a reporter's own reports of the last 90 days
+await t("s2 member: own recent discrepancy reports", assertSucceeds(q2(mem, "discrepancies", where("byUid", "==", "mem"), where("at", ">=", "2026-09-01"))));
+await t("s2 member: not someone else's reports", assertFails(q2(mem2, "discrepancies", where("byUid", "==", "mem"), where("at", ">=", "2026-09-01"))));
+// R4: a borrower's own open loans live, own finished loans on request
+await t("s2 member: own open loans", assertSucceeds(q2(mem, "loans", where("requestedByUid", "==", "mem"), where("status", "in", LOAN_OPEN))));
+await t("s2 member: own finished loans (Load all finished loans)", assertSucceeds(q2(mem, "loans", where("requestedByUid", "==", "mem"), where("status", "in", LOAN_DONE))));
+await t("s2 member: not someone else's loans", assertFails(q2(mem2, "loans", where("requestedByUid", "==", "mem"), where("status", "in", LOAN_OPEN))));
+// R4: own sign-outs of the last 60 days, own still signed out, and older ones on request
+await t("s2 member: own recent sign-outs", assertSucceeds(q2(mem, "shows", where("createdByUid", "==", "mem"), where("showDate", ">=", "2026-09-30"))));
+await t("s2 member: own sign-outs still out", assertSucceeds(q2(mem, "shows", where("createdByUid", "==", "mem"), where("status", "==", "out"))));
+await t("s2 member: own older sign-outs", assertSucceeds(q2(mem, "shows", where("createdByUid", "==", "mem"), where("showDate", "<", "2026-09-30"))));
+await t("s2 member: older shared lists of their shows", assertSucceeds(q2(mem, "shows", where("crewUids", "array-contains", "mem"), where("showDate", "<", "2026-09-30"))));
+await t("s2 member: not someone else's sign-outs", assertFails(q2(mem2, "shows", where("createdByUid", "==", "mem"), where("status", "==", "out"))));
+// R4: own availability for a set of months (every role that marks days), and one older month by id
+for (const [who, db] of Object.entries(s2)) {
+    const u = who === "admin" ? "primary" : who;
+    await t(`s2 ${who}: own availability for the live months`, assertSucceeds(q2(db, "avail", where("uid", "==", u), where("month", "in", MONTHS))));
+}
+await t("s2 member: an older month of own availability", assertSucceeds(getDoc(doc(mem, "avail/mem_2026-11"))));
+await t("s2 member: not someone else's months", assertFails(q2(mem2, "avail", where("uid", "==", "mem"), where("month", "in", MONTHS))));
+// A month with no record yet has no owner to check, so a Member's read of it is refused: the app takes that as "no record"
+// (shell.js › loadMyAvailMonth) and the save that follows is a plain create.
+await t("s2 member: reading an own month that has no record is refused", assertFails(getDoc(doc(mem, "avail/mem_2031-07"))));
+let memNow = {};
+await env.withSecurityRulesDisabled(async ctx => { memNow = (await getDoc(doc(ctx.firestore(), "users/mem"))).data(); });
+await t("s2 member: ...and creating that month is allowed", assertSucceeds(setDoc(doc(mem, "avail/mem_2031-07"),
+    { uid: "mem", month: "2031-07", name: memNow.displayName || "", casualId: memNow.casualId || "", avail: ["05"], soft: [], conf: [], withdrawn: [], updatedAt: "now", updatedBy: "mem@x.com" })));
+await env.withSecurityRulesDisabled(ctx => deleteDoc(doc(ctx.firestore(), "avail/mem_2031-07")));
+// R4: reminders from this month on (bookers all, members their own)
+for (const who of ["co", "admin"]) await t(`s2 ${who}: reminders from this month on`, assertSucceeds(q2(s2[who], "reminders", where("month", ">=", "2026-11"), limit(500))));
+await t("s2 member: own reminders from this month on", assertSucceeds(q2(mem, "reminders", where("uids", "array-contains", "mem"), where("month", ">=", "2026-11"))));
+await t("s2 member: can't list all reminders", assertFails(q2(mem, "reminders", where("month", ">=", "2026-11"), limit(500))));
+// R4: own jobs from a start date, and older ones on request (every role is booked on jobs)
+for (const [who, db] of Object.entries(s2)) {
+    const u = who === "admin" ? "primary" : who;
+    await t(`s2 ${who}: own jobs from the live start date`, assertSucceeds(q2(db, "jobs", where("crewUids", "array-contains", u), where("date", ">=", "2026-09-01"))));
+    await t(`s2 ${who}: own older jobs (Load older shows)`, assertSucceeds(q2(db, "jobs", where("crewUids", "array-contains", u), where("date", "<", "2026-09-01"))));
+}
+await t("s2 member: not someone else's jobs", assertFails(q2(mem2, "jobs", where("crewUids", "array-contains", "mem"), where("date", ">=", "2026-09-01"))));
+
 await t("disabled user loses access", (async () => {
     await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "users/co"), { status: "disabled" }));
     await assertFails(getDocs(collection(as("co"), "inventory")));
 })());
+
+// ===== Stage 3 (B4, B6, B7, B8, M11) =====
+// B6: big saves by non-Admins, sent through the app's real chunk() + commitTx (bundles.js), with the op lists the app builds.
+const S3 = { n: 0 };
+const s3id = i => "s3a" + String(i).padStart(2, "0");
+await (async () => {     // 80 assets in their own category, saved by an Admin (one bundle)
+    const ops = Array.from({ length: 80 }, (_, i) => ({ op: "set", col: "inventory", id: s3id(i), data: { kind: "detailed", category: "S3 Mics", brand: "Shure", model: "ULXD",
+        serialNo: "S3-" + i, itemSpace: "Store", itemLocation: "Rack A", condition: "Available", remarks: "-" } }));
+    await save(as("primary"), ops, true);
+})();
+const s3now = () => new Date().toISOString();
+const s3log = (by, action, assetId, extra) => ({ op: "set", col: "logs", id: "s3l" + (++S3.n), data: { at: s3now(), by: by + "@x.com", byUid: by, action, assetId, changes: [], note: "", ...extra } });
+// maintenance.js newTicketOps (mode "request") for detailed assets
+const s3fault = (by, from, n) => Array.from({ length: n }, (_, k) => { const i = from + k, tid = "s3t" + (++S3.n); return [
+    { op: "set", col: "maintenance", id: tid, data: { assetId: s3id(i), stage: "request", requestedByUid: by, faultDescription: "No signal", history: [{ stage: "request", at: s3now() }] } },
+    { op: "update", col: "inventory", id: s3id(i), data: { condition: "Faulty", faultStatus: "pending", condBefore: "Available", wfCol: "maintenance", wfRef: tid, wfStep: "request:" + S3.n, updatedAt: s3now(), updatedBy: by } },
+    s3log(by, "Maintenance request", s3id(i), { ticketId: tid })]; }).flat();
+// a save whose connection drops at the given transaction (the earlier ones went through)
+const flaky = (db, failAt) => { let n = 0; return new Proxy(db, { get(tg, k) {
+    if (k === "runTransaction") return fn => (++n === failAt ? Promise.reject(Object.assign(new Error("Connection lost"), { code: "unavailable" })) : tg.runTransaction(fn));
+    const v = tg[k]; return typeof v === "function" ? v.bind(tg) : v; } }); };
+const s3state = async (from, n) => { let faulty = 0, tickets = 0; for (let i = from; i < from + n; i++) { const d = await raw("inventory/" + s3id(i)); if (d.condition === "Faulty") { faulty++; if (await raw("maintenance/" + d.wfRef)) tickets++; } } return { faulty, tickets }; };
+const s3inStep = async (from, n) => { const b = await raw("invBundles/" + await bundleOf(s3id(from))); for (let i = from; i < from + n; i++) { const d = await raw("inventory/" + s3id(i)); if (JSON.stringify(b.items[s3id(i)], Object.keys(d).sort()) !== JSON.stringify(d, Object.keys(d).sort())) return false; } return true; };
+let s3at = 0;
+for (const n of [1, 10, 11, 12]) {
+    const from = s3at; s3at += n;
+    await t(`B6: a Member's fault report over ${n} asset(s) is saved whole (each part carries its own tickets)`, (async () => {
+        await assertSucceeds(save(mem, s3fault("mem", from, n)));
+        const st = await s3state(from, n);
+        if (st.faulty !== n || st.tickets !== n || !(await s3inStep(from, n))) throw new Error(JSON.stringify(st));
+    })());
+}
+await t("B6: a fault report stopped part-way leaves whole assets + tickets, and the rest finishes it with nothing doubled", (async () => {
+    const from = s3at; s3at += 12;
+    const ops = s3fault("mem", from, 12);
+    B.index.clear(); B.setTrusted(() => false);
+    let err = null;
+    try { await B.commitTx(flaky(mem, 2), NS, ops); } catch (e) { err = e; }
+    if (!err || !err.partial || err.partial.done !== 8) throw new Error("no partial info");
+    const mid = await s3state(from, 12);
+    if (mid.faulty !== 8 || mid.tickets !== 8 || !(await s3inStep(from, 12))) throw new Error("mid " + JSON.stringify(mid));
+    await assertSucceeds(save(mem, err.partial.rest));
+    const end = await s3state(from, 12);
+    const logs = (await Promise.all(ops.filter(o => o.col === "logs").map(o => raw("logs/" + o.id)))).filter(Boolean).length;
+    if (end.faulty !== 12 || end.tickets !== 12 || logs !== 12) throw new Error("end " + JSON.stringify(end) + " logs " + logs);
+})());
+await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "loans/S3L"), { status: "requested", requestedByUid: "mem", assigned: [], history: [] }));
+const s3approve = (from, n) => [{ op: "update", col: "loans", id: "S3L", data: { status: "approved", assigned: Array.from({ length: n }, (_, k) => ({ assetId: s3id(from + k) })), history: [{ status: "approved" }] } },
+    ...Array.from({ length: n }, (_, k) => [{ op: "update", col: "inventory", id: s3id(from + k), data: { condition: "On Loan", wfCol: "loans", wfRef: "S3L", wfStep: "approved:" + (++S3.n), updatedAt: s3now(), updatedBy: "coro@x.com" } },
+        s3log("coRO", "Loan approved", s3id(from + k), { ticketId: "S3L" })]).flat()];
+await t("B6: a Co-Admin's 12-unit loan approval stopped part-way: units saved, loan still waiting, the rest finishes it", (async () => {
+    const from = s3at; s3at += 12;
+    const ops = s3approve(from, 12);
+    B.index.clear(); B.setTrusted(() => false);
+    let err = null;
+    try { await B.commitTx(flaky(coRO, 2), NS, ops); } catch (e) { err = e; }
+    if (!err || !err.partial) throw new Error("no partial info");
+    if ((await raw("loans/S3L")).status !== "requested") throw new Error("loan moved before its units");
+    await assertSucceeds(save(coRO, err.partial.rest));
+    let onLoan = 0; for (let i = from; i < from + 12; i++) if ((await raw("inventory/" + s3id(i))).condition === "On Loan") onLoan++;
+    const logs = (await Promise.all(ops.filter(o => o.col === "logs").map(o => raw("logs/" + o.id)))).filter(Boolean).length;
+    if ((await raw("loans/S3L")).status !== "approved" || onLoan !== 12 || logs !== 12 || !(await s3inStep(from, 12))) throw new Error(`loan ${(await raw("loans/S3L")).status} onLoan ${onLoan} logs ${logs}`);
+})());
+await t("B6: a Co-Admin numbers 12 assets in a rack (rack positions only)", (async () => {
+    const from = s3at; s3at += 12;
+    await assertSucceeds(save(coRO, Array.from({ length: 12 }, (_, k) => ({ op: "update", col: "inventory", id: s3id(from + k), data: { rackPos: k + 1, updatedAt: s3now(), updatedBy: "coro@x.com" } }))));
+    if ((await raw("inventory/" + s3id(from + 11))).rackPos !== 12 || !(await s3inStep(from, 12))) throw new Error("not saved");
+})());
+await t("B6: a Co-Admin's condition rename over 14 assets saves the assets, then the list", (async () => {
+    // admin.js: assets first (no wf fields), then settings/conditions + one log line
+    const ids = Array.from({ length: 14 }, (_, k) => s3id(k));
+    for (const id of ids) await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "inventory/" + id), { condition: "Upgraded" }));
+    B.index.clear();
+    const ops = [...ids.map(id => ({ op: "update", col: "inventory", id, data: { condition: "Spare" } })),
+        { op: "set", col: "settings", id: "conditions", data: { list: [{ name: "Spare", short: "Sp", color: "warn", retired: false }], updatedAt: s3now(), updatedBy: "cocond@x.com" } },
+        s3log("coCond", "Condition renamed", "")];
+    await assertSucceeds(save(as("coCond"), ops));
+    if ((await raw("settings/conditions")).list[0].name !== "Spare" || (await raw("inventory/" + ids[13])).condition !== "Spare") throw new Error("not saved");
+})());
+
+// B4: a repeat import updates only the columns in the file (an update, not a set), through the column-edit rules.
+await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "inventory/wired1"), { rackPos: 4 }));
+await t("B4: a person who edits only some columns updates them on a repeat import; rack position stays", (async () => {
+    B.index.clear();
+    await assertSucceeds(save(crew, [{ op: "update", col: "inventory", id: "wired1", data: { itemLocation: "Cab 9", remarks: "re-imported", updatedAt: s3now(), updatedBy: "crew@x.com" } }]));
+    const d = await raw("inventory/wired1"), b = await raw("invBundles/" + await bundleOf("wired1"));
+    if (d.itemLocation !== "Cab 9" || d.rackPos !== 4 || b.items.wired1.rackPos !== 4 || b.items.wired1.itemLocation !== "Cab 9") throw new Error("not merged");
+})());
+await t("B4: ...but not a column they can't edit", assertFails(save(crew, [{ op: "update", col: "inventory", id: "wired1", data: { condition: "Sold", updatedAt: s3now(), updatedBy: "crew@x.com" } }])));
+
+// B7: two people saving at the same moment, from the same screen copy. Nothing is lost.
+const FV = B.Fv;
+await save(as("primary"), [{ op: "set", col: "inventory", id: "s3g", data: { kind: "general", category: "S3 Mics", brand: "Generic", model: "XLR", qty: 10, faultyQty: 1, faultPendingQty: 0, condition: "Available" } }], true);
+await t("B7: two Members report faulty units of one general asset from the same screen copy: both count", (async () => {
+    const rep = (who, n) => [{ op: "set", col: "maintenance", id: "s3q" + who, data: { stage: "request", assetId: "s3g", requestedByUid: who, faultQty: n } },
+        { op: "update", col: "inventory", id: "s3g", data: { faultyQty: FV.add(n), faultPendingQty: FV.add(n), wfCol: "maintenance", wfRef: "s3q" + who, wfStep: "request:" + who, updatedAt: s3now(), updatedBy: who } }];
+    B.index.clear(); B.setTrusted(() => false);
+    const first = rep("mem", 2), second = rep("mem2", 3);    // both built before either is saved
+    await B.commitTx(mem, NS, first);
+    await B.commitTx(mem2, NS, second);
+    const d = await raw("inventory/s3g"), b = await raw("invBundles/" + await bundleOf("s3g"));
+    if (d.faultyQty !== 6 || d.faultPendingQty !== 5 || b.items.s3g.faultyQty !== 6) throw new Error(`faulty ${d.faultyQty} pending ${d.faultPendingQty} bundle ${b.items.s3g.faultyQty}`);
+})());
+await env.withSecurityRulesDisabled(async c => {
+    const db = c.firestore();
+    await setDoc(doc(db, "loans/S3H"), { status: "approved", requestedByUid: "mem", assigned: [], history: [{ status: "approved", at: "t0" }] });
+    await setDoc(doc(db, "jobs/S3J"), { kind: "show", date: "2026-12-10", month: "2026-12", title: "S3", crew: [{ uid: "mem", name: "M", role: "ST" }], crewUids: ["mem"] });
+    await setDoc(doc(db, "shows/job_S3J"), { title: "S3", jobId: "S3J", crewUids: ["mem"], createdByUid: "mem", status: "out", venue: "LT1", items: [], history: [] });
+    await setDoc(doc(db, "jobs/S3K"), { kind: "show", date: "2026-12-11", month: "2026-12", title: "S3K", crew: [], crewUids: ["mem", "mem2"] });
+    await setDoc(doc(db, "shows/job_S3K"), { title: "S3K", jobId: "S3K", crewUids: ["mem", "mem2"], createdByUid: "mem", status: "out", venue: "LT1",
+        items: [{ name: "SM58", qty: 2, accounted: false }, { name: "XLR", qty: 4, accounted: false }], history: [] });
+    await setDoc(doc(db, "avail/mem2_2026-12"), { uid: "mem2", month: "2026-12", name: "", casualId: "", avail: ["10", "12"], soft: ["10"], conf: [], withdrawn: [] });
+    await setDoc(doc(db, "jobs/S3B"), { kind: "show", date: "2026-12-10", month: "2026-12", title: "S3B", crew: [{ uid: "mem2", name: "N", role: "ST" }], crewUids: ["mem2"] });
+});
+const both = (a, b) => Promise.all([a, b]);
+await t("B7: a loan's history: the borrower's step and a manager's note at once both stay", (async () => {
+    await both(save(mem, [{ op: "update", col: "loans", id: "S3H", data: { status: "collected", collectedAt: "t1", history: FV.union({ status: "collected", at: "t1" }) } }]),
+        save(coRO, [{ op: "update", col: "loans", id: "S3H", data: { history: FV.union({ status: "approved", at: "t2", note: "label added" }) } }]));
+    const h = (await raw("loans/S3H")).history;
+    if (h.length !== 3) throw new Error("history " + h.length);
+})());
+await t("B7: two bookers booking different days for one person at once: both stay", (async () => {
+    const book = (who, day, kind) => save(who, [{ op: "update", col: "avail", id: "mem_2026-12", data: { avail: FV.union(day), soft: kind === "S" ? FV.union(day) : FV.remove(day),
+        conf: kind === "C" ? FV.union(day) : FV.remove(day), withdrawn: FV.remove(day), updatedAt: s3now(), updatedBy: "booker" } }]);
+    await both(book(coRO, "07", "S"), book(as("coCond"), "08", "C"));
+    const d = await raw("avail/mem_2026-12");
+    if (!d.soft.includes("07") || !d.conf.includes("08") || !d.avail.includes("01")) throw new Error(JSON.stringify(d));
+})());
+await t("B7: a member marking a free day while a booker soft-books them for another: both stay", (async () => {
+    // availability.js saveMine sends only the day it adds, with the member's own name stamp
+    const me = await raw("users/mem");
+    await both(save(coRO, [{ op: "update", col: "avail", id: "mem_2026-12", data: { avail: FV.union("15"), soft: FV.union("15"), conf: FV.remove("15"), withdrawn: FV.remove("15"), updatedAt: s3now(), updatedBy: "booker" } }]),
+        save(mem, [{ op: "update", col: "avail", id: "mem_2026-12", data: { avail: FV.union("16"), times: { "16": "09:00-18:00" }, updatedAt: s3now(), updatedBy: "mem@x.com", name: me.displayName || "", casualId: me.casualId || "" } }]));
+    const d = await raw("avail/mem_2026-12");
+    if (!d.soft.includes("15") || !d.avail.includes("15") || !d.avail.includes("16") || !d.soft.includes("07")) throw new Error(JSON.stringify(d));
+})());
+await t("B7: a member withdrawing from a soft booking takes only that day out", (async () => {
+    const me = await raw("users/mem");
+    await assertSucceeds(save(mem, [{ op: "update", col: "avail", id: "mem_2026-12", data: { avail: FV.remove("15"), soft: FV.remove("15"), withdrawn: FV.union("15"), times: { "16": "09:00-18:00" },
+        updatedAt: s3now(), updatedBy: "mem@x.com", name: me.displayName || "", casualId: me.casualId || "" } }]));
+    const d = await raw("avail/mem_2026-12");
+    if (d.soft.includes("15") || !d.soft.includes("07") || !d.withdrawn.includes("15") || !d.conf.includes("08")) throw new Error(JSON.stringify(d));
+})());
+await t("B7: a member still can't add a soft booking for themselves that way", assertFails(save(mem, [{ op: "update", col: "avail", id: "mem_2026-12", data: { soft: FV.union("20"), updatedAt: s3now(), updatedBy: "mem@x.com" } }])));
+await t("B7: two crew adding venues at sign-out at once: both stay", (async () => {
+    const add = (who, v) => save(who, [{ op: "merge", col: "settings", id: "venues", data: { list: FV.union(v), colors: { [v]: "#123456" } } }]);
+    await both(add(mem, "S3 Hall A"), add(mem2, "S3 Hall B"));
+    const l = (await raw("settings/venues")).list;
+    if (!l.includes("S3 Hall A") || !l.includes("S3 Hall B")) throw new Error(l.join());
+})());
+// jobs.js jobCrewOp: the job's crew is read inside the save, and the shared sign-out list gets the same crew
+const crewAdd = (jobId, uid) => ({ op: "read", reads: [["jobs", jobId]], build: ([d]) => { const crewUids = [...new Set([...(d.crewUids || []), uid])];
+    return [{ op: "update", col: "jobs", id: jobId, data: { crew: [...(d.crew || []).filter(c => c.uid !== uid), { uid, name: uid, role: "ST" }], crewUids } },
+        { op: "update", col: "shows", id: "job_" + jobId, data: { crewUids, updatedAt: s3now(), updatedBy: "x" } }]; } });
+await t("B7: two bookers adding different people to one show at once: both stay (and its sign-out list matches)", (async () => {
+    await both(save(coRO, [crewAdd("S3J", "mem2")]), save(as("coCond"), [crewAdd("S3J", "memAll")]));
+    const j = await raw("jobs/S3J"), sh = await raw("shows/job_S3J");
+    if (j.crewUids.join() !== [...j.crewUids].join() || !["mem", "mem2", "memAll"].every(u => j.crewUids.includes(u) && j.crew.some(c => c.uid === u)) || sh.crewUids.join() !== j.crewUids.join())
+        throw new Error(JSON.stringify({ j: j.crewUids, s: sh.crewUids }));
+})());
+// shows.js saveSharedTicks: the list is read inside the save and only that line's tick changes
+const tickOp = (i, on) => ({ op: "read", reads: [["shows", "job_S3K"]], build: ([d]) => [{ op: "update", col: "shows", id: "job_S3K",
+    data: { items: d.items.map((it, k) => k === i ? { ...it, accounted: on } : it), updatedAt: s3now(), updatedBy: "x" } }] });
+await t("B7: two crew ticking different gear lines at once: both ticks stay", (async () => {
+    await both(save(mem, [tickOp(0, true)]), save(mem2, [tickOp(1, true)]));
+    const it = (await raw("shows/job_S3K")).items;
+    if (!it[0].accounted || !it[1].accounted) throw new Error(JSON.stringify(it));
+})());
+await t("B7: two bookers ticking crew roles for one person at once: both stay", (async () => {
+    const tick = (who, r) => save(who, [{ op: "merge", col: "crewRoles", id: "all", data: { roles: { mem: FV.union(r) }, updatedAt: s3now(), updatedBy: "booker" } }]);
+    await both(tick(coRO, "CRS"), tick(as("coCond"), "S3R"));
+    const r = (await raw("crewRoles/all")).roles.mem;
+    if (!r.includes("CRS") || !r.includes("S3R")) throw new Error(r.join());
+})());
+// B8: jobs.js dayStateOp when the person's month isn't loaded: read their record inside the save and clear the day only if booked
+await t("B8: taking someone off a show clears their booked day even when their month isn't loaded", (async () => {
+    const clear = { op: "read", reads: [["avail", "mem2_2026-12"]], build: ([d]) => !d || !(d.soft.includes("10") || d.conf.includes("10")) ? []
+        : [{ op: "update", col: "avail", id: "mem2_2026-12", data: { soft: FV.remove("10"), conf: FV.remove("10"), withdrawn: FV.remove("10"), updatedAt: s3now(), updatedBy: "coro@x.com" } }] };
+    const off = { op: "read", reads: [["jobs", "S3B"]], build: ([d]) => [{ op: "update", col: "jobs", id: "S3B", data: { crew: d.crew.filter(c => c.uid !== "mem2"), crewUids: d.crewUids.filter(u => u !== "mem2") } }] };
+    await assertSucceeds(save(coRO, [off, clear]));
+    const d = await raw("avail/mem2_2026-12");
+    if (d.soft.includes("10") || !d.avail.includes("10") || (await raw("jobs/S3B")).crewUids.length) throw new Error(JSON.stringify(d));
+})());
+// M11: the change record
+await t("M11: a member can't drop a bundle from the change record", (async () => {
+    const m = await raw("invMeta/changes"); const bundles = { ...m.bundles }; delete bundles[Object.keys(bundles)[0]];
+    await assertFails(setDoc(doc(mem, "invMeta/changes"), { ...m, seq: m.seq + 1, bundles }));
+})());
+await t("M11: a member can't rewrite more than 20 bundles in one save", (async () => {
+    const m = await raw("invMeta/changes"); const bundles = { ...m.bundles };
+    for (let i = 0; i < 21; i++) bundles["fake-" + i] = { cat: "X", v: m.seq + 1, n: 0, sz: 0 };
+    await assertFails(setDoc(doc(mem, "invMeta/changes"), { ...m, seq: m.seq + 1, bundles }));
+})());
+await t("M11: an ordinary member save still moves the change record on", (async () => {
+    const s0 = await metaSeq(); B.index.clear();
+    await assertSucceeds(save(as("condMem"), [{ op: "update", col: "inventory", id: "wired1", data: { condition: "Available" } }]));
+    if (await metaSeq() !== s0 + 1) throw new Error("seq");
+})());
+// ===== Stage 4a (B11) =====
+// The save path may now look up an asset (or its category's bundles) inside the transaction when this browser's copy
+// can't vouch for where it lives; that must work for a person who sees only some categories, also for a brand-new asset.
+await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "users/addCrew"), prof("addcrew@x.com", "Member", {
+    viewCats: ["Wired Mics"], editCats: ["Wired Mics"], editCols: ["remarks"], perm: permWith(MEM, { catalogue: { addDetailed: true, addGeneral: true } }) })));
+await t("stage 4a: a person seeing some categories adds an asset when the save has to look it up", (async () => {
+    const s0 = await metaSeq();
+    await assertSucceeds(save(as("addCrew"), [{ op: "set", col: "inventory", id: "s4new", data: { category: "Wired Mics", model: "S4", kind: "detailed" } }]));
+    const b = await raw("invBundles/" + await bundleOf("s4new")), m = await raw("invMeta/changes");
+    if (!b.items.s4new || m.seq !== s0 + 1 || m.recent[0].b !== "") throw new Error("not saved into its bundle, or no list marker");
+})());
+await t("stage 4a: ...and edits it the same way", assertSucceeds(save(as("addCrew"), [{ op: "update", col: "inventory", id: "s4new", data: { remarks: "x" } }])));
+
+// ===== Fix round A =====
+// H1: a Co-Admin's 10-unit approval stopped after part 1 (8 units On Loan for the loan, loan still "requested"), then a
+// reload. Approving again sends only the units not yet set aside plus the loan; rejecting instead puts the 8 back. Ops as loans.js builds them.
+// (fix-sync H15: a non-Admin part holds at most 8 assets, was 9.)
+const FA_PART = 8;
+await (async () => {
+    const ops = Array.from({ length: 20 }, (_, i) => ({ op: "set", col: "inventory", id: s3id(80 + i), data: { kind: "detailed", category: "S3 Mics", brand: "Shure", model: "ULXD",
+        serialNo: "FA-" + i, itemSpace: "Store", itemLocation: "Rack A", condition: "Available", remarks: "-" } }));
+    await save(as("primary"), ops, true);
+})();
+const faApprove = (lid, from, n) => [{ op: "update", col: "loans", id: lid, data: { status: "approved", assigned: Array.from({ length: n }, (_, k) => ({ assetId: s3id(from + k), prevCondition: "Available" })), history: [{ status: "approved" }] } },
+    ...Array.from({ length: n }, (_, k) => [{ op: "update", col: "inventory", id: s3id(from + k), data: { condition: "On Loan", wfCol: "loans", wfRef: lid, wfStep: "approved:" + (++S3.n), updatedAt: s3now(), updatedBy: "coro@x.com" } },
+        s3log("coRO", "Loan approved", s3id(from + k), { ticketId: lid })]).flat()];
+const faStop = async (lid, from) => {
+    await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "loans/" + lid), { status: "requested", requestedByUid: "mem", assigned: [], history: [] }));
+    B.index.clear(); B.setTrusted(() => false);
+    let err = null;
+    try { await B.commitTx(flaky(coRO, 2), NS, faApprove(lid, from, 10)); } catch (e) { err = e; }
+    let onLoan = 0; for (let i = from; i < from + 10; i++) if ((await raw("inventory/" + s3id(i))).wfRef === lid) onLoan++;
+    if (!err || !err.partial || onLoan !== FA_PART || (await raw("loans/" + lid)).status !== "requested") throw new Error(`setup: not stopped after ${FA_PART} units (${onLoan})`);
+};
+await t("Fix A H1: approving again after a stopped approval saves the last units and the loan (the 8 set aside aren't sent again)", (async () => {
+    await faStop("FAL1", 80);
+    const all = faApprove("FAL1", 80, 10), rest = Array.from({ length: 10 - FA_PART }, (_, k) => s3id(80 + FA_PART + k));
+    await assertSucceeds(save(coRO, all.filter(o => o.col === "loans" || rest.includes(o.id) || (o.data && rest.includes(o.data.assetId)))));
+    const l = await raw("loans/FAL1");
+    let onLoan = 0; for (let i = 80; i < 90; i++) if ((await raw("inventory/" + s3id(i))).condition === "On Loan") onLoan++;
+    if (l.status !== "approved" || l.assigned.length !== 10 || onLoan !== 10 || !(await s3inStep(80, 10))) throw new Error(`loan ${l.status} onLoan ${onLoan}`);
+})());
+await t("Fix A H1: rejecting a loan with 8 units set aside by a stopped approval puts them back to Available", (async () => {
+    await faStop("FAL2", 90);
+    const ops = [{ op: "update", col: "loans", id: "FAL2", data: { status: "rejected", rejectReason: "no", rejectedBy: "coro@x.com", rejectedAt: s3now(), history: [{ status: "rejected" }] } },
+        s3log("coRO", "Loan rejected", "", { ticketId: "FAL2" }),
+        ...Array.from({ length: FA_PART }, (_, k) => ({ op: "update", col: "inventory", id: s3id(90 + k), data: { condition: "Available", wfCol: "loans", wfRef: "FAL2", wfStep: "rejected:" + (++S3.n), updatedAt: s3now(), updatedBy: "coro@x.com" } }))];
+    await assertSucceeds(save(coRO, ops));
+    let avail = 0; for (let i = 90; i < 100; i++) if ((await raw("inventory/" + s3id(i))).condition === "Available") avail++;
+    if ((await raw("loans/FAL2")).status !== "rejected" || avail !== 10 || !(await s3inStep(90, 10))) throw new Error("avail " + avail);
+})());
+await t("Fix A H1: ...but the borrower can't move those units themselves (the app asks them to get a loan manager)", (async () => {
+    await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "inventory/" + s3id(90)), { condition: "On Loan", wfCol: "loans", wfRef: "FAL2", wfStep: "approved:x" }));
+    await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "loans/FAL2"), { status: "requested" }));
+    await assertFails(save(mem, [{ op: "update", col: "loans", id: "FAL2", data: { status: "cancelled", cancelledAt: s3now(), history: [{ status: "cancelled" }] } },
+        { op: "update", col: "inventory", id: s3id(90), data: { condition: "Available", wfCol: "loans", wfRef: "FAL2", wfStep: "cancelled:1", updatedAt: s3now(), updatedBy: "mem@x.com" } }]));
+})());
+// ===== Stage 5 (B5) =====
+const co5 = as("co5");
+// A finished round's lines go in part records (auditLines/{roundId}_{n}) written in the same batch that closes the round.
+const s5line = (i, checked) => ({ id: "asset" + String(i).padStart(15, "0"), label: "SM58 #" + i + " (Internal 10" + i + ")", model: "Shure SM58 Vocal Microphone",
+    category: "Wired Mics", location: "Rack " + (i % 40) + " / Drawer " + (i % 7), condition: "Available", qty: 1, checked,
+    by: checked ? "Farah Binte Abdullah" : "", at: checked ? "2026-11-20T09:15:00.000Z" : "" });
+const s5lines = n => Array.from({ length: n }, (_, i) => s5line(i, i % 3 !== 0));
+const s5big = s5lines(5000);
+const s5bytes = Buffer.byteLength(JSON.stringify(s5big));
+await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    const put = (p, d) => setDoc(doc(db, p), d);
+    await put("users/co5", prof("co5@x.com", "Co-Admin"));     // "co" is disabled by the check before the Stage 3 block
+    for (const id of ["B5a", "B5b", "B5c", "B5d"]) await put("audits/" + id, { status: "open", venue: "Warehouse", name: "Nov", shards: 1 });
+    await put("audits/B5old", { status: "closed", venue: "Warehouse", name: "Oct", closedAt: "2026-10-30T10:00:00Z", summary: { total: 1, checked: 1, parts: 1 } });
+    await put("auditLines/B5old_0", { roundId: "B5old", part: 0, items: [s5line(1, true)] });
+});
+const s5rejects = async (p, re) => { try { await p; } catch (e) { if (re.test(String(e.message))) { console.log("  (refused with: " + String(e.message).split("\n")[0].slice(0, 160) + ")"); return; } throw new Error("refused for another reason: " + e.message); } throw new Error("was accepted"); };
+// the bug: 5,000 lines inside the round's own record are over Firestore's 1 MiB per record, so the round can't be finished
+await t(`s5 B5 bug: finishing a 5,000-asset round with its lines inside the record fails (${Math.round(s5bytes / 1024)} KB > 1 MiB)`,
+    s5rejects(updateDoc(doc(co5, "audits/B5a"), { status: "closed", closedAt: "2026-11-20T10:00:00Z", summary: { total: 5000, checked: 3333, discrepancies: 0, items: s5big } }),
+        /maximum|too large|exceeds|size/i));
+const s5parts = items => { const out = []; for (let i = 0; i < items.length; i += 2000) out.push(items.slice(i, i + 2000)); return out; };
+const s5finish = (who, rid, parts, extra = {}) => {
+    const b = writeBatch(who);
+    b.update(doc(who, "audits/" + rid), { status: "closed", closedAt: "2026-11-20T10:00:00Z", summary: { total: 5000, checked: 3333, discrepancies: 0, parts: parts.length }, ...extra });
+    parts.forEach((p, n) => b.set(doc(who, `auditLines/${rid}_${n}`), { roundId: rid, part: n, items: p }));
+    b.delete(doc(who, `checkTicks/${rid}_0`));
+    return b.commit();
+};
+await t("s5 B5 fix: the same round finishes with its lines in 3 part records, in one batch", assertSucceeds(s5finish(co5, "B5a", s5parts(s5big))));
+await t("s5 B5: history readers read the parts", assertSucceeds(getDoc(doc(co5, "auditLines/B5a_2")).then(d => { if (d.data().items.length !== 1000) throw new Error("wrong part"); })));
+await t("s5 B5: members without check history can't read the parts", assertFails(getDoc(doc(mem, "auditLines/B5a_0"))));
+await t("s5 B5: a part can't be written for a round that is not being finished in the same batch", assertFails(setDoc(doc(co5, "auditLines/B5b_0"), { roundId: "B5b", part: 0, items: [] })));
+await t("s5 B5: ...nor added to a round already finished", assertFails(setDoc(doc(co5, "auditLines/B5old_1"), { roundId: "B5old", part: 1, items: [] })));
+await t("s5 B5: ...nor changed afterwards", assertFails(updateDoc(doc(co5, "auditLines/B5a_0"), { items: [] })));
+await t("s5 B5: a part beyond the round's count is refused", assertFails(s5finish(co5, "B5b", [[s5line(1, true)], [s5line(2, true)]], { summary: { total: 2, checked: 2, parts: 1 } })));
+await t("s5 B5: a part under another round's id is refused", assertFails((() => { const b = writeBatch(co5);
+    b.update(doc(co5, "audits/B5c"), { status: "closed", summary: { total: 1, checked: 1, parts: 1 } }); b.set(doc(co5, "auditLines/B5a_7"), { roundId: "B5c", part: 0, items: [] }); return b.commit(); })()));
+await t("s5 B5: a part with extra fields is refused", assertFails((() => { const b = writeBatch(co5);
+    b.update(doc(co5, "audits/B5c"), { status: "closed", summary: { total: 1, checked: 1, parts: 1 } }); b.set(doc(co5, "auditLines/B5c_0"), { roundId: "B5c", part: 0, items: [], note: "x" }); return b.commit(); })()));
+await t("s5 B5: ...while the same batch without them is accepted", assertSucceeds((() => { const b = writeBatch(co5);
+    b.update(doc(co5, "audits/B5c"), { status: "closed", summary: { total: 1, checked: 1, parts: 1 } }); b.set(doc(co5, "auditLines/B5c_0"), { roundId: "B5c", part: 0, items: [] }); return b.commit(); })()));
+await t("s5 B5: a member can't write parts (no check.rounds)", assertFails(s5finish(mem, "B5d", [[s5line(1, true)]], { summary: { total: 1, checked: 1, parts: 1 } })));
+await t("s5 B5: a member can't delete parts", assertFails(deleteDoc(doc(mem, "auditLines/B5old_0"))));
+await t("s5 B5: deleting a round from History deletes its parts in the same batch", assertSucceeds((() => { const b = writeBatch(co5);
+    b.delete(doc(co5, "audits/B5a")); [0, 1, 2].forEach(n => b.delete(doc(co5, `auditLines/B5a_${n}`))); return b.commit(); })()));
+// the rules from before this stage (the same file without the part records): what the new app meets if it is uploaded first
+const oldRulesText = readFileSync(new URL("../firestore.rules", import.meta.url), "utf8").replace(/\n    \/\/ ---------- B5:[\s\S]*?(?=\n    \/\/ ---------- ticks:)/, "\n");
+const envOld = await initializeTestEnvironment({ projectId: "demo-showbase-oldrules", firestore: { rules: oldRulesText } });
+await envOld.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, "users/co"), prof("co@x.com", "Co-Admin"));
+    for (const id of ["O1", "O2"]) await setDoc(doc(db, "audits/" + id), { status: "open", venue: "Warehouse", name: "Nov", shards: 1 });
+});
+const coOld = envOld.authenticatedContext("co", { email: "co@x.com", email_verified: true }).firestore();
+await t("s5 B5 old rules: the part records are refused as a whole batch (the app then falls back)", assertFails(s5finish(coOld, "O1", [[s5line(1, true)]], { summary: { total: 1, checked: 1, parts: 1 } })));
+await t("s5 B5 old rules: ...nothing was saved, the round is still open", envOld.withSecurityRulesDisabled(async ctx => {
+    if ((await getDoc(doc(ctx.firestore(), "audits/O1"))).data().status !== "open") throw new Error("half saved");
+}));
+await t("s5 B5 old rules: the fallback (lines inside the round, a small round) is accepted", assertSucceeds(updateDoc(doc(coOld, "audits/O1"),
+    { status: "closed", closedAt: "2026-11-20T10:00:00Z", summary: { total: 500, checked: 400, discrepancies: 0, items: s5lines(500) } })));
+await envOld.cleanup();
+// ===== Fix round B (H12) =====
+// Admins follow pending sign-ups live (people.js watch with pending); the rules let exactly Admins list them.
+await t("H12: an Admin lists pending sign-ups", assertSucceeds(q2(as("admin2"), "users", where("status", "==", "pending"))));
+await t("H12: a Co-Admin who books crew can't list pending sign-ups", assertFails(q2(co, "users", where("status", "==", "pending"))));
+await t("H12: a Co-Admin who resets passwords can't either", assertFails(q2(as("coPw"), "users", where("status", "==", "pending"))));
+await t("H12: a Member can't either", assertFails(q2(mem, "users", where("status", "==", "pending"))));
 
 await env.cleanup();
 const passed = results.filter(r => r[1]).length;

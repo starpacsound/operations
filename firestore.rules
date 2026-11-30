@@ -263,11 +263,15 @@ service cloud.firestore {
     match /invMeta/changes {
       allow read: if active();
       allow create: if isAdmin();
+      // M11: a save never drops a bundle from the record, and changes at most 20 of them (a non-Admin save holds at
+      // most 10 assets, each in one old and one new bundle). No look-ups, so it costs nothing extra.
       allow update: if isAdmin()
         || (active() && request.resource.data.keys().hasOnly(['seq', 'bundles', 'recent', 'updatedAt'])
             && request.resource.data.seq == resource.data.seq + 1
             && request.resource.data.recent is list && request.resource.data.recent.size() <= 300
-            && request.resource.data.bundles is map);
+            && request.resource.data.bundles is map
+            && request.resource.data.bundles.diff(resource.data.get('bundles', {})).removedKeys().size() == 0
+            && request.resource.data.bundles.diff(resource.data.get('bundles', {})).affectedKeys().size() <= 20);
       allow delete: if isAdmin();
     }
 
@@ -445,6 +449,27 @@ service cloud.firestore {
       allow read: if (can('check', 'view') && resource.data.status == 'open') || can('check', 'history');
       allow create: if can('check', 'rounds') && request.resource.data.status == 'open';
       allow update: if can('check', 'rounds') && resource.data.status == 'open';   // finishing freezes the record
+      allow delete: if can('check', 'deleteHistory');
+    }
+
+    // ---------- B5: a finished round's item lines, in parts beside it: auditLines/{roundId}_{n} ----------
+    // { roundId, part, items: [...] }. Written only in the batch that finishes the round: the round is open before
+    // that batch and closed after it, and says how many parts it has. Never changed afterwards.
+    // Look-ups per part written: your profile (shared by every op in the batch), the round before and after = 3.
+    match /auditLines/{lineDoc} {
+      function okPart() {
+        let d = request.resource.data;
+        let rid = d.roundId;
+        return d.keys().hasOnly(['roundId', 'part', 'items'])
+          && rid is string && d.part is int && d.items is list
+          && lineDoc == rid + '_' + string(d.part)
+          && get(/databases/$(db)/documents/audits/$(rid)).data.status == 'open'
+          && getAfter(/databases/$(db)/documents/audits/$(rid)).data.status == 'closed'
+          && d.part >= 0 && d.part < getAfter(/databases/$(db)/documents/audits/$(rid)).data.summary.parts;
+      }
+      allow read: if can('check', 'history');
+      allow create: if can('check', 'rounds') && okPart();
+      allow update: if false;
       allow delete: if can('check', 'deleteHistory');
     }
 

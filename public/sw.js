@@ -3,9 +3,10 @@
 // Network first for the app's own files: every load asks the server (so an upload reaches people at once)
 // and only falls back to the saved copy when there's no connection. Firebase, Google and other sites are
 // never touched: live data always comes straight from Firestore.
-// Bump VERSION with each release so old saved copies are cleared.
+// The version comes from js/version.js (one place for the whole app): a new number there clears old saved copies.
 // =====================================================================
-const VERSION = "showbase-v5.19.1";
+importScripts("js/version.js");
+const VERSION = "showbase-v" + APP_VERSION;
 
 self.addEventListener("install", e => {
     e.waitUntil(caches.open(VERSION).then(c => c.addAll(["./", "./index.html", "./manifest.webmanifest", "./icons/icon-192.png"])).catch(() => {}));

@@ -27,11 +27,8 @@ async function logoAsPng() {
     });
 }
 
-const pdfDate = (d, withTime) => {
-    const x = new Date(String(d).length === 10 ? d + "T00:00:00" : d);
-    if (isNaN(x)) return pdfText(d || "");
-    return x.toLocaleString(undefined, withTime ? { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" } : { day: "2-digit", month: "short", year: "numeric" });
-};
+// Timestamps in Singapore time, calendar dates as stored (fmtWhen in core.js).
+const pdfDate = (d, withTime) => fmtWhen(d, withTime && !isDateOnly(d) ? { ...DATE_OPTS, ...TIME_OPTS } : DATE_OPTS) || pdfText(d || "");
 
 // Starts an A4 report. meta: up to 3 short lines shown top-right.
 async function newReport({ title, orientation, meta }) {
@@ -41,7 +38,7 @@ async function newReport({ title, orientation, meta }) {
     if (typeof doc.autoTable !== "function") throw new Error("The PDF table plugin didn't load. Reload the page and try again.");
     const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight(), M = 12;
     const name = pdfText(appName());
-    const generated = pdfDate(new Date().toISOString(), true);
+    const generated = pdfDate(new Date().toISOString(), true) + " SGT";
     const logo = await logoAsPng();
 
     doc.setFillColor(42, 47, 55);

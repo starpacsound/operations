@@ -17,7 +17,14 @@ const isLoanOverdue = l => ["collected", "returnRequested"].includes(l.status) &
 const loanTbc = l => !!l.returnTbc && !l.returnDate;
 const loanReturnText = l => loanTbc(l) ? "TBC" : fmtDate(l.returnDate);   // for display
 const loanReturnRaw = l => loanTbc(l) ? "TBC" : (l.returnDate || "");      // for logs / messages
-const isLoanTbcLong = l => ["collected", "returnRequested"].includes(l.status) && loanTbc(l) && daysBetween(String(l.collectedAt || l.collectDate).slice(0, 10), today()) > 30;
+const isLoanTbcLong = l => ["collected", "returnRequested"].includes(l.status) && loanTbc(l) && daysBetween(calDay(l.collectedAt || l.collectDate), today()) > 30;
+// H1: a big save goes in parts, and the loan's own change comes last. A unit already moved by an earlier part that
+// stopped (and was lost with a reload) carries this loan in wfRef and the step in wfStep: it is not moved or logged
+// again, and a unit set aside by a stopped approval (loan still "requested") can be picked again or released.
+const loanStepDone = (a, loanId, step) => !!a && a.wfCol === "loans" && a.wfRef === loanId && String(a.wfStep || "").startsWith(step + ":");
+const setAsideFor = (a, loanId) => !!a && a.condition === "On Loan" && loanStepDone(a, loanId, "approved");
+const releaseAsideOps = (l, step, keep) => inventory.filter(a => setAsideFor(a, l.id) && !(keep || []).includes(a.id))
+    .flatMap(a => wfAssetOps(a, { condition: "Available" }, "loans", l.id, step).ops);
 // The "Return date TBC" tick: clears and disables the date box.
 const tbcTickHtml = (id, on) => `<label class="check-inline tbc-tick"><input type="checkbox" id="${id}" ${on ? "checked" : ""}> Return date TBC</label>`;
 function bindTbcTick(root, tickSel, dateSel, after) {
@@ -135,7 +142,7 @@ function renderLoans() {
     const oldLoansBar = () => oldLoansAt
         ? `<p class="muted small old-bar">Finished loans loaded ${esc(fmtDateTime(new Date(oldLoansAt).toISOString()))}, kept on this device for 3 hours. <button type="button" class="link-btn" data-old-loans="refresh">Refresh</button></p>`
         : `<p class="muted small old-bar">${oldLoading ? "Loading finished loans…" : `Only loans finished since you opened the app are listed. <button type="button" class="btn btn-sm" data-old-loans="load">Load all finished loans</button>`}</p>`;
-    if (seeAll && !oldLoansAt && !oldLoading && (stF === "history" || q)) setTimeout(loadFinishedLoans, 0);   // looking for a past loan: fetch them
+    if (!oldLoansAt && !oldLoading && (stF === "history" || q)) setTimeout(loadFinishedLoans, 0);   // looking for a past loan: fetch them
     const none = `<div class="empty-state">No loans match${q ? ` “${esc(q)}”` : ""}. <button type="button" class="link-btn" onclick="clearLoanFilters()">Clear search</button></div>`;
     let html;
     if (seeAll) {
@@ -156,14 +163,14 @@ function renderLoans() {
         html = section("My active loans", "", active, `No active loans. Use <b>+ Request Loan</b> to borrow gear.`) +
             (past.length ? section("Past loans", "", past, "") : "");
     }
-    host.innerHTML = filtering && !html ? none : html + (seeAll ? oldLoansBar() : "");
+    host.innerHTML = filtering && !html ? none : html + oldLoansBar();
 }
 // ---------- v5.11: finished loans load on request (loan managers only keep open loans live) ----------
 let prevLiveLoanIds = new Set(), oldLoading = false;
 function mergeLoans() {
     const live = new Set(liveLoans.map(l => l.id));
     loans = [...liveLoans, ...oldLoans.filter(l => !live.has(l.id))];
-    dataChanged();
+    dataChanged("loans");
 }
 // A loan that just left the live list (returned, rejected, cancelled) is read once and added to the finished ones.
 function keepJustClosed(rows) {
@@ -179,16 +186,20 @@ function keepJustClosed(rows) {
 async function loadFinishedLoans(force) {
     if (oldLoading) return;
     oldLoading = true;
+    const gen = listGen;   // H4: an answer that arrives after sign-out is dropped
     try {
+        // R4: borrowers' own finished loans load the same way (their live list holds only open ones now).
+        const seeAll = can("loans", "manage") || can("loans", "viewAll"), mine = seeAll ? [] : [["requestedByUid", "==", authUser.uid]];
         const r = await Bundles.cachedList(store, oldKey("loans"),
-            () => store.getAll("loans", { where: [["status", "in", ["returned", "rejected", "cancelled"]]] }), force);
+            () => store.getAll("loans", { where: [...mine, ["status", "in", ["returned", "rejected", "cancelled"]]] }), force);
+        if (gen !== listGen) return;
         const byId = new Map(r.rows.map(l => [l.id, l]));
         oldLoans.forEach(l => byId.set(l.id, l));                 // what closed while the app was open is fresher
         oldLoans = [...byId.values()]; oldLoansAt = r.at;
         mergeLoans();
-    } catch (err) { toast(friendlyError(err), "err"); }
-    oldLoading = false;
-    renderLoans();
+    } catch (err) { if (gen === listGen) toast(friendlyError(err), "err"); }
+    finally { oldLoading = false; }
+    if (gen === listGen) renderLoans();
 }
 
 function clearLoanFilters() {
@@ -217,7 +228,8 @@ $("loans-container").addEventListener("click", e => {
         return: requestReturn, receive: openLoanReceive, void: voidLoan, setdate: setLoanReturnDate })[b.dataset.loan](l);
 });
 
-const loanHist = (l, status, note) => [...(l.history || []), { status, at: nowIso(), by: myEmail(), note: note || "" }];
+// B7: the new step is added to the stored history, so two people moving the loan at once both show
+const loanHist = (l, status, note) => Fv.union({ status, at: nowIso(), by: myEmail(), note: note || "" });
 
 // ---------- Request ----------
 function openLoanRequest() {
@@ -315,21 +327,24 @@ function openLoanRequest() {
 // ---------- Approve: pick exact units ----------
 function openLoanApprove(l) {
     if (!can("loans", "manage")) return;
+    const saveKey = "loan-approve:" + l.id;
     const slots = []; // { line, input }
     const linesHtml = (l.items || []).map((it, li) => `<div class="fulfil-line">
         <h4>${esc(it.qty)} × ${esc(it.name)} ${it.model ? `<span class="muted small">${equipmentList().find(e => e.name === it.name) ? `${equipmentList().find(e => e.name === it.name).available} available` : ""}</span>` : `<span class="muted small">custom item - pick any unit</span>`}</h4>
         ${Array.from({ length: it.qty }, (_, k) => `<div class="slot" data-slot="${li}-${k}">
-            <input type="text" data-combo="loanAsset" data-combo-strict="1" data-model="${esc((it.brand || "") + "|" + (it.model || ""))}" data-line="${li}" autocomplete="off"
+            <input type="text" data-combo="loanAsset" data-combo-strict="1" data-model="${esc((it.brand || "") + "|" + (it.model || ""))}" data-line="${li}" data-loan="${esc(l.id)}" autocomplete="off"
                 placeholder="Type or scan Equipment ID: Asset No, Serial, Internal No" aria-label="Unit ${k + 1} for ${esc(it.name)}">
             <button type="button" class="icon-btn" data-clear-slot title="Leave this unit out" aria-label="Clear">✕</button>
             <div class="unit-card hidden"></div></div>`).join("")}
     </div>`).join("");
+    const aside = inventory.filter(a => setAsideFor(a, l.id));
     showModal({
         title: "Approve loan", size: "lg", body: `
         <form id="la-form" class="form-stack" novalidate>
             <div class="ticket-summary"><div class="asset-cell"><b>${esc(l.requestedByName || l.requestedBy)}</b><span>${esc(l.requestedBy)}</span></div>
                 <div><span class="muted small">${fmtDate(l.collectDate)} → ${loanReturnText(l)}</span><p class="desc">${esc(l.reason || "No reason given")}</p></div></div>
             <p class="muted small" style="margin:0">Assign the exact unit for each item. Details fill in automatically, and the units are set to <b>On Loan</b> when you approve.</p>
+            ${aside.length ? `<p class="muted small" style="margin:0">${plural(aside.length, "unit")} already set aside for this loan by an approval that stopped part-way ${aside.length === 1 ? "is" : "are"} picked below.</p>` : ""}
             ${linesHtml}
             <div class="field"><label for="la-note">Note to borrower <span class="hint">optional</span></label><input type="text" id="la-note" placeholder="e.g. Collect from the Mic Store after 2pm"></div>
             <p id="la-error" class="error-msg hidden"></p>
@@ -347,31 +362,43 @@ function openLoanApprove(l) {
             root.addEventListener("combo:pick", e => { if (e.target.dataset.combo === "loanAsset") fill(e.target, e.detail.data); });
             root.addEventListener("input", e => { if (e.target.dataset.combo === "loanAsset" && e.target.dataset.assetId) fill(e.target, null); });
             root.addEventListener("click", e => { const c = e.target.closest("[data-clear-slot]"); if (c) { const inp = c.parentElement.querySelector("input"); inp.value = ""; fill(inp, null); } });
+            aside.forEach(a => {
+                const free = Array.from(root.querySelectorAll("input[data-combo='loanAsset']")).filter(i => !i.dataset.assetId);
+                const inp = free.find(i => lc(i.dataset.model) === lc(`${a.brand || ""}|${a.model || ""}`)) || free.find(i => lc(i.dataset.model.split("|")[1]) === lc(a.model)) || free[0];
+                if (inp) { inp.value = assetLabel(a); fill(inp, a); }
+            });
             root.querySelector("#la-form").addEventListener("submit", async e => {
                 e.preventDefault();
                 const err = m => { const p = root.querySelector("#la-error"); p.textContent = m; p.classList.remove("hidden"); };
+                // B6: the last press stopped part-way (some units are already On Loan): send just the rest.
+                if (unfinishedSaves.has(saveKey)) {
+                    try { await commitOps([], { resume: saveKey }); closeDynModal(); toast("Approved · all units set to On Loan"); } catch (er) { err(friendlyError(er)); }
+                    return;
+                }
                 const picked = Array.from(root.querySelectorAll("input[data-combo='loanAsset']")).filter(i => i.dataset.assetId);
                 const typedButNotPicked = Array.from(root.querySelectorAll("input[data-combo='loanAsset']")).filter(i => i.value.trim() && !i.dataset.assetId);
                 if (typedButNotPicked.length) return err("Choose each unit from the suggestions list (or clear it with ✕).");
                 if (!picked.length) return err("Assign at least one unit.");
                 const ids = picked.map(i => i.dataset.assetId);
                 if (new Set(ids).size !== ids.length) return err("The same unit is assigned twice.");
-                const unitsUnavailable = ids.map(assetById).filter(a => !a || a.condition !== "Available");
+                const unitsUnavailable = ids.map(assetById).filter(a => !a || (a.condition !== "Available" && !setAsideFor(a, l.id)));
                 if (unitsUnavailable.length) return err(`${unitsUnavailable.map(a => a ? assetLabel(a) : "A unit").join(", ")} is no longer Available.`);
                 const note = root.querySelector("#la-note").value.trim();
                 const assigned = picked.map(i => { const a = assetById(i.dataset.assetId); return {
                     assetId: a.id, label: assetLabel(a), brand: a.brand || "", model: a.model || "", category: a.category || "",
-                    serialNo: dv(a.serialNo), assetNo: dv(a.assetNo), internalAssetNo: dv(a.internalAssetNo), prevCondition: a.condition, line: +i.dataset.line }; });
+                    serialNo: dv(a.serialNo), assetNo: dv(a.assetNo), internalAssetNo: dv(a.internalAssetNo), prevCondition: setAsideFor(a, l.id) ? "Available" : a.condition, line: +i.dataset.line }; });
                 const ops = [{ op: "update", col: "loans", id: l.id, data: {
                     status: "approved", assigned, approvedBy: myEmail(), approvedAt: nowIso(), approveNote: note, history: loanHist(l, "approved", note) } }];
                 assigned.forEach(u => {
                     const a = assetById(u.assetId);
+                    if (setAsideFor(a, l.id)) return;            // H1: already On Loan for this loan (and logged)
                     const m = wfAssetOps(a, { condition: "On Loan" }, "loans", l.id, "approved");
                     ops.push(...m.ops, makeLog("Loan approved", a, m.changes, `${l.requestedByName || l.requestedBy} · return ${loanReturnRaw(l)}`, { ticketId: l.id }));
                 });
+                ops.push(...releaseAsideOps(l, "released", ids));   // set aside earlier but left out now: back on the shelf
                 const short = (l.items || []).reduce((s, x) => s + x.qty, 0) - assigned.length;
                 try {
-                    await commitOps(ops);
+                    await commitOps(ops, { resume: saveKey });
                     closeDynModal();
                     toast(`Approved · ${plural(assigned.length, "unit")} set to On Loan${short > 0 ? ` (${short} not assigned)` : ""}`);
                 } catch (er) { err(friendlyError(er)); }
@@ -387,19 +414,24 @@ async function rejectLoan(l) {
     try {
         await commitOps([
             { op: "update", col: "loans", id: l.id, data: { status: "rejected", rejectReason: reason, rejectedBy: myEmail(), rejectedAt: nowIso(), history: loanHist(l, "rejected", reason) } },
-            makeLog("Loan rejected", { label: loanItemsText(l) }, [], `${l.requestedByName || l.requestedBy}: ${reason}`, { ticketId: l.id })
-        ]);
+            makeLog("Loan rejected", { label: loanItemsText(l) }, [], `${l.requestedByName || l.requestedBy}: ${reason}`, { ticketId: l.id }),
+            ...releaseAsideOps(l, "rejected")                // H1: units set aside by an approval that stopped part-way
+        ], { resume: "loan-reject:" + l.id });
         toast("Loan request rejected");
     } catch (er) { toast(friendlyError(er), "err"); }
 }
 
 async function cancelLoanRequest(l) {
+    // H1: only a loan manager can put units set aside by a stopped approval back (the borrower's cancel can't move assets).
+    const manage = can("loans", "manage");
+    if (!manage && inventory.some(a => setAsideFor(a, l.id))) return toast("Some units were already set aside for this request. Ask a loan manager to reject it, so they go back on the shelf.", "err");
     if (!(await uiConfirm({ title: "Cancel this request?", message: loanItemsText(l), confirmText: "Cancel request", cancelText: "Keep it" }))) return;
     try {
         await commitOps([
             { op: "update", col: "loans", id: l.id, data: { status: "cancelled", cancelledAt: nowIso(), history: loanHist(l, "cancelled") } },
-            makeLog("Loan cancelled", { label: loanItemsText(l) }, [], "Cancelled by borrower", { ticketId: l.id })
-        ]);
+            makeLog("Loan cancelled", { label: loanItemsText(l) }, [], "Cancelled by borrower", { ticketId: l.id }),
+            ...(manage ? releaseAsideOps(l, "cancelled") : [])
+        ], { resume: "loan-cancel:" + l.id });
         toast("Request cancelled");
     } catch (er) { toast(friendlyError(er), "err"); }
 }
@@ -470,13 +502,13 @@ function openLoanReceiveMany(list) {
                     ops.push({ op: "update", col: "loans", id: l.id, data: { status: "returned", returnedAt: nowIso(), receivedBy: myEmail(), receiveNote: note, history: loanHist(l, "returned", note) } });
                     (l.assigned || []).forEach(u => {
                         const i = k++, a = assetById(u.assetId);
-                        if (!a) return;
+                        if (!a || loanStepDone(a, l.id, "returned")) return;   // H1: done by a save that stopped part-way
                         const m = wfAssetOps(a, { condition: root.querySelector(`#rm-cond-${i}`).value, itemSpace: root.querySelector(`#rm${i}-space`).value.trim(), itemLocation: root.querySelector(`#rm${i}-loc`).value.trim() }, "loans", l.id, "returned");
                         ops.push(...m.ops, makeLog("Loan returned", a, m.changes, [l.requestedByName || l.requestedBy, note].filter(Boolean).join(" · "), { ticketId: l.id }));
                     });
                 });
                 try {
-                    await commitOps(ops);
+                    await commitOps(ops, { resume: "loan-receive:" + list.map(l => l.id).join(",") });
                     closeDynModal();
                     toast(`${plural(list.length, "loan")} closed - units are back in the catalogue`);
                 } catch (er) { const p = root.querySelector("#rm-error"); p.textContent = friendlyError(er); p.classList.remove("hidden"); }
@@ -545,12 +577,12 @@ function openLoanReceive(l) {
                 const ops = [{ op: "update", col: "loans", id: l.id, data: { status: "returned", returnedAt: nowIso(), receivedBy: myEmail(), receiveNote: note, history: loanHist(l, "returned", note) } }];
                 (l.assigned || []).forEach((u, i) => {
                     const a = assetById(u.assetId);
-                    if (!a) return;
+                    if (!a || loanStepDone(a, l.id, "returned")) return;   // H1: done by a save that stopped part-way
                     const m = wfAssetOps(a, { condition: root.querySelector(`#rc-cond-${i}`).value, itemSpace: root.querySelector(`#rc${i}-space`).value.trim(), itemLocation: root.querySelector(`#rc${i}-loc`).value.trim() }, "loans", l.id, "returned");
                     ops.push(...m.ops, makeLog("Loan returned", a, m.changes, [l.requestedByName || l.requestedBy, note].filter(Boolean).join(" · "), { ticketId: l.id }));
                 });
                 try {
-                    await commitOps(ops);
+                    await commitOps(ops, { resume: "loan-receive:" + l.id });
                     closeDynModal();
                     toast("Loan closed - units are back in the catalogue");
                 } catch (er) { const p = root.querySelector("#rc-error"); p.textContent = friendlyError(er); p.classList.remove("hidden"); }
@@ -566,11 +598,11 @@ async function voidLoan(l) {
     const ops = [{ op: "update", col: "loans", id: l.id, data: { status: "cancelled", cancelledAt: nowIso(), cancelledBy: myEmail(), rejectReason: reason, history: loanHist(l, "cancelled", reason) } }];
     (l.assigned || []).forEach(u => {
         const a = assetById(u.assetId);
-        if (!a) return;
+        if (!a || loanStepDone(a, l.id, "cancelled")) return;   // H1: done by a save that stopped part-way
         const m = wfAssetOps(a, { condition: u.prevCondition || "Available" }, "loans", l.id, "cancelled");
         ops.push(...m.ops, makeLog("Loan cancelled", a, m.changes, reason, { ticketId: l.id }));
     });
-    try { await commitOps(ops); toast("Loan cancelled - units released"); } catch (er) { toast(friendlyError(er), "err"); }
+    try { await commitOps(ops, { resume: "loan-void:" + l.id }); toast("Loan cancelled - units released"); } catch (er) { toast(friendlyError(er), "err"); }
 }
 
 // =====================================================================

@@ -14,11 +14,47 @@
     <link id="apple-icon" rel="apple-touch-icon" href="icons/apple-touch-icon.png">
     <link id="favicon" rel="icon" href="data:,">
     <script>try { var t = localStorage.getItem("sb_theme"); if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t); } catch (e) {}</script>
+    <script>
+    // H11c: right after an upload a file can be missing or still the old one. If start-up fails (a file that did not load,
+    // or an error in the app's own files before the first page is drawn), say so with a Reload button instead of
+    // "Loading" for ever. shell.js calls SB_STARTED() once a screen someone can use is up (the sign-in screen, or a page:
+    // SB_STARTED(true)); errors after that are left as they are. A sign-in on a page that never drew a page yet watches
+    // again (SB_STARTING, from the loading screen), so a file mix-up that only shows after signing in is still caught.
+    (function () {
+        var started = false, everStarted = false, shown = false;
+        window.SB_STARTED = function (full) { started = true; if (full) everStarted = true; };
+        window.SB_STARTING = function () { if (!everStarted) started = false; };
+        // file: a file of ours did not load (that only happens while the page loads, so it counts until a page was drawn)
+        function show(file) {
+            if ((file ? everStarted : started) || shown) return;
+            var el = document.getElementById("loading-screen");
+            if (!el) return void document.addEventListener("DOMContentLoaded", function () { show(file); });
+            shown = true;
+            ["login", "gate", "pwchange", "app"].forEach(function (s) { var x = document.getElementById(s + "-screen"); if (x) x.classList.add("hidden"); });
+            el.classList.remove("hidden");
+            el.innerHTML = '<div class="auth-card gate-card" id="update-card"><h2>The app is updating</h2><p class="muted">A new version was just uploaded. Reload to finish.</p>'
+                + '<button type="button" class="btn btn-primary btn-block" id="update-reload">Reload</button></div>';
+            document.getElementById("update-reload").addEventListener("click", function () { location.reload(); });
+        }
+        var ours = function (s) { return !!s && String(s).indexOf(location.origin) >= 0 && /\/(js|vendor)\//.test(String(s)); };
+        // (a lost connection is not a file mix-up: fetch failures are TypeErrors too)
+        var bad = function (e) { return !!e && (e instanceof ReferenceError || e instanceof TypeError || e instanceof SyntaxError)
+            && !/failed to fetch|load failed|networkerror|network/i.test(String(e.message || "")); };
+        window.addEventListener("error", function (e) {
+            var t = e.target;
+            if (t && t !== window && (t.tagName === "SCRIPT" || t.tagName === "LINK")) { if (ours(t.src || t.href) || /\/css\//.test(t.href || "")) show(true); return; }
+            if (bad(e.error) && (ours(e.filename) || ours(e.error.stack))) show();
+        }, true);
+        window.addEventListener("unhandledrejection", function (e) { if (bad(e.reason) && ours(e.reason.stack)) show(); });
+        // shell.js never ran at all (a file stopped the others): a few seconds after the page loaded
+        window.addEventListener("load", function () { setTimeout(function () { if (typeof boot !== "function") show(); }, 4000); });
+    })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
-    <link rel="stylesheet" href="css/base.css">
-    <link rel="stylesheet" href="css/components.css">
+    <link rel="stylesheet" href="css/base.css?v=5.26.0">
+    <link rel="stylesheet" href="css/components.css?v=5.26.0">
     <!-- Firebase compat SDK. If it fails to load, the app falls back to offline demo data. -->
     <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js"></script>
@@ -558,28 +594,29 @@
     <div id="modal-host"></div>
     <div id="dialog-host"></div>
 
-    <script src="vendor/jspdf.umd.min.js"></script>
-    <script src="vendor/jspdf.plugin.autotable.min.js"></script>
-    <script src="js/config.js"></script>
-    <script src="js/perms.js"></script>
-    <script src="js/bundles.js"></script>
-    <script src="js/people.js"></script>
-    <script src="js/store.js"></script>
-    <script src="js/backup.js"></script>
-    <script src="js/combo.js"></script>
-    <script src="js/core.js"></script>
-    <script src="js/inventory.js"></script>
-    <script src="js/rack.js"></script>
-    <script src="js/maintenance.js"></script>
-    <script src="js/loans.js"></script>
-    <script src="js/shows.js"></script>
-    <script src="js/availability.js"></script>
-    <script src="js/jobs.js"></script>
-    <script src="js/events.js"></script>
-    <script src="js/today.js"></script>
-    <script src="js/pdf.js"></script>
-    <script src="js/logs.js"></script>
-    <script src="js/admin.js"></script>
-    <script src="js/shell.js"></script>
+    <script src="vendor/jspdf.umd.min.js?v=5.26.0"></script>
+    <script src="vendor/jspdf.plugin.autotable.min.js?v=5.26.0"></script>
+    <script src="js/version.js?v=5.26.0"></script>
+    <script src="js/config.js?v=5.26.0"></script>
+    <script src="js/perms.js?v=5.26.0"></script>
+    <script src="js/bundles.js?v=5.26.0"></script>
+    <script src="js/people.js?v=5.26.0"></script>
+    <script src="js/store.js?v=5.26.0"></script>
+    <script src="js/backup.js?v=5.26.0"></script>
+    <script src="js/combo.js?v=5.26.0"></script>
+    <script src="js/core.js?v=5.26.0"></script>
+    <script src="js/inventory.js?v=5.26.0"></script>
+    <script src="js/rack.js?v=5.26.0"></script>
+    <script src="js/maintenance.js?v=5.26.0"></script>
+    <script src="js/loans.js?v=5.26.0"></script>
+    <script src="js/shows.js?v=5.26.0"></script>
+    <script src="js/availability.js?v=5.26.0"></script>
+    <script src="js/jobs.js?v=5.26.0"></script>
+    <script src="js/events.js?v=5.26.0"></script>
+    <script src="js/today.js?v=5.26.0"></script>
+    <script src="js/pdf.js?v=5.26.0"></script>
+    <script src="js/logs.js?v=5.26.0"></script>
+    <script src="js/admin.js?v=5.26.0"></script>
+    <script src="js/shell.js?v=5.26.0"></script>
 </body>
 </html>

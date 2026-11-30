@@ -50,7 +50,23 @@ const People = (() => {
     }
 
     // Admins: everyone. Bookers: active people only (the rules only let them read those).
+    // opts.pending (Admins, who approve sign-ups; H12): also follow the pending sign-ups live, so one stamped by a phone
+    // whose clock is slow (older than the copy's "changed since" allowance) still shows. Costs one listener: 1 read per
+    // waiting sign-up (1 when there are none). Its rows win over the copy's for the same person.
     function watch(store, opts, cb, onErr) {
+        if (opts.all && opts.pending) {
+            let copyRows = null, pending = [];
+            const emit = () => {
+                if (!copyRows) return;
+                const m = new Map(copyRows.map(r => [r.id, r]));
+                pending.forEach(r => m.set(r.id, r));
+                cb([...m.values()]);
+            };
+            const stopCopy = watch(store, { all: true }, rows => { copyRows = rows; emit(); }, onErr);
+            const stopPending = store.watchCol("users", { where: [["status", "==", "pending"]] }, rows => { pending = rows; emit(); },
+                err => console.warn("Couldn't follow new sign-ups:", err));
+            return () => { stopCopy(); try { stopPending(); } catch (e) { /* ignore */ } };
+        }
         return Bundles.watchCopy(store, opts.all
             ? { copyCol: "peopleCopy", copyId: "all", liveCol: "users", canWrite: true, validFrom: VALID_FROM }
             : { copyCol: "peopleCopy", copyId: "active", liveCol: "users", where: [["status", "==", "active"]], canWrite: true, validFrom: VALID_FROM }, cb, onErr);

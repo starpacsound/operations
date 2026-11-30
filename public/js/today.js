@@ -4,7 +4,7 @@
 // data the app already loads, plus two small reads while this page is open, for bookers only:
 // this week's jobs (to spot shows short of crew) and next month's availability copy (who hasn't filled it).
 // =====================================================================
-let todayWeekJobs = [], todayWeekUnsub = null;
+let todayWeekJobs = [], todayWeekUnsub = null, todayWeekFrom = "", todayMidnight = null;
 let todayNextGrid = [], todayGridUnsub = null, todayGridMonth = "";
 
 const mapsUrl = venue => "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(venue);
@@ -19,11 +19,17 @@ const shortRoles = j => (j.manpower || []).map(x => ({ role: x.role, need: +x.qt
 // between pages costs nothing; a live list only pays for what changes.
 function syncToday() {
     const on = currentView === "today" && !!profile;
+    // K7: the week follows the date: after midnight (SGT) the next look at Today starts the new week's list.
+    if (on && todayWeekUnsub && todayWeekFrom !== today()) stopTodayWeek();
     if (on && canSeeAll() && !todayWeekUnsub) {
+        todayWeekFrom = today();
         todayWeekUnsub = store.watchCol("jobs", { where: [["date", ">=", today()], ["date", "<=", addDays(6)]] },
             rows => { todayWeekJobs = rows; if (currentView === "today") requestRender(true); },
             err => { console.error(err); todayWeekJobs = []; });
     }
+    // ...and a Today page left open is drawn again just after midnight (SGT).
+    if (on && !todayMidnight) todayMidnight = setTimeout(() => { todayMidnight = null; if (currentView === "today") requestRender(true); },
+        86400000 - (Date.now() + SG_OFFSET_MS) % 86400000 + 1000);
     const next = addMonths(thisMonth(), 1);
     if (on && canBook() && (!todayGridUnsub || todayGridMonth !== next)) {
         stopTodayGrid();
@@ -37,9 +43,13 @@ function stopTodayGrid() {
     if (todayGridUnsub) { try { todayGridUnsub(); } catch (e) { /* ignore */ } }
     todayGridUnsub = null; todayGridMonth = ""; todayNextGrid = [];
 }
-function stopToday() {
+function stopTodayWeek() {
     if (todayWeekUnsub) { try { todayWeekUnsub(); } catch (e) { /* ignore */ } }
-    todayWeekUnsub = null; todayWeekJobs = [];
+    todayWeekUnsub = null; todayWeekJobs = []; todayWeekFrom = "";
+}
+function stopToday() {
+    stopTodayWeek();
+    clearTimeout(todayMidnight); todayMidnight = null;
     stopTodayGrid();
 }
 

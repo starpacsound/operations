@@ -24,7 +24,11 @@ function ensureEventData() {
     if (!availMonth) availMonth = thisMonth();
     if (evSeeAll()) watchMonthJobs();
     if (canSeeAll()) watchAvailGrid();   // crew soft / confirmed status and manpower fill
+    else loadMyAvailMonth(availMonth);   // R4: my own soft / confirmed for a month older than the live ones (1 read, once)
 }
+// R4: members' own jobs are live from myJobsFrom on; a month before that offers "Load older shows" (read once, kept until sign-out).
+const olderJobsBar = m => evSeeAll() || !myJobsFrom || m >= myJobsFrom.slice(0, 7) || myJobsOldAt ? ""
+    : `<p class="muted small old-bar">${myJobsOldLoading ? "Loading older shows…" : `Showing your shows from ${esc(fmtDate(myJobsFrom))}. <button type="button" class="btn btn-sm" data-old-jobs>Load older shows</button>`}</p>`;
 const jobState = j => {   // members: their own soft / confirmed booking
     if (canSeeAll() || !onCrew(j)) return "";
     const st = dayState(myAvailDoc(j.month), jobDay(j)); return st === "C" ? "C" : st === "S" ? "S" : "";
@@ -46,9 +50,9 @@ function renderEvents() {
         <button type="button" class="seg-tab ${eventsMode === "calendar" ? "active" : ""}" data-ev-mode="calendar">Calendar</button>
         <button type="button" class="seg-tab ${eventsMode === "list" ? "active" : ""}" data-ev-mode="list">List</button></div>`;
     const legend = venueLegend(list);
-    host.innerHTML = `<div class="ev-top stick">${eventsNav()}${modeTabs}${legend}</div>
+    host.innerHTML = `<div class="ev-top stick">${eventsNav()}${modeTabs}${legend}</div>${olderJobsBar(m)}
         ${eventsMode === "calendar" ? evCalendarHtml(m, list) : evListHtml(list)}
-        ${!list.length ? `<div class="empty-state">${evSeeAll() ? "No shows or maintenance calls this month yet. Add them from My Availability › Shows & manpower." : "You're not booked on anything this month."}</div>` : ""}`;
+        ${!list.length && !olderJobsBar(m) ? `<div class="empty-state">${evSeeAll() ? "No shows or maintenance calls this month yet. Add them from My Availability › Shows & manpower." : "You're not booked on anything this month."}</div>` : ""}`;
 }
 
 // The job's shared gear list (shows.js): missing items, or still out after the show, get a ⚠ on the calendar.
@@ -137,6 +141,7 @@ function openEventModal(j) {
     if (ev) ev.addEventListener("click", e => {
         const t = e.target;
         if (month(t)) return renderEvents();
+        if (t.closest("[data-old-jobs]")) return loadOlderJobs();
         const md = t.closest("[data-ev-mode]");
         if (md) { eventsMode = md.dataset.evMode; return renderEvents(); }
         const o = t.closest("[data-ev-open]");

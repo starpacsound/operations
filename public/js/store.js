@@ -19,6 +19,8 @@
 // Updates may use dotted paths ("perm.logs.view": true) for nested fields.
 // =====================================================================
 const FORCE_DEMO = new URLSearchParams(location.search).has("demo");
+// H11b: this store works out Bundles.Fv changes and "read" ops (bundles.js only makes changes when this and core.js say so).
+var STORE_KNOWS_FV = true;
 const clone = o => JSON.parse(JSON.stringify(o));
 
 // ---------------------------------------------------------------------
@@ -81,49 +83,72 @@ function createFirebaseStore() {
         async ensureProfile(user) {
             const ref = db.collection("users").doc(user.uid);
             const snap = await ref.get();
+            ReadStats.add("users", 1);
             if (!snap.exists) await ref.set(newPendingProfile(user.email, ""));
         },
-        watchDoc: (col, id, cb, onErr) =>
-            db.collection(col).doc(id).onSnapshot(s => { if (!s.metadata.fromCache && !s.metadata.hasPendingWrites) ReadStats.add(col, 1); cb(s.exists ? { id: s.id, ...s.data() } : null); }, onErr),
+        // Y1: second argument true while the answer comes only from what this browser holds: offline, "doesn't exist" can
+        // just mean "not held here". Firestore tells the server's word on that only with metadata changes on, so those are
+        // passed on only to confirm such an answer; other metadata-only changes are dropped, as before.
+        watchDoc: (col, id, cb, onErr) => {
+            if (!(col === "users" && auth.currentUser && id === auth.currentUser.uid)) ReadStats.rule();   // own profile: the rules need no look-up
+            const sig = v => JSON.stringify(v, (k, x) => x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(y => [y, x[y]])) : x);
+            let last = null, unconfirmed = false;
+            return db.collection(col).doc(id).onSnapshot({ includeMetadataChanges: true }, s => {
+                const fromCache = s.metadata.fromCache, now = s.exists ? sig(s.data()) : "";
+                if (now === last && !(unconfirmed && !fromCache)) return;
+                last = now; unconfirmed = fromCache && !s.exists;
+                if (!fromCache && !s.metadata.hasPendingWrites) ReadStats.add(col, 1);
+                cb(s.exists ? { id: s.id, ...s.data() } : null, fromCache);
+            }, onErr);
+        },
         // Second argument: true while the answer comes only from what this browser already holds (not yet confirmed by the server).
         watchCol: (col, q, cb, onErr) => {
             let served = false;
+            ReadStats.rule();
             return query(col, q).onSnapshot(s => {
                 if (!s.metadata.fromCache) { ReadStats.add(col, served ? s.docChanges().filter(c => !c.doc.metadata.hasPendingWrites).length : s.size || 1); served = true; }
                 cb(rows(s), s.metadata.fromCache);
             }, onErr);
         },
-        getAll: async (col, q) => { const r = rows(await query(col, q).get()); ReadStats.add(col, r.length || 1); return r; },
+        getAll: async (col, q) => { const r = rows(await query(col, q).get()); ReadStats.add(col, r.length || 1); ReadStats.rule(); return r; },
         // How many docs match (1 read per 1,000 counted). Null where this SDK build can't count.
         async count(col, q) {
             const ref = query(col, q);
             if (typeof ref.count !== "function") return null;
+            ReadStats.rule();
             return (await ref.count().get()).data().count;
         },
-        async getDoc(col, id) { const s = await db.collection(col).doc(id).get(); ReadStats.add(col, 1); return s.exists ? { id: s.id, ...s.data() } : null; },
+        async getDoc(col, id) { const s = await db.collection(col).doc(id).get(); ReadStats.add(col, 1); ReadStats.rule(); return s.exists ? { id: s.id, ...s.data() } : null; },
         newId: col => db.collection(col).doc().id,
         // ops: [{ op: "set" | "merge" | "update" | "delete", col, id, data }]
         // Atomic up to 450 ops (Firestore caps a batch at 500); bigger jobs (imports) are chunked.
         // Saves that touch inventory also update the asset's bundle and invMeta/changes, in one transaction.
         // Saves to users/{uid} also stamp updatedAt and keep the people copies right (people.js).
+        // Field values may be Bundles.Fv changes (add / union / remove), and an op may be { op: "read", reads: [[col, id], ...],
+        // build(docs) -> ops }: its writes are built from those records as stored at the moment of saving (one transaction).
+        // Returns { resolved, built } (see Bundles.commitTx) so the Sheets backup gets what was really written.
         async commit(ops, opts) {
             ops = People.stamp(ops);
-            if (ops.some(o => o.col === "inventory")) await commitWithBundles(ops, opts && opts.onProgress);
-            else await store.commitPlain(ops);
+            const res = ops.some(o => o.col === "inventory") ? await commitWithBundles(ops, opts && opts.onProgress) : await store.commitPlain(ops);
             if (ops.some(o => o.col === "users")) await People.afterCommit(store, ops);
+            return res || { resolved: {}, built: [] };
         },
         async commitPlain(ops) {
+            if (ops.some(o => o.op === "read")) return commitWithBundles(ops);
             for (let i = 0; i < ops.length; i += 450) {
                 const batch = db.batch();
                 ops.slice(i, i + 450).forEach(o => {
                     const ref = db.collection(o.col).doc(o.id);
-                    if (o.op === "set") batch.set(ref, o.data);
-                    else if (o.op === "merge") batch.set(ref, o.data, { merge: true });
-                    else if (o.op === "update") batch.update(ref, o.data);
+                    const data = Bundles.toFs(o.data, firebase.firestore);
+                    if (o.op === "set") batch.set(ref, data);
+                    else if (o.op === "merge") batch.set(ref, data, { merge: true });
+                    else if (o.op === "update") batch.update(ref, data);
                     else if (o.op === "delete") batch.delete(ref);
                 });
                 await batch.commit();
+                ReadStats.rule();
             }
+            return { resolved: {}, built: [] };
         },
         async deleteAll(col) {
             const all = await store.getAll(col);
@@ -144,7 +169,8 @@ const verifyLinkSettings = () => ({ url: location.origin + location.pathname });
 
 function seedDemo() {
     const day = n => new Date(Date.now() - n * 86400000).toISOString();
-    const dateIn = n => { const d = new Date(Date.now() + n * 86400000); return d.toLocaleDateString("en-CA"); };
+    // Singapore's calendar date n days from now (core.js, which has the shared date helpers, loads after this file).
+    const dateIn = n => new Date(Date.now() + 8 * 3600000 + n * 86400000).toISOString().slice(0, 10);
     const tpl = r => resolveTemplate(r, null);
     const profile = (email, displayName, role, extra) => ({
         email, displayName, role, status: "active", isPrimary: false, ...tpl(role), createdAt: day(60), ...extra
@@ -212,31 +238,31 @@ function seedDemo() {
     const maintenance = {
         "t-1": { ...snap("demo-4"), stage: "request", logType: "Fault", requestedCondition: "Faulty",
             faultDescription: "Crackling when the cable is flexed near the capsule.", newSpace: "Mic Store", newLocation: "Faulty Bin",
-            maintDate: day(1).slice(0, 10), requestedBy: "member@showbase.com", requestedByName: "Marcus", requestedByUid: "u-member", requestedAt: day(1),
+            maintDate: dateIn(-1), requestedBy: "member@showbase.com", requestedByName: "Marcus", requestedByUid: "u-member", requestedAt: day(1),
             history: [{ stage: "request", at: day(1), by: "member@showbase.com" }] },
         "t-2": { ...snap("demo-26"), stage: "confirmed", logType: "Fault", requestedCondition: "Faulty",
             faultDescription: "One acrylic panel cracked along the hinge.", newSpace: "", newLocation: "",
-            maintDate: day(4).slice(0, 10), requestedBy: "crew@showbase.com", requestedByName: "Priya", requestedByUid: "u-crew", requestedAt: day(4),
+            maintDate: dateIn(-4), requestedBy: "crew@showbase.com", requestedByName: "Priya", requestedByUid: "u-crew", requestedAt: day(4),
             verifiedBy: "coadmin@showbase.com", verifiedAt: day(3), verifyNotes: "Confirmed - hinge panel needs replacing.", confirmedCondition: "Faulty",
             history: [{ stage: "request", at: day(4), by: "crew@showbase.com" }, { stage: "confirmed", at: day(3), by: "coadmin@showbase.com" }] },
         "t-3": { ...snap("demo-9"), stage: "repairing", logType: "Repair", requestedCondition: "Faulty",
             faultDescription: "Grille dented, intermittent output.", newSpace: "", newLocation: "",
-            maintDate: day(18).slice(0, 10), requestedBy: "member@showbase.com", requestedByName: "Marcus", requestedByUid: "u-member", requestedAt: day(18),
+            maintDate: dateIn(-18), requestedBy: "member@showbase.com", requestedByName: "Marcus", requestedByUid: "u-member", requestedAt: day(18),
             verifiedBy: "admin@showbase.com", verifiedAt: day(17), verifyNotes: "Output drops out under load.", confirmedCondition: "Faulty",
-            vendor: "Audio House SG", dateSent: day(16).slice(0, 10), expectedReturn: "", sentBy: "admin@showbase.com", sentAt: day(16),
+            vendor: "Audio House SG", dateSent: dateIn(-16), expectedReturn: "", sentBy: "admin@showbase.com", sentAt: day(16),
             history: [{ stage: "request", at: day(18), by: "member@showbase.com" }, { stage: "confirmed", at: day(17), by: "admin@showbase.com" },
                 { stage: "repairing", at: day(16), by: "admin@showbase.com" }] },
         "t-4": { ...snap("demo-2"), stage: "repairing", logType: "Repair", requestedCondition: "Faulty",
             faultDescription: "Capsule noisy, cable strain relief split.", newSpace: "", newLocation: "",
-            maintDate: day(6).slice(0, 10), requestedBy: "crew@showbase.com", requestedByName: "Priya", requestedByUid: "u-crew", requestedAt: day(6),
+            maintDate: dateIn(-6), requestedBy: "crew@showbase.com", requestedByName: "Priya", requestedByUid: "u-crew", requestedAt: day(6),
             verifiedBy: "coadmin@showbase.com", verifiedAt: day(5), verifyNotes: "Hiss above -30 dB, needs capsule service.", confirmedCondition: "Faulty",
-            vendor: "DPA Microphones Asia", dateSent: day(4).slice(0, 10), expectedReturn: "", sendNotes: "Job #DPA-5521", sentBy: "coadmin@showbase.com", sentAt: day(4),
+            vendor: "DPA Microphones Asia", dateSent: dateIn(-4), expectedReturn: "", sendNotes: "Job #DPA-5521", sentBy: "coadmin@showbase.com", sentAt: day(4),
             history: [{ stage: "repairing", at: day(4), by: "coadmin@showbase.com" }] },
         "t-5": { ...snap("demo-23"), stage: "repairing", logType: "Repair", requestedCondition: "Faulty",
             faultDescription: "Pin 2 intermittent at the female end.", newSpace: "", newLocation: "",
-            maintDate: day(28).slice(0, 10), requestedBy: "member@showbase.com", requestedByName: "Marcus", requestedByUid: "u-member", requestedAt: day(28),
+            maintDate: dateIn(-28), requestedBy: "member@showbase.com", requestedByName: "Marcus", requestedByUid: "u-member", requestedAt: day(28),
             verifiedBy: "admin@showbase.com", verifiedAt: day(27), verifyNotes: "Re-solder both ends.", confirmedCondition: "Faulty",
-            vendor: "Audio House SG", dateSent: day(26).slice(0, 10), expectedReturn: "", sentBy: "admin@showbase.com", sentAt: day(26),
+            vendor: "Audio House SG", dateSent: dateIn(-26), expectedReturn: "", sentBy: "admin@showbase.com", sentAt: day(26),
             history: [{ stage: "repairing", at: day(26), by: "admin@showbase.com" }] }
     };
     inventory["demo-2"].condition = "On Repair";
@@ -251,36 +277,36 @@ function seedDemo() {
             assigned: [], history: [{ status: "requested", at: day(0.3), by: "member@showbase.com" }] },
         "loan-2": { requestedByUid: "u-member", requestedBy: "member@showbase.com", requestedByName: "Marcus", borrowerName: "Marcus", source: "request", requestedAt: day(9),
             items: [{ name: "Sennheiser EW-DX", brand: "Sennheiser", model: "EW-DX", category: "Wireless Mics", qty: 1 }],
-            collectDate: day(6).slice(0, 10), returnDate: day(1).slice(0, 10), reason: "", status: "collected",
+            collectDate: dateIn(-6), returnDate: dateIn(-1), reason: "", status: "collected",
             assigned: [unit("demo-12")], approvedBy: "coadmin@showbase.com", approvedAt: day(8), collectedAt: day(6),
             history: [{ status: "requested", at: day(9), by: "member@showbase.com" }, { status: "approved", at: day(8), by: "coadmin@showbase.com" },
                 { status: "collected", at: day(6), by: "member@showbase.com" }] },
         "loan-3": { requestedByUid: "u-coadmin", requestedBy: "coadmin@showbase.com", requestedByName: "Farah", borrowerName: "Farah", source: "request", requestedAt: day(30),
             items: [{ name: "DPA 4060", brand: "DPA", model: "DPA 4060", category: "Wired Mics", qty: 1 }],
-            collectDate: day(27).slice(0, 10), returnDate: day(24).slice(0, 10), reason: "Theatre workshop", status: "returned",
+            collectDate: dateIn(-27), returnDate: dateIn(-24), reason: "Theatre workshop", status: "returned",
             assigned: [unit("demo-1")], approvedBy: "admin@showbase.com", approvedAt: day(29), collectedAt: day(27), returnedAt: day(24), receivedBy: "admin@showbase.com",
             history: [{ status: "requested", at: day(30), by: "coadmin@showbase.com" }, { status: "returned", at: day(24), by: "admin@showbase.com" }] },
         "loan-4": { requestedByUid: "u-coadmin", requestedBy: "coadmin@showbase.com", requestedByName: "Farah", borrowerName: "Wei Ling (Drama Club)", source: "catalogue",
             requestedAt: day(2), items: [{ name: "AS-6 Drum Shield", brand: "Generic", model: "AS-6 Drum Shield", category: "Accessories", qty: 1 }],
-            collectDate: day(2).slice(0, 10), returnDate: dateIn(5), reason: "Drama Club production week", status: "collected",
+            collectDate: dateIn(-2), returnDate: dateIn(5), reason: "Drama Club production week", status: "collected",
             assigned: [unit("demo-27")], approvedBy: "coadmin@showbase.com", approvedAt: day(2), collectedAt: day(2),
             history: [{ status: "collected", at: day(2), by: "coadmin@showbase.com", note: "Lent from the catalogue" }] }
     };
     // v5.3: a loan with no return date yet, out for 40 days (listed on Today for loan managers)
     loans["loan-5"] = { requestedByUid: "u-coadmin", requestedBy: "coadmin@showbase.com", requestedByName: "Farah", borrowerName: "Hall 2 band room", source: "request",
         requestedAt: day(42), items: [{ name: "Gaffer tape", brand: "", model: "", category: "Consumables", qty: 4 }],
-        collectDate: day(40).slice(0, 10), returnDate: "", returnTbc: true, reason: "Long-term loan", status: "collected", assigned: [],
+        collectDate: dateIn(-40), returnDate: "", returnTbc: true, reason: "Long-term loan", status: "collected", assigned: [],
         approvedBy: "coadmin@showbase.com", approvedAt: day(41), collectedAt: day(40),
         history: [{ status: "collected", at: day(40), by: "coadmin@showbase.com" }] };
     inventory["demo-12"].condition = "On Loan";
     inventory["demo-27"].condition = "On Loan";
 
     const shows = {
-        "show-1": { title: "Welcome Concert 2026", titleLower: "welcome concert 2026", showDate: day(1).slice(0, 10), venue: "LT1",
+        "show-1": { title: "Welcome Concert 2026", titleLower: "welcome concert 2026", showDate: dateIn(-1), venue: "LT1",
             createdByUid: "u-member", createdBy: "member@showbase.com", createdByName: "Marcus", signedOutAt: day(1), status: "out",
             items: [{ name: "Shure SM58", qty: 4, accounted: false }, { name: "XLR 10m", qty: 8, accounted: false }, { name: "Mic stand (boom)", qty: 4, accounted: false }],
             missingCount: 0, history: [{ status: "out", at: day(1), by: "member@showbase.com" }] },
-        "show-2": { title: "Orientation Night", titleLower: "orientation night", showDate: day(12).slice(0, 10), venue: "Nanyang Auditorium",
+        "show-2": { title: "Orientation Night", titleLower: "orientation night", showDate: dateIn(-12), venue: "Nanyang Auditorium",
             createdByUid: "u-crew", createdBy: "crew@showbase.com", createdByName: "Priya", signedOutAt: day(12), status: "in",
             signedInAt: day(11), signedInBy: "crew@showbase.com",
             items: [{ name: "DPA 4060", qty: 2, accounted: true }, { name: "Gaffer tape", qty: 3, accounted: false }, { name: "Sennheiser EW-DX", qty: 2, accounted: true }],
@@ -326,7 +352,7 @@ function seedDemo() {
     const crewRoleTicks = {};
     const availFor = (uid, name, casualId, roles, offs, soft, conf, withdrawn) => {
         crewRoleTicks[uid] = roles;
-        const at = n => { const d = new Date(); d.setDate(d.getDate() + n); const s = d.toLocaleDateString("en-CA"); return [s.slice(0, 7), s.slice(8, 10)]; };
+        const at = n => { const s = dateIn(n); return [s.slice(0, 7), s.slice(8, 10)]; };
         const put = (n, key) => {
             const [m, day] = at(n);
             const id = `${uid}_${m}`;
@@ -338,7 +364,7 @@ function seedDemo() {
         Object.values(avail).forEach(d => ["avail", "soft", "conf", "withdrawn"].forEach(k => d[k].sort()));
     };
     const day0 = day(0);
-    const withTimes = (uid, offsets, w) => offsets.forEach(n => { const d = new Date(); d.setDate(d.getDate() + n); const s = d.toLocaleDateString("en-CA"); const doc = avail[`${uid}_${s.slice(0, 7)}`]; if (doc) (doc.times = doc.times || {})[s.slice(8, 10)] = w; });
+    const withTimes = (uid, offsets, w) => offsets.forEach(n => { const s = dateIn(n); const doc = avail[`${uid}_${s.slice(0, 7)}`]; if (doc) (doc.times = doc.times || {})[s.slice(8, 10)] = w; });
     availFor("u-member", "Marcus", "C20417", ["SE", "ST"], [1, 2, 3, 5, 8, 9, 10, 12, 15, 16, 19, 22, 23, 30, 31, 36], [3, 16], [9], []);
     availFor("u-crew", "Priya (restricted crew)", "C20533", ["CRS"], [1, 2, 4, 5, 9, 11, 13, 16, 18, 20, 25, 27], [5], [2, 13], [6]);
     withTimes("u-member", [1, 5, 12], "18:00-23:00"); withTimes("u-crew", [4, 11], "09:00-14:00");
@@ -346,7 +372,7 @@ function seedDemo() {
 
     // Shows / maintenance calls linked to some of those bookings (one is left without details on purpose).
     const jobs = {};
-    const dateAt = n => { const d = new Date(); d.setDate(d.getDate() + n); return d.toLocaleDateString("en-CA"); };
+    const dateAt = dateIn;
     const crew = (uid, role) => { const u = { "u-member": ["Marcus", "C20417"], "u-crew": ["Priya (restricted crew)", "C20533"], "u-coadmin": ["Farah (Co-Admin)", "C10024"] }[uid]; return { uid, name: u[0], casualId: u[1], role }; };
     const job = (id, n, kind, title, start, end, venue, manpower, people, notes) => {
         const date = dateAt(n);
@@ -369,7 +395,7 @@ function seedDemo() {
     log("l-1", day(18), "member@showbase.com", "Maintenance request", "demo-9", [], "Grille dented, intermittent output.");
     log("l-2", day(16), "admin@showbase.com", "Sent to repair", "demo-9", [{ field: "condition", from: "Faulty", to: "On Repair" }], "Vendor: Audio House SG");
     log("l-3", day(12), "crew@showbase.com", "Show signed out", "", [], "Orientation Night - 3 items");
-    log("l-4", day(8), "coadmin@showbase.com", "Loan approved", "demo-12", [{ field: "condition", from: "Available", to: "On Loan" }], "Marcus · return " + day(1).slice(0, 10));
+    log("l-4", day(8), "coadmin@showbase.com", "Loan approved", "demo-12", [{ field: "condition", from: "Available", to: "On Loan" }], "Marcus · return " + dateIn(-1));
     log("l-5", day(3), "coadmin@showbase.com", "Maintenance verified", "demo-26", [{ field: "condition", from: "To Check", to: "Faulty" }], "Confirmed - hinge panel needs replacing.");
     log("l-6", day(1), "member@showbase.com", "Maintenance request", "demo-4", [], "Crackling when the cable is flexed near the capsule.");
     log("l-6b", day(2), "coadmin@showbase.com", "Loan created from catalogue", "demo-27", [{ field: "condition", from: "Available", to: "On Loan" }], "Wei Ling (Drama Club) · return " + dateIn(5));
@@ -471,19 +497,34 @@ function createDemoStore() {
         async commit(ops, opts) {
             ops = People.stamp(ops);
             const onProgress = opts && opts.onProgress, total = ops.filter(o => o.col === "inventory").length;
+            const out = { resolved: {}, built: [] };
             let done = 0;
             if (!ops.some(o => o.col === "inventory")) {
-                await store.commitPlain(ops);
+                const r = await store.commitPlain(ops);
                 if (ops.some(o => o.col === "users")) await People.afterCommit(store, ops);
-                return;
+                return r;
             }
-            for (const part of Bundles.chunkOps(ops, 400)) {
+            const parts = Bundles.chunkOps(ops, 400);
+            for (let p = 0; p < parts.length; p++) {
+                let part = parts[p];
+                if (store._failPart && store._failPart(p, part)) throw Bundles.partialError(new Error("Connection lost (demo)"), parts.slice(0, p).flat(), parts.slice(p).flat(), done, total);
                 const meta = data.invMeta && data.invMeta.changes;
                 const extra = [];
+                // Field changes on assets are worked out against the stored asset, like the real transaction does.
+                part = part.map(o => {
+                    if (o.col !== "inventory" || !Bundles.hasFv(o.data)) return o;
+                    const r = { ...o, data: Bundles.resolve(o.data, data.inventory[o.id] || {}) };
+                    out.resolved[o.id] = r.data;
+                    return r;
+                });
+                let undoOwn = null;
                 if (meta) {
                     const current = new Map();
                     part.filter(o => o.col === "inventory" && o.op !== "set").forEach(o => current.set(o.id, data.inventory[o.id] ? clone(data.inventory[o.id]) : null));
-                    const { bundleOps, meta: nextMeta } = Bundles.expand(part, clone(meta), current);
+                    // B11: the demo has the stored bundles at hand, so each asset's bundle is simply looked up there.
+                    const where = new Map();
+                    part.forEach(o => { if (o.col === "inventory") where.set(o.id, Object.keys(data.invBundles || {}).find(b => data.invBundles[b].items && data.invBundles[b].items[o.id]) || null); });
+                    const { bundleOps, meta: nextMeta } = Bundles.expand(part.filter(o => o.op !== "read"), clone(meta), current, where);
                     bundleOps.forEach(b => {
                         const cur = (data.invBundles || {})[b.bid];
                         const items = b.isNew || !cur ? {} : clone(cur.items);
@@ -492,27 +533,40 @@ function createDemoStore() {
                         extra.push({ op: "set", col: "invBundles", id: b.bid, data: { cat: b.cat, v: b.v, items, last: b.last } });
                     });
                     extra.push({ op: "set", col: "invMeta", id: "changes", data: nextMeta });
+                    // Like the live save: this tab applies its own change from memory (noted first, as the demo's change notice comes at once).
+                    undoOwn = Bundles.noteOwn({ seq: nextMeta.seq, ops: bundleOps.map(b => ({ bid: b.bid, cat: b.cat, isNew: b.isNew, sets: b.sets, dels: b.dels })) });
                 }
-                await store.commitPlain([...part, ...extra]);
+                try { const r = await store.commitPlain([...part, ...extra]); out.built.push(...r.built); }
+                catch (err) { if (undoOwn) undoOwn(); if (p === 0) throw err; throw Bundles.partialError(err, parts.slice(0, p).flat(), parts.slice(p).flat(), done, total); }
                 done += part.filter(o => o.col === "inventory").length;
-                if (onProgress) { onProgress(done, total); await new Promise(r => setTimeout(r, 0)); }
+                if (onProgress) { onProgress(done, total, p + 1, parts.length); await new Promise(r => setTimeout(r, 0)); }
             }
+            return out;
         },
         async commitPlain(ops) {
-            const touched = new Set();
+            const touched = new Set(), built = [];
             const next = clone(data); // apply to a copy, so a failing op leaves nothing half-done
+            // "read" ops: build their writes from the records as they are now (the real store does this in a transaction)
+            ops = ops.flatMap(o => {
+                if (o.op !== "read") return [o];
+                const b = o.build(o.reads.map(([c, id]) => (next[c] && next[c][id]) ? clone(next[c][id]) : null)) || [];
+                built.push(...b);
+                return b;
+            });
             for (const o of ops) {
                 const c = next[o.col] || (next[o.col] = {});
-                if (o.op === "set") c[o.id] = clone(o.data);
-                else if (o.op === "merge") c[o.id] = deepMerge(c[o.id] || {}, clone(o.data)); // like set(..., {merge:true})
+                const d = o.data === undefined ? undefined : clone(Bundles.resolve(o.data, o.op === "set" ? {} : c[o.id]));
+                if (o.op === "set") c[o.id] = d;
+                else if (o.op === "merge") c[o.id] = deepMerge(c[o.id] || {}, d); // like set(..., {merge:true})
                 else if (o.op === "update") {
                     if (!c[o.id]) throw new Error(`No document to update: ${o.col}/${o.id}`);
-                    Object.entries(clone(o.data)).forEach(([k, v]) => setPath(c[o.id], k, v));
+                    Object.entries(d).forEach(([k, v]) => setPath(c[o.id], k, v));
                 } else if (o.op === "delete") delete c[o.id];
                 touched.add(o.col);
             }
             Object.keys(next).forEach(k => { data[k] = next[k]; });
             store._notify(touched);
+            return { resolved: {}, built };
         },
         async deleteAll(col) { const n = Object.keys(data[col] || {}).length; data[col] = {}; store._notify([col]); return n; },
         _notify(cols) { const s = new Set(cols); watchers.forEach(w => s.has(w.col) && fire(w)); }

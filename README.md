@@ -1,4 +1,4 @@
-# Showbase / STAR Inventory - Gear, Shows & Crew (v5.11)
+# Showbase / STAR Inventory - Gear, Shows & Crew (v5.26)
 
 A live inventory app for a production / AV team. **Firebase Auth + Firestore** hold the data and logins,
 every change is also pushed **one-way to Google Sheets** as a backup, and the site is a static page hosted on **GitHub Pages**.
@@ -13,6 +13,108 @@ Browser (GitHub Pages)  ──read/write──▶  Firestore  (source of truth, 
 Try it with no setup: open `public/index.html?demo` (offline sample data, quick sign-in buttons, nothing is saved).
 
 ---
+
+## Updating a live site from v5.19 to v5.26 (one zip)
+Do these in this order. Each step is safe with what is already live, so staff can keep working throughout.
+1. **Indexes** (skip any you already made for v5.21): Firestore › Indexes › Composite › Create index, query scope Collection, and wait until each says Enabled:
+   `jobs`: `crewUids` Arrays + `date` Ascending · `shows`: `createdByUid` Ascending + `showDate` Ascending · `reminders`: `uids` Arrays + `month` Ascending · `discrepancies`: `byUid` Ascending + `at` Ascending.
+2. **Publish `firestore.rules`** (Firestore › Rules › paste › Publish). Apps still on the old version keep working with the new rules.
+3. **Paste the two scripts**: `apps-script/Code.gs` into the backup Sheet's Apps Script editor and `apps-script/shows/Code.gs` into the Shows Sheet's. In each, keep your own `CFG` block at the top as it is, then **Deploy › Manage deployments › Edit › New version**. Either script works with old and new copies of the app.
+4. **Upload the app files** from the zip (all of them together, `index.html` included).
+5. **Wait about 10 minutes**, then ask everyone to reload the app once.
+
+If a step is done out of order nothing is lost:
+- Files uploaded before the indexes are ready: those lists load the old, larger way (more reads) until the indexes say Enabled.
+- Files uploaded before the rules are published: finishing a small Inventory Check round saves it the old way; a very big one says to publish the new rules first and keeps every tick, so pressing Finish again afterwards works.
+- Files uploaded before the scripts are pasted: the backup keeps rewriting whole tabs as before, and bookers are not told when booking emails could not be sent, until the new scripts are deployed.
+
+## What's new in v5.26 - Fix round
+Nothing in this update changes who may do what: every permission and every rule about who can see or save what is as it was. Owner steps: see "Updating a live site" above (no new index, rules or script beyond those).
+- **Updates**: after the upload, wait about 10 minutes and ask everyone to reload once. From this version on, an app left open offers **Reload** by itself when a newer version has been uploaded ("A new version of the app is ready."). If an upload is caught half way on a phone, the app says "The app is updating" with a Reload button instead of a blank or broken page.
+- **Bookings**
+  - Booking someone onto a show that another booker has just deleted says so, and nothing is booked.
+  - Deleting a show that someone was booked onto a moment ago asks you to open it again and delete it then.
+  - Two bookers putting the same person on two shows on the same day at the same moment: the second is told "… was booked on that day a moment ago. Check the grid."
+  - Right after changing month, booking onto a show may say "Still loading that month's shows" for a moment.
+  - A crew member's own changes to their days no longer undo a booking made while their pop-up was open.
+  - Searching on the Shows list no longer empties "+ Add someone free that day", and "Booking…" works while a search is set.
+  - Today's "Shows this week short of crew" moves on at midnight (SGT).
+  - One phone with its clock set too far ahead can no longer hold up the Team list and the people list for everyone.
+- **Stock and loans**
+  - Import, Export and renaming or removing a condition wait until the stock list has loaded ("Stock is still loading. Try again in a moment.").
+  - Importing new rows that share a serial, asset or internal number with an asset you keep asks first, with examples.
+  - A loan approval that stopped part-way (lost signal) picks up where it stopped: the units already set aside are picked for you, nothing is logged twice, and Reject puts them back on the shelf.
+  - Closing a fault ticket for some units of a bulk asset after it was confirmed no longer lowers the count of units still waiting for confirmation.
+  - The equipment pick list follows a change to which conditions count as retired at once.
+- **Opening and updates**
+  - Pages that list gear show "Loading…" until the stock has arrived, never an empty list.
+  - A phone or tab that comes back to a stock page while offline keeps showing its stock (no empty list, no "bundles aren't built" tip); a first opening while offline stays on "Loading…" until it is back online.
+  - After someone signs out, the next person on that device starts clean: their own pick lists, no unfinished saves or drafts of the last person, and the last person's waiting Shows Sheet update is not sent under the new name.
+  - Admins see every new sign-up waiting for approval, even one sent from a phone with a wrong clock.
+  - Log History "Load older" no longer skips entries.
+- **Saves**
+  - **Big saves by Co-Admins and Members now go in parts of 8 assets** (they were 9), to stay safely under the database's limits. A stopped save says, for example, "Saved 8 of 12"; pressing the same button again saves the rest.
+  - Signing in a show list loaded with "Load older shows" checks it first: if it changed meanwhile you are told, and nothing is saved.
+  - Someone who started a show's shared gear list and was then taken off the crew is no longer offered ticks or "+ Add gear" (those saves were refused); they can still sign the list in.
+  - A long import by an Admin in a background tab no longer reads every asset back, and a damaged stock record can no longer make every open app download the whole stock on each save.
+
+## What's new in v5.25 - Backup script, booking emails, big check rounds
+- **Backup Sheet**: the backup script now writes only the rows that changed, instead of rewriting whole tabs. A deleted asset keeps its details in Deleted Inventory even when its delete reaches the script twice. If you sort or edit a backup tab by hand while a save is running, that save writes nothing to the tab and tries again about 30 seconds later (Settings may show "The … tab was sorted or edited during the backup" for a moment). The Log tab no longer gets the same lines twice, and the host account row has the Designation and Drawer columns.
+- **Booking emails**: when the Shows script could not send some booking emails, the booker is told how many and to whom (and whether today's email limit is used up). That message stays until it is clicked. A booking is no longer emailed twice when the app sends it again after a lost reply; book, cancel and book again still sends each email.
+- **Inventory Check rounds of any size** can now be finished. History shows them as before.
+- Two people finishing the same round: the second is told "… was already finished by <name>." and nothing is overwritten.
+- Just after the app opens, the check round banner shows "Loading stock…" instead of 0 / 0, and Finish or Start new round say to wait a moment.
+- Owner steps: publish `firestore.rules`, then paste both scripts (keep your own `CFG` block; Deploy › Manage deployments › Edit › New version), then upload the app. Any mix of old and new works in the meantime; nothing is lost.
+
+## What's new in v5.24 - Smoother screens (part 2)
+- **Rack moves show at once** (arrows, Place, drag), even on slow mobile data, and a move now usually saves just the one asset (or the items of one drawer) instead of renumbering the whole rack. The positions you see are still 1, 2, 3 from the top. A rack saved before this version works as it is; it gets room between its numbers the first time a move needs it.
+- **A big rack move by a Co-Admin that stops part-way** (lost signal) leaves the rack in its old order, with the moved item part of the way, and the red message says to press the same button again, which finishes it.
+- **Ticks on a shared crew gear list show at once.** If the save fails, the tick goes back with a red message. A tick on a list someone has just signed in is not kept, and the message says so.
+- **During an Inventory Check**, other people's ticks change only their own rows and the counters: the page no longer jumps, closes what you opened or takes your place in the list.
+- **Pages are redrawn only when something they show has changed**, and not while you are typing in one of their boxes or have a pop-up open. A page catches up a few seconds after you stop typing (even with the cursor still in the box), or at once when you leave the box or close the pop-up. Pressing a button while the page is waiting to catch up always does what the button says.
+- A retired asset shown with "retired" ticked no longer has a position number in the list (it is not in the rack picture).
+- **Backup Sheet**: the `rackPos` column now shows numbers with gaps (for example 10, 20, 25, 400) instead of 1, 2, 3. Sorting by that column still gives the rack order; the numbers themselves are not positions.
+- Owner steps: none, app files only (no rules publish, no index, no script change).
+
+## What's new in v5.23 - Smoother screens (part 1)
+- **Stock edits by other people** now arrive together, about 2 seconds after the first one, while a stock page is open (Asset Catalogue, Rack Layout, Inventory Check, Faults & Repairs, Equipment Loans, Show Sign-Out, Settings, and People & Access for Admins). On other pages (Today, My Availability, Show Calendar, Activity Log) they wait, and the stock catches up the moment a stock page is opened. A tab left in the background, or away from stock pages for 2 minutes, stops following stock edits altogether, so it costs no reads at all until it is used again. The gear list in **Sign out gear** follows stock while it is open, wherever it was opened from. Your own saves show straight away, as before.
+- **Fewer reads when many edits come at once**: a burst of edits to one small group of stock is fetched as one download instead of one read per asset.
+- **No more doubled assets**: an asset could show twice (and be saved in two groups of stock) when someone saved it from a device that had missed a recent change, such as a category change made by someone else. Each save now checks where the asset really is.
+- **Quicker screens with a lot of stock**: after an edit only the changed rows are redrawn; looking up an asset, its open ticket, loan or check report no longer searches the whole list each time; and pick lists (locations, brands, models, drawers, the equipment list …) are built once and reused until something they show changes.
+- **This device's saved copy of the stock** is now kept in parts, so an edit rewrites only the part it touched. A copy saved by an older version is converted the first time the app opens, with nothing downloaded again and nothing lost.
+- Owner steps: none, app files only (no rules publish, no index, no script change).
+
+## What's new in v5.22 - Safer saves (stage 3 of the tidy-up plan)
+- **Big saves by Co-Admins and Members** go in parts of up to 9 assets, and each asset travels with its own ticket and log line. A Member's fault report over more than 10 assets used to be refused; it now saves. If a big save stops part-way (lost signal), the message says how many assets were saved, and pressing the same button again saves the rest with nothing doubled (as long as the page has not been reloaded).
+- **Two people saving at the same moment** no longer undo each other. Faulty-unit counts, ticket and loan history, booked days, free days, a show's crew, shared gear ticks, the venue list and crew role ticks are now saved as "add this one / remove this one", not as a whole copy of the list.
+- **Taking someone off a show, or deleting a show**, clears their booked day even when that month's team list is not on screen.
+- **Importing the same CSV again** updates only the columns in the file, and only the rows that differ. Rack positions, fault flags, faulty counts, Designation and Drawer stay. A condition is left alone while the asset has an open loan or repair ticket. The import shows New / Changed / Unchanged (and Removed for Replace all) before it saves.
+- **Deleting an asset, or Replace all**, stops while the asset still has an open loan, repair ticket or check report, and lists what to close first.
+- **Changing a condition by hand** while a loan or ticket is open asks first and names the page that owns the paperwork.
+- **Rules**: one small tightening on the stock change record (a save can never drop a group of stock from it). **Publish firestore.rules**, before or after uploading: both orders are safe.
+- Cost: one extra read for each shared gear tick and for each crew change on a show.
+
+## What's new in v5.21 - Lighter opening (stage 2 of the tidy-up plan)
+- **Fewer reads at sign-in**: a list now starts loading the first time a page (or a menu badge) needs it, not all at once when the app opens. A page opened for the first time may show "Loading…" for a moment.
+- **Growing lists are capped**: a person's own shows, sign-outs, loans, fault reports, check reports, availability months and reminders used to be downloaded in full at every opening. Now only the current ones are (open loans and tickets, the last 60 days of shows and sign-outs, the last 90 days of own check reports, last month to the furthest bookable month). Older ones come with **Load older shows** / **Load all finished loans**.
+- **Inventory Check › History** loads when the tab is opened: the newest 20 finished rounds, then **Load older rounds**. Before, everyone with history access downloaded every finished round with all its lines at each opening.
+- **Logo**: uploads are scaled and kept under 40 KB, because everyone downloads the logo before signing in. Settings shows the saved size and offers **Make it smaller** when it is over.
+- **First opening on a new device** fetches the stock a few groups at a time side by side, not one after another.
+- **Four new indexes** (create them BEFORE uploading; Firestore › Indexes › Composite › Create index, query scope Collection, wait for Enabled):
+  `jobs`: `crewUids` Arrays + `date` Ascending · `shows`: `createdByUid` Ascending + `showDate` Ascending · `reminders`: `uids` Arrays + `month` Ascending · `discrepancies`: `byUid` Ascending + `at` Ascending.
+  If the files go up first nothing breaks: a list whose index is missing loads the old, full way until the index is ready.
+- No rules publish, no script change.
+
+## What's new in v5.20 - Quick fixes (stage 1 of the tidy-up plan)
+- **Shows Sheet**: marking your own free days no longer asks the Shows script to redraw the month (nothing on the Sheet changes for a free day). Bookings and withdrawals still do, about 5 seconds after the last change, so several bookings share one redraw. This saves a lot of database reads.
+- **Older Co-Admins can arrange racks again**: a Co-Admin approved before v5.18 had no position boxes or arrows in Rack Layout. The screen now follows the same default as the database rules.
+- **Drawer buttons** (Move to drawer, Take out of drawer) now work for anyone allowed to edit the Drawer column, and rack save errors show in red.
+- **Singapore time everywhere**: every date and time on screen and in PDFs is SGT, whatever the phone is set to. PDFs say "SGT".
+- **Backup queue**: each person has their own queue on a device. A change the backup Sheet keeps refusing is set aside after 3 tries so the rest can go through (the chip says "Backup: N set aside"). **Full backup** sends only the request; the script reads the database itself, as before.
+- **Settings**: the reads table adds estimates for the security rules and the two Sheets scripts, and the page shows the app version.
+- **CSV export**: a cell that starts with = + - or @ gets a leading ' so Excel does not run it as a formula. Importing the same file takes it off again.
+- **One version number**: `public/js/version.js` is the only place to change it (the phone-install file reads it).
+- **Tested before it is published**: GitHub now runs the automatic walk-through test on every upload and publishes only if it passes (about 5 more minutes per upload). To publish anyway: Actions > Deploy site to GitHub Pages > Run workflow > tick the box.
 
 ## What's new in v5.19 - Designation and Drawer
 - **Designation** (optional text on every asset, e.g. "BD 19", "Room A2"): in the add / edit form, the catalogue, Rack Layout list, search, CSV import / export (new last columns) and the Sheet backup.

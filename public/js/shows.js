@@ -13,11 +13,48 @@ const showTicks = {}; // showId -> Set(item index) while signing in (local until
 const isJobShow = s => !!(s && s.jobId);
 const onShowCrew = s => !!(authUser && isJobShow(s) && (s.crewUids || []).includes(authUser.uid));
 const canSignIn = s => s.status === "out" && (isAdmin() || (authUser && s.createdByUid === authUser.uid) || onShowCrew(s));
+// H14: on a job's shared list the rules let only its crew (and Admins) tick or add gear; the person who started it but was
+// taken off the crew may still sign it in.
+const canTickShow = s => canSignIn(s) && (!isJobShow(s) || isAdmin() || onShowCrew(s));
 const jobShowId = j => "job_" + j.id;
 const jobShowOf = j => j ? shows.find(s => s.id === jobShowId(j)) : null;
 // Ticks: a shared list keeps them on the record (everyone sees them); a plain one keeps them in this browser until Sign In.
-const showTickSet = s => isJobShow(s) ? new Set((s.items || []).map((it, i) => it.accounted ? i : -1).filter(i => i >= 0))
+const showTickSet = s => isJobShow(s) ? new Set(sharedFlags(s).map((f, i) => f ? i : -1).filter(i => i >= 0))
     : (showTicks[s.id] || (showTicks[s.id] = new Set()));
+// F6: a shared tick shows at once. showTickOpt holds the ticks this browser is saving, per line:
+// show id -> Map(item index -> { on, tok, done, seen }). A line gives way as soon as the stored list shows it, when the save
+// fails or did not change that line, or once the save has come back and the list in memory is no longer the copy seen when
+// the tick was made (its updatedAt differs: never compared with a device clock, which may be wrong), or 15 s later with a
+// redraw, so what is shown always ends up being what is stored.
+const showTickOpt = new Map();
+function sharedFlags(s) {
+    const m = showTickOpt.get(s.id);
+    // Before our save is back, someone else's save of another line can arrive first; it does not end ours (no flicker).
+    if (m) m.forEach((o, i) => { const it = (s.items || [])[i];
+        if ((it && !!it.accounted === o.on) || (o.done && (String(s.updatedAt || "") !== o.seen || Date.now() - o.done > OPT_KEEP_MS))) m.delete(i); });
+    return (s.items || []).map((it, i) => m && m.has(i) ? m.get(i).on : !!it.accounted);
+}
+// Show these ticks ({ index: on }) at once. Returns settle(saved): saved = the indexes the save changed, or false if it failed.
+function tickAtOnce(s, lines) {
+    const tok = {}, m = showTickOpt.get(s.id) || new Map();
+    showTickOpt.set(s.id, m);
+    const seen = String(s.updatedAt || "");
+    Object.entries(lines).forEach(([i, on]) => m.set(+i, { on: !!on, tok, done: 0, seen }));
+    renderShows();
+    return saved => {
+        let kept = 0, dropped = 0;
+        m.forEach((o, i) => { if (o.tok !== tok) return;
+            if (saved && saved.has(i)) { o.done = Date.now(); kept++; } else { m.delete(i); dropped++; } });
+        // The backstop ends what is left after 15 s, and redraws only if a line still showed a tick the database does not have.
+        if (kept) setTimeout(() => {
+            const cur = shows.find(x => x.id === s.id);
+            let wrong = false;
+            m.forEach((o, i) => { if (o.tok !== tok) return; const it = cur && (cur.items || [])[i]; if (!it || !!it.accounted !== o.on) wrong = true; m.delete(i); });
+            if (wrong) requestRender();
+        }, OPT_KEEP_MS + 100);
+        if (dropped) renderShows();
+    };
+}
 const showCrewNames = s => {
     const j = allKnownJobs().find(x => x.id === s.jobId);
     return j ? (j.crew || []).map(c => c.name).filter(Boolean) : [];
@@ -25,18 +62,36 @@ const showCrewNames = s => {
 
 // v5.11: full-timers keep the last 60 days live (plus anything still signed out); older lists load on request.
 let showsOldLoading = false;
+let showsLiveIds = new Set();   // H8: shows that came from a live list (the rest only from the older-shows copy)
 async function loadOlderShows(force) {
     if (showsOldLoading) return;
     showsOldLoading = true; renderShows();
+    const gen = listGen;   // H4: an answer that arrives after sign-out is dropped
     try {
-        const r = await Bundles.cachedList(store, oldKey("shows"), () => store.getAll("shows", { where: [["showDate", "<", addDays(-SHOWS_LIVE_DAYS)]] }), force);
-        showsOld = r.rows; showsOldAt = r.at;
+        const cut = addDays(-SHOWS_LIVE_DAYS), uid = authUser.uid;
+        // R4: members load their own older sign-outs and their shows' older shared lists.
+        const fetch = can("shows", "viewAll") ? () => store.getAll("shows", { where: [["showDate", "<", cut]] })
+            : async () => [...await getBounded("shows", { where: [["createdByUid", "==", uid], ["showDate", "<", cut]] }, { where: [["createdByUid", "==", uid]] }),
+                ...await store.getAll("shows", { where: [["crewUids", "array-contains", uid], ["showDate", "<", cut]] })];
+        const r = await Bundles.cachedList(store, oldKey("shows"), fetch, force);
+        if (gen !== listGen) return;
+        showsOld = r.rows.filter(s => !(s.showDate >= cut)); showsOldAt = r.at;   // H8: the no-index fallback also brings recent ones
         mergeShows();
-    } catch (err) { toast(friendlyError(err), "err"); }
-    showsOldLoading = false;
-    renderShows();
+    } catch (err) { if (gen === listGen) toast(friendlyError(err), "err"); }
+    finally { showsOldLoading = false; }
+    if (gen === listGen) renderShows();
 }
-const olderShowsBar = () => !can("shows", "viewAll") ? "" : showsOldAt
+// H8: a show this device saved is kept in step in the older-shows copy and its saved copy (fn returns the new row, or
+// null to drop it), so that copy never shows it as it was before.
+function patchOldShow(id, fn) {
+    const i = showsOld.findIndex(s => s.id === id);
+    if (i < 0) return;
+    const next = fn(showsOld[i]);
+    showsOld = next ? showsOld.map((s, k) => k === i ? next : s) : showsOld.filter((_, k) => k !== i);
+    Bundles.putCachedList(store, oldKey("shows"), showsOldAt, showsOld).catch(() => {});
+    mergeShows();
+}
+const olderShowsBar = () => !tabOn("shows") ? "" : showsOldAt
     ? `<p class="muted small old-bar">Older shows loaded ${esc(fmtDateTime(new Date(showsOldAt).toISOString()))}, kept on this device for 3 hours. <button type="button" class="link-btn" data-old-shows="refresh">Refresh</button></p>`
     : `<p class="muted small old-bar">${showsOldLoading ? "Loading older shows…" : `Showing the last ${SHOWS_LIVE_DAYS} days and anything still signed out. <button type="button" class="btn btn-sm" data-old-shows="load">Load older shows</button>`}</p>`;
 
@@ -62,23 +117,23 @@ function renderShows() {
             : s.missingCount ? `<span class="st st-missing">Signed in · ${s.missingCount} missing</span>` : `<span class="st st-in">Signed in</span>`;
         let body = "";
         if (open) {
-            const signing = canSignIn(s);
+            const signing = canSignIn(s), ticking = canTickShow(s);
             const ticks = showTickSet(s);
             const crewNames = isJobShow(s) ? showCrewNames(s) : [];
             body = `<div class="show-body">
                 <div class="show-items">${(s.items || []).map((it, i) => {
-                    if (signing) return `<label class="show-item ${ticks.has(i) ? "ok" : ""}"><input type="checkbox" data-show="${esc(s.id)}" data-i="${i}" ${ticks.has(i) ? "checked" : ""}>
+                    if (ticking) return `<label class="show-item ${ticks.has(i) ? "ok" : ""}"><input type="checkbox" data-show="${esc(s.id)}" data-i="${i}" ${ticks.has(i) ? "checked" : ""}>
                         <span>${esc(it.name)}</span><span class="qty">× ${esc(it.qty)}</span></label>`;
-                    const ok = s.status === "in" ? !!it.accounted : null;
+                    const ok = s.status === "in" ? !!it.accounted : signing && ticks.has(i) ? true : null;   // H14: the crew's ticks, read-only
                     return `<div class="show-item ${ok === true ? "ok" : ok === false ? "miss" : ""}"><span class="mark">${ok === true ? "✓" : ok === false ? "✗" : "•"}</span>
                         <span>${esc(it.name)}</span><span class="qty">× ${esc(it.qty)}${ok === false ? " · missing" : ""}</span></div>`;
                 }).join("")}</div>
-                ${isJobShow(s) ? `<p class="muted small show-shared">👥 Shared with the show's crew${crewNames.length ? `: ${esc(crewNames.join(", "))}` : ""}. Anyone on it can add gear, tick items back in and sign it in.</p>` : ""}
+                ${isJobShow(s) ? `<p class="muted small show-shared">👥 Shared with the show's crew${crewNames.length ? `: ${esc(crewNames.join(", "))}` : ""}. Anyone on it can add gear, tick items back in and sign it in.${signing && !ticking ? " You're no longer on this show's crew, so you can only sign it in." : ""}</p>` : ""}
                 <div class="show-foot">
                     <span class="muted small">Signed out ${fmtDateTime(s.signedOutAt)} by ${esc(s.createdByName || s.createdBy)}${s.signedInAt ? ` · signed in ${fmtDateTime(s.signedInAt)} by ${esc(s.signedInBy)}` : ""}</span>
                     ${signing ? `<span class="muted small">${ticks.size}/${(s.items || []).length} accounted for</span>
-                        ${isJobShow(s) ? `<button type="button" class="btn btn-sm" data-show-add="${esc(s.id)}">+ Add gear</button>` : ""}
-                        <button type="button" class="btn btn-sm" data-show-all="${esc(s.id)}">Tick all</button>
+                        ${isJobShow(s) && ticking ? `<button type="button" class="btn btn-sm" data-show-add="${esc(s.id)}">+ Add gear</button>` : ""}
+                        ${ticking ? `<button type="button" class="btn btn-sm" data-show-all="${esc(s.id)}">Tick all</button>` : ""}
                         <button type="button" class="btn btn-ok btn-sm" data-signin="${esc(s.id)}">Sign In</button>` : ""}
                 </div></div>`;
         }
@@ -99,7 +154,7 @@ $("shows-container").addEventListener("click", async e => {
     const all = e.target.closest("[data-show-all]");
     if (all) {
         const s = shows.find(x => x.id === all.dataset.showAll);
-        if (isJobShow(s)) return saveSharedTicks(s, (s.items || []).map(() => true));
+        if (isJobShow(s)) return saveSharedLines(s, Object.fromEntries((s.items || []).map((_, i) => [i, true])));
         showTicks[s.id] = new Set((s.items || []).map((_, i) => i)); return renderShows();
     }
     const add = e.target.closest("[data-show-add]");
@@ -111,18 +166,33 @@ $("shows-container").addEventListener("change", e => {
     const c = e.target.closest("[data-show]");
     if (!c) return;
     const s = shows.find(x => x.id === c.dataset.show);
-    if (isJobShow(s)) return saveSharedTicks(s, (s.items || []).map((it, i) => i === +c.dataset.i ? c.checked : !!it.accounted));
+    if (isJobShow(s)) return saveSharedTicks(s, +c.dataset.i, c.checked);
     const set = showTicks[c.dataset.show] || (showTicks[c.dataset.show] = new Set());
     c.checked ? set.add(+c.dataset.i) : set.delete(+c.dataset.i);
     renderShows();
 });
 
-// Shared list: a tick is saved for the whole crew (1 write).
-async function saveSharedTicks(s, flags) {
-    if (!s || !canSignIn(s)) return;
+// Shared list: a tick is saved for the whole crew (1 write). B7: the list is read inside the save (1 read) and only these
+// lines' ticks change, so two crew ticking at once both keep their tick. F6: the tick shows at once and goes back if the save fails.
+const saveSharedTicks = (s, i, checked) => saveSharedLines(s, { [i]: checked });
+async function saveSharedLines(s, lines) {     // lines: { item index: checked }
+    if (!s || !canTickShow(s)) return;
+    const want = Object.entries(lines).map(([i, on]) => [+i, !!on, (s.items || [])[+i]]).filter(x => x[2]);
+    if (!want.length) return;
+    const m = meta(), settle = tickAtOnce(s, Object.fromEntries(want.map(([i, on]) => [i, on])));
+    let saved = new Set(), savedItems = null;   // the lines the save changed (none if the list was signed in meanwhile), and the list as saved
     try {
-        await commitOps([{ op: "update", col: "shows", id: s.id, data: { items: (s.items || []).map((it, i) => ({ ...it, accounted: !!flags[i] })), ...meta() } }]);
-    } catch (er) { toast(friendlyError(er), "err"); renderShows(); }
+        await commitOps([{ op: "read", reads: [["shows", s.id]], build: ([d]) => {
+            saved = new Set();
+            if (!d || d.status !== "out") return [];
+            const items = (d.items || []).map((it, k) => { const w = want.find(x => x[0] === k && lc(x[2].name) === lc(it.name)); if (w) saved.add(k); return w ? { ...it, accounted: w[1] } : it; });
+            savedItems = saved.size ? items : null;
+            return saved.size ? [{ op: "update", col: "shows", id: s.id, data: { items, ...m } }] : [];
+        } }]);
+        settle(saved);
+        if (savedItems) patchOldShow(s.id, o => ({ ...o, items: savedItems }));   // H8: the older-shows copy keeps step
+        if (!saved.size) toast("This list was signed in or changed meanwhile, so the tick was not saved.", "err");
+    } catch (er) { settle(false); toast(friendlyError(er), "err"); }
 }
 $("show-mine").addEventListener("change", renderShows);
 
@@ -136,15 +206,30 @@ async function signInShow(s) {
             message: `These will be recorded as missing:\n${missing.map(m => `• ${m.qty} × ${m.name}`).join("\n")}` });
         if (!ok) return;
     }
+    const done = { status: "in", items, signedInAt: nowIso(), signedInBy: myEmail(), missingCount: missing.length, ...meta() };
+    const upd = { op: "update", col: "shows", id: s.id, data: { ...done, history: Fv.union({ status: "in", at: done.signedInAt, by: done.signedInBy }) } };
+    // H8: a list known here only from the older-shows copy is read inside the save first (1 read): if it changed since
+    // (lines added, ticks, signed in), nothing is written and the person sees it as it is now.
+    const oldOnly = !showsLiveIds.has(s.id);
+    const lines = l => JSON.stringify((l || []).map(it => [it.name, +it.qty || 0, !!it.accounted]));
+    let fresh = null, stale = false;
     try {
         await commitOps([
-            { op: "update", col: "shows", id: s.id, data: { status: "in", items, signedInAt: nowIso(), signedInBy: myEmail(), missingCount: missing.length,
-                history: [...(s.history || []), { status: "in", at: nowIso(), by: myEmail() }], ...meta() } },
+            oldOnly ? { op: "read", reads: [["shows", s.id]], build: ([d]) => {
+                fresh = d; stale = !d || d.status !== "out" || lines(d.items) !== lines(s.items);
+                if (stale) throw new Error("This list changed since it was loaded.");   // refuses the whole save, its log line too
+                return [upd];
+            } } : upd,
             makeLog("Show signed in", { label: s.title }, [], missing.length ? `Missing: ${missing.map(m => `${m.qty}× ${m.name}`).join(", ")}` : "All items accounted for", { ticketId: s.id })
         ]);
+        patchOldShow(s.id, o => ({ ...o, ...done, history: [...(o.history || []), { status: "in", at: done.signedInAt, by: done.signedInBy }] }));
         delete showTicks[s.id];
         toast(missing.length ? `Signed in · ${plural(missing.length, "item")} recorded as missing` : "Signed in · everything accounted for");
-    } catch (er) { toast(friendlyError(er), "err"); }
+    } catch (er) {
+        if (!stale) return toast(friendlyError(er), "err");
+        patchOldShow(s.id, () => fresh && { ...fresh, id: s.id });
+        toast(fresh && fresh.status === "out" ? "This list changed since it was loaded. Check it again, then sign in." : "This list has already been signed in.", "err");
+    }
 }
 
 // opts.job: start the shared sign-out for a calendar job (title, date and venue filled in from it).
@@ -152,8 +237,12 @@ async function signInShow(s) {
 function openNewShow(opts) {
     opts = opts || {};
     const job = opts.job, addTo = opts.addTo;
-    if (addTo ? !canSignIn(addTo) : job ? !(isAdmin() || onCrew(job)) : !can("shows", "signOut")) return;
+    if (addTo ? !canTickShow(addTo) : job ? !(isAdmin() || onCrew(job)) : !can("shows", "signOut")) return;
     const lines = [];
+    // R5: the gear list shows how many of each item are free. From Today or the calendar (pages that don't follow
+    // stock) this browser's copy may be behind: catch up now, and keep following edits while the pop-up is open.
+    const release = Bundles.hold();
+    Bundles.catchUp().then(() => Combo.refresh());
     const head = addTo ? `<p class="muted">Adding to <b>${esc(addTo.title)}</b> · ${fmtDate(addTo.showDate)}${addTo.venue ? ` · ${esc(addTo.venue)}` : ""}. Everyone on the show's crew sees the new lines.</p>`
         : `${job ? `<p class="muted small">Filled in from the calendar. This list is shared with everyone booked on the show.</p>` : ""}
             <div class="field"><label for="sh-title">Show / event title *</label><input type="text" id="sh-title" placeholder="e.g. Welcome Concert 2026" value="${job ? esc(job.title) : ""}" ${job ? "readonly" : "autofocus"}></div>
@@ -162,6 +251,7 @@ function openNewShow(opts) {
                 <div class="field"><label for="sh-venue">Venue *</label><input type="text" id="sh-venue" data-combo="venue" autocomplete="off" placeholder="Search or pick a venue" value="${job && job.venue ? esc(job.venue) : ""}"></div>
             </div>`;
     showModal({
+        onClose: release,
         title: addTo ? "Add gear" : job ? "Sign out gear for this show" : "New show sign-out", body: `
         <form id="sh-form" class="form-stack" novalidate>
             ${head}
@@ -229,21 +319,27 @@ function openNewShow(opts) {
 
 async function addGear(s, lines, err) {
     if (!lines.length) return err("Add at least one item.");
-    const fresh = await store.getDoc("shows", s.id).catch(() => null) || s;   // someone else may have just added lines
-    if (fresh.status !== "out") return err("This list has already been signed in.");
-    const items = (fresh.items || []).map(it => ({ ...it }));
-    lines.forEach(l => {
-        const ex = items.find(it => lc(it.name) === lc(l.name) && !it.accounted);
-        if (ex) ex.qty = (+ex.qty || 0) + l.qty; else items.push({ name: l.name, qty: l.qty, accounted: false });
-    });
+    // Someone else may have just added lines: the list is read inside the save (B7), so their lines stay (1 read, as before).
+    let signedIn = false, saved = null;
     try {
         await commitOps([
-            { op: "update", col: "shows", id: s.id, data: { items, ...meta() } },
+            { op: "read", reads: [["shows", s.id]], build: ([fresh]) => {
+                signedIn = !fresh || fresh.status !== "out";
+                if (signedIn) throw new Error("This list has already been signed in.");   // refuses the whole save, its log line too
+                const items = (fresh.items || []).map(it => ({ ...it }));
+                lines.forEach(l => {
+                    const ex = items.find(it => lc(it.name) === lc(l.name) && !it.accounted);
+                    if (ex) ex.qty = (+ex.qty || 0) + l.qty; else items.push({ name: l.name, qty: l.qty, accounted: false });
+                });
+                saved = items;
+                return [{ op: "update", col: "shows", id: s.id, data: { items, ...meta() } }];
+            } },
             makeLog("Show gear added", { label: s.title }, [], lines.map(l => `${l.qty}× ${l.name}`).join(", "), { ticketId: s.id })
         ]);
+        if (saved) patchOldShow(s.id, o => ({ ...o, items: saved }));   // H8
         closeDynModal();
         toast(`Added ${plural(lines.length, "line")} to "${s.title}"`);
-    } catch (er) { err(friendlyError(er)); }
+    } catch (er) { err(signedIn ? "This list has already been signed in." : friendlyError(er)); }
 }
 
 // "Sign out gear" for a calendar job: open the crew's shared list, or start it if nobody has yet (1 read).
@@ -282,14 +378,14 @@ const venueList = () => {
 function venueAddOps(venue) {
     const list = (settings.venues && settings.venues.list) || [];
     if (!venue || list.some(v => lc(v) === lc(venue))) return [];
-    return [{ op: "merge", col: "settings", id: "venues", data: { list: [...list, venue], colors: { [venue]: venueColor(venue) } } }];
+    return [{ op: "merge", col: "settings", id: "venues", data: { list: Fv.union(venue), colors: { [venue]: venueColor(venue) } } }];   // B7: added to the stored list
 }
 // Several venues at once (v5.4): one write, so the list isn't overwritten by each venue's own op.
 function venuesAddOps(venues) {
     const list = (settings.venues && settings.venues.list) || [];
     const add = uniq(venues || []).filter(v => !list.some(x => lc(x) === lc(v)));
     if (!add.length) return [];
-    return [{ op: "merge", col: "settings", id: "venues", data: { list: [...list, ...add], colors: Object.fromEntries(add.map(v => [v, venueColor(v)])) } }];
+    return [{ op: "merge", col: "settings", id: "venues", data: { list: Fv.union(...add), colors: Object.fromEntries(add.map(v => [v, venueColor(v)])) } }];
 }
 Combo.register("venue", () => {
     const used = countBy(shows, s => s.venue);

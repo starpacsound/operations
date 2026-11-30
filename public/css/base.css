@@ -292,3 +292,6 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 #toast-stack { position: fixed; bottom: 1.1rem; right: 1.1rem; display: flex; flex-direction: column; gap: .45rem; align-items: flex-end; z-index: 90; pointer-events: none; max-width: calc(100vw - 32px); }
 .toast { background: var(--surface-3); border: 1px solid var(--border); color: var(--text); padding: .6rem .95rem; border-radius: var(--r); font-size: var(--fs-sm); box-shadow: var(--shadow); }
 .toast.err { border-color: color-mix(in srgb, var(--bad) 96%, var(--surface)); color: var(--bad); }
+.toast.stay { pointer-events: auto; cursor: pointer; display: flex; gap: .6rem; align-items: flex-start; }
+.toast-x { background: none; border: 0; color: inherit; font-size: 1.1rem; line-height: 1; padding: 0 .1rem; cursor: pointer; opacity: .8; }
+.toast-x:hover, .toast-x:focus-visible { opacity: 1; }

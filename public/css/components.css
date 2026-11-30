@@ -732,6 +732,8 @@ input[data-combo]:not([readonly]):not(:disabled) { background-image: linear-grad
     display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; background: var(--surface-3); border: 1px solid var(--warn);
     border-radius: var(--r); padding: .7rem 1rem; box-shadow: var(--shadow); font-size: var(--fs-sm);
 }
+/* H11d: a new version is ready (sits above the sign-out warning when both show) */
+.update-bar { bottom: auto; top: 1.2rem; border-color: var(--accent); }
 /* v5.4 several venues on one show */
 .vp-chips { margin-bottom: .35rem; align-items: center; }
 .vp-chips:empty { display: none; }
@@ -840,3 +842,6 @@ input[data-combo]:not([readonly]):not(:disabled) { background-image: linear-grad
 .rack-u .u-tag-d { color: var(--accent, #d4af37); border-color: currentColor; }
 .u-drawer-btn { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; display: inline-flex; align-items: baseline; gap: .35rem; text-align: left; min-height: 32px; }
 .rack-u.is-drawer { background: var(--surface-2); }
+
+/* R2: a page waiting for the first answer of its lists shows "Loading…" instead of an empty-looking page */
+.view.lists-wait > :not(.view-head):not(.view-top):not(.lists-wait-note) { display: none !important; }

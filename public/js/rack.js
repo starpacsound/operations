@@ -7,6 +7,83 @@
 const rackState = { rack: new Map(), check: new Map() }; // node key -> open?
 let checkTab = "current";
 let selectedRound = null;
+const MY_REPORTS_DAYS = 90;   // R4: a reporter keeps their own discrepancy reports of the last 90 days live
+
+// ---------- Rounds data (R3) ----------
+// Only open rounds stay live (shell.js). Finished rounds load when someone opens the History tab: the newest HIST_PAGE,
+// then "Load older rounds" for more; they stay until sign-out. `audits` = open rounds + the finished ones loaded.
+const HIST_PAGE = 20;
+let auditsLive = [], roundHist = new Map(), histState = "";   // "" not loaded · "loading" · "more" (older exist) · "all"
+let prevOpenRoundIds = new Set();
+function resetRoundHistory() { roundHist = new Map(); histState = ""; prevOpenRoundIds = new Set(); roundLinesRead.clear(); }
+function mergeAudits() {
+    const live = new Set(auditsLive.map(a => a.id));
+    audits = [...auditsLive, ...[...roundHist.values()].filter(a => !live.has(a.id))];
+}
+// A round finished while the app is open leaves the open list; once History is loaded it is read once and added there.
+function keepJustFinished(rows) {
+    const now = new Set(rows.map(a => a.id));
+    const gone = [...prevOpenRoundIds].filter(id => !now.has(id) && !roundHist.has(id));
+    prevOpenRoundIds = now;
+    if (!histState || histState === "loading" || !gone.length || gone.length > 10 || !can("check", "history")) return;
+    Promise.all(gone.map(id => store.getDoc("audits", id).catch(() => null))).then(docs => {
+        docs.filter(d => d && d.status === "closed").forEach(d => roundHist.set(d.id, d));
+        mergeAudits();
+        if (currentView === "check" && checkTab === "history") renderCheckHistory();
+    });
+}
+async function loadRoundHistory(more) {
+    if (!can("check", "history") || histState === "loading" || (more ? histState !== "more" : !!histState)) return;
+    const before = histState;
+    const oldest = more ? [...roundHist.values()].map(r => String(r.closedAt || "")).filter(Boolean).sort()[0] : "";
+    histState = "loading";
+    if (checkTab === "history") renderCheckHistory();
+    try {
+        const rows = await store.getAll("audits", { ...(oldest ? { where: [["closedAt", "<", oldest]] } : {}), orderBy: ["closedAt", "desc"], limit: HIST_PAGE });
+        if (histState !== "loading") return;          // signed out meanwhile
+        rows.filter(r => r.status === "closed").forEach(r => roundHist.set(r.id, r));
+        histState = rows.length < HIST_PAGE ? "all" : "more";
+    } catch (err) { histState = before; toast(`Couldn't load check history: ${friendlyError(err)}`, "err"); }
+    mergeAudits();
+    if (currentView === "check" && checkTab === "history") renderCheckHistory();
+}
+// ---------- A finished round's item lines (B5) ----------
+// One record holds at most 1 MiB, about 4,000 lines, so a round's lines are kept in part records beside it:
+// auditLines/{roundId}_{n} = { roundId, part, items }, and the round itself keeps the totals plus summary.parts.
+// Parts are cut by size, not by count (labels and locations vary), at LINE_PART_BYTES: 4,000 lines are 2 parts.
+// Rounds finished before keep their lines inside the record (summary.items); roundLines reads both, and a round
+// is read once per session (History and the PDF share it).
+const LINE_PART_BYTES = 600000;   // a part's lines as JSON, well under 1 MiB (Firestore adds a little per field)
+const INLINE_MAX_BYTES = 600000;  // before the new rules are published, lines up to this size still go in the round
+const jsonBytes = v => new TextEncoder().encode(JSON.stringify(v)).length;
+const roundLinesRead = new Map();  // round id -> Promise of its lines
+function splitLines(items) {
+    const parts = [[]];
+    let size = 0;
+    items.forEach(i => {
+        const b = jsonBytes(i) + 1;
+        if (size + b > LINE_PART_BYTES && parts[parts.length - 1].length) { parts.push([]); size = 0; }
+        parts[parts.length - 1].push(i);
+        size += b;
+    });
+    return parts;
+}
+const linePartIds = r => Array.from({ length: +((r && r.summary && r.summary.parts) || 0) }, (_, n) => `${r.id}_${n}`);
+async function roundLines(r) {
+    const s = (r && r.summary) || {};
+    if (Array.isArray(s.items)) return s.items.slice();          // finished before part records: lines inside the round
+    const ids = linePartIds(r);
+    if (!ids.length) return [];
+    if (!roundLinesRead.has(r.id)) {
+        const p = Promise.all(ids.map(id => store.getDoc("auditLines", id))).then(docs => {
+            if (docs.some(d => !d)) throw new Error("Part of this round's list could not be found.");
+            return [].concat(...docs.map(d => d.items || []));
+        });
+        roundLinesRead.set(r.id, p);
+        p.catch(() => roundLinesRead.delete(r.id));            // try again next time
+    }
+    return (await roundLinesRead.get(r.id)).slice();
+}
 
 const openRounds = () => audits.filter(a => a.status === "open").sort((a, b) => String(a.venue).localeCompare(String(b.venue)));
 const closedRounds = () => audits.filter(a => a.status === "closed").sort((a, b) => String(b.closedAt).localeCompare(String(a.closedAt)));
@@ -95,7 +172,7 @@ function condMiniBar(items) {
 }
 function progressHtml(done, total, cls) {
     const pct = total ? Math.round(done * 100 / total) : 0;
-    return `<span class="progress ${done === total && total ? "done" : ""} ${cls || ""}"><span class="bar"><span style="width:${pct}%"></span></span>${done}/${total}</span>`;
+    return html`<span class="progress ${done === total && total ? "done" : ""} ${cls || ""}"><span class="bar"><span style="width:${pct}%"></span></span>${done}/${total}</span>`;
 }
 
 function renderTree(mode) {
@@ -114,18 +191,17 @@ function renderTree(mode) {
     const { tree, sortKeys } = buildTree(items);
     const inline = !isCheck && inlineOn();
     const hasGeneral = items.some(isGeneral);
-    if (!isCheck) buildDrawerPos();
+    if (!isCheck) buildRackNums();
     const cols = visibleColumns(["internalAssetNo", "qty", "serialNo", "designation", "drawer", "condition", "yearOfPurchase", "remarks"], hasGeneral);
     const nameCol = cols.findIndex(c => c.key === "internalAssetNo") + 1;
     const canTick = isCheck && tabOn("check");
 
     const leafRow = a => {
-        const tick = checks[tickId(a.id)];
         const done = isChecked(a.id);
         const cells = cols.map(c => assetCell(a, c, inline));
         cells.splice(nameCol, 0, `<td class="leaf-model">${esc(dv(a.brand) === "Generic" ? "" : dv(a.brand))} <span>${esc(dv(a.model))}</span></td>`);
         const checkCell = isCheck ? `<td class="leaf-check"><input type="checkbox" class="check-box" data-id="${esc(a.id)}" ${done ? "checked" : ""} ${canTick ? "" : "disabled"} aria-label="Verified ${esc(assetLabel(a))}"></td>` : "";
-        const by = isCheck ? `<td class="check-by">${done ? `✓ ${esc(tick.byName || tick.by)} · ${fmtDateTime(tick.at)}` : ""}</td>` : "";
+        const by = isCheck ? `<td class="check-by">${checkByHtml(a.id)}</td>` : "";
         const extra = isCheck && can("check", "report") && !pendingDiscFor(a.id) ? `<button type="button" class="btn btn-sm" data-action="discrepancy" data-id="${esc(a.id)}" title="Report a discrepancy for this asset">⚑ Report</button> ` : "";
         const posCell = isCheck ? "" : selCell(a) + posCellHtml(a);
         return `<tr class="${done && isCheck ? "is-checked" : ""}">${posCell}${checkCell}${cells.join("")}${by}${assetActions(a, extra)}</tr>`;
@@ -140,7 +216,7 @@ function renderTree(mode) {
     host.innerHTML = hint + sortKeys(tree).map(space => {
         const locs = tree.get(space);
         const spaceItems = [...locs.values()].flatMap(m => [...m.values()].flat());
-        return `<section class="rack-space">
+        return `<section class="rack-space" data-space="${esc(space)}">
             <div class="rack-space-head"><h2>${esc(space)}${tbcTag(space)}</h2>
                 <span class="meta">${plural(locs.size, "location")} · ${plural(spaceItems.reduce((n, a) => n + units(a), 0), "unit")}</span>
                 ${isCheck ? progressHtml(doneOf(spaceItems), spaceItems.length) : ""}</div>
@@ -192,7 +268,28 @@ const drawerOpen = new Set();    // "space|loc|drawer" blocks opened in the pict
 const rackSel = new Set();       // asset ids ticked in the list (for "Move to drawer")
 const fineMouse = () => !!(window.matchMedia && matchMedia("(pointer: fine)").matches);
 const locOf = a => [dv(a.itemSpace) || UNASSIGNED, dv(a.itemLocation) || UNASSIGNED];
-const rackPosOf = a => { const n = Number(a.rackPos); return n > 0 ? n : 0; };
+// F6: a rack move shows at once. rackOpt holds the numbers this browser is saving (asset id -> { pos, tok, done, seen }).
+// An entry gives way as soon as the stored asset has that number, when the save fails, or once the save has come back and
+// the asset in memory is no longer the copy seen when the move was made (its updatedAt differs: never compared with a
+// device clock, which may be wrong), or 15 s later with a redraw, so what is shown always ends up being what is stored.
+const OPT_KEEP_MS = 15000;      // the longest a saved change is shown from memory (shows.js uses it too)
+const rackOpt = new Map();
+const rackPosOf = a => {
+    const o = rackOpt.get(a.id);
+    if (o && ((Number(a.rackPos) || 0) === o.pos || (o.done && (String(a.updatedAt || "") !== o.seen || Date.now() - o.done > OPT_KEEP_MS)))) rackOpt.delete(a.id);
+    const n = Number(rackOpt.has(a.id) ? rackOpt.get(a.id).pos : a.rackPos);
+    return n > 0 ? n : 0;
+};
+// The save of these entries came back: a newer copy of the asset ends them from now on. The backstop ends what is left
+// after 15 s, and redraws the page only if one of them was still showing a number the database does not have.
+const rackOptDone = list => {
+    list.forEach(([, o]) => { o.done = Date.now(); });
+    if (list.length) setTimeout(() => {
+        let wrong = false;
+        list.forEach(([id, o]) => { if (rackOpt.get(id) !== o) return; const a = assetById(id); if (!a || (Number(a.rackPos) || 0) !== o.pos) wrong = true; rackOpt.delete(id); });
+        if (wrong) requestRender();
+    }, OPT_KEEP_MS + 100);
+};
 const drawerOf = a => dv(a.drawer).trim();
 const entKey = a => drawerOf(a) ? "D:" + lc(drawerOf(a)) : "A:" + a.id;
 const byLabel = (x, y) => byNum(assetLabel(x), assetLabel(y));
@@ -208,28 +305,41 @@ function entitiesFor(space, loc) {
         if (!e) { e = { key: k, name: drawerOf(a), items: [] }; m.set(k, e); }
         e.items.push(a);
     });
-    m.forEach(e => {
-        const ps = e.items.map(rackPosOf).filter(Boolean);
-        e.pos = ps.length ? Math.min(...ps) : 0;
-        e.items.sort(byLabel);
-        e.label = e.name || assetLabel(e.items[0]);
-    });
+    m.forEach(finishEnt);
     return [...m.values()];
 }
-const placedEnts = (space, loc) => entitiesFor(space, loc).filter(e => e.pos > 0).sort((x, y) => x.pos - y.pos || byNum(x.label, y.label));
+// An entity's stored number is the lowest of its items' (they normally all share it).
+function finishEnt(e) {
+    const ps = e.items.map(rackPosOf).filter(Boolean);
+    e.pos = ps.length ? Math.min(...ps) : 0;
+    e.items.sort(byLabel);
+    e.label = e.name || assetLabel(e.items[0]);
+}
+const byRackPos = (x, y) => x.pos - y.pos || byNum(x.label, y.label);
+const placedEnts = (space, loc) => entitiesFor(space, loc).filter(e => e.pos > 0).sort(byRackPos);
 const unplacedEnts = (space, loc) => entitiesFor(space, loc).filter(e => !e.pos).sort((x, y) => byNum(x.label, y.label));
-// Position shown in the list: a drawer's items all show the drawer's position.
-let drawerPos = new Map();
-function buildDrawerPos() {
-    drawerPos = new Map();
+// R6: the position people see is the place in the order (1 = top), never the stored number, which has gaps.
+// rackNums: "space|loc|entity key" -> 1, 2, 3... for every placed asset or drawer (one pass over the inventory).
+let rackNums = new Map();
+function buildRackNums() {
+    const locs = new Map();
     inventory.forEach(a => {
-        const n = rackPosOf(a);
-        if (!n || !drawerOf(a)) return;
-        const k = locOf(a).join("|") + "|" + lc(drawerOf(a));
-        if (!drawerPos.has(k) || n < drawerPos.get(k)) drawerPos.set(k, n);
+        if (RETIRED.includes(a.condition)) return;
+        const lk = locOf(a).join("|"), k = entKey(a);
+        let m = locs.get(lk);
+        if (!m) locs.set(lk, m = new Map());
+        let e = m.get(k);
+        if (!e) m.set(k, e = { key: k, name: drawerOf(a), items: [] });
+        e.items.push(a);
+    });
+    rackNums = new Map();
+    locs.forEach((m, lk) => {
+        m.forEach(finishEnt);
+        [...m.values()].filter(e => e.pos > 0).sort(byRackPos).forEach((e, i) => rackNums.set(lk + "|" + e.key, i + 1));
     });
 }
-const shownPos = a => drawerOf(a) ? (drawerPos.get(locOf(a).join("|") + "|" + lc(drawerOf(a))) || 0) : rackPosOf(a);
+// Position shown in the list: a drawer's items all show the drawer's position. 0 = not placed (or retired).
+const shownPos = a => RETIRED.includes(a.condition) ? 0 : (rackNums.get(locOf(a).join("|") + "|" + entKey(a)) || 0);
 
 function posCellHtml(a) {
     const n = shownPos(a);
@@ -256,7 +366,8 @@ function viewBarHtml(lKey, pic) {
 function rackPicHtml(space, loc, shown) {
     const ids = new Set(shown.map(a => a.id));
     const seen = e => e.items.some(a => ids.has(a.id));
-    const placed = placedEnts(space, loc).filter(seen), unplaced = unplacedEnts(space, loc).filter(seen);
+    const all = placedEnts(space, loc), num = new Map(all.map((e, i) => [e.key, i + 1]));   // 1 = top, counted over the whole rack
+    const placed = all.filter(seen), unplaced = unplacedEnts(space, loc).filter(seen);
     const arr = arrangeOn(), drag = arr && fineMouse();
     const pill = a => `<span class="pill ${condClass(a.condition)}">${esc(COND_SHORT[a.condition] || a.condition)}</span>`;
     const itemLine = a => `<div class="u-item"><b>${esc(assetLabel(a))}</b> <span class="u-model">${esc(subKeyOf(a))}</span>${dv(a.designation) ? ` <span class="u-des">${esc(dv(a.designation))}</span>` : ""}${dv(a.description) ? ` <span class="u-desc">${esc(dv(a.description))}</span>` : ""} ${pill(a)}</div>`;
@@ -273,7 +384,7 @@ function rackPicHtml(space, loc, shown) {
         const tag = i === 0 ? "Top" : i === placed.length - 1 && placed.length > 1 ? "Bottom" : "";
         const open = e.name && drawerOpen.has([space, loc, lc(e.name)].join("|"));
         return `<div class="rack-u ${e.name ? "is-drawer" : ""}" data-ek="${esc(e.key)}" ${drag ? 'draggable="true"' : ""}>
-            <span class="u-pos">${e.pos}</span>
+            <span class="u-pos">${num.get(e.key)}</span>
             <span class="u-main">${mainOf(e)}${tag ? ` <span class="u-tag">${tag}</span>` : ""}</span>
             ${condOf(e)}
             ${arr ? `<span class="u-acts">
@@ -295,28 +406,91 @@ function rackPicHtml(space, loc, shown) {
             ${unplaced.map(urow).join("")}</div>` : ""}
     </div>`;
 }
-// Write the final order of one location: only assets whose number changed are saved. Not logged (it is layout, not a stock change).
-// A drawer's items all get the drawer's number.
-async function applyRackOrder(order, removed) {
-    const ops = [], set = (a, n) => { if (rackPosOf(a) !== n) ops.push({ op: "update", col: "inventory", id: a.id, data: { rackPos: n, ...meta() } }); };
-    order.forEach((e, i) => e.items.forEach(a => set(a, i + 1)));
-    (removed || []).forEach(e => e.items.forEach(a => set(a, 0)));
+// R6: stored numbers have gaps (10, 20, 30...), so a move normally saves just the one asset (or the items of one drawer):
+// it takes a free number between its new neighbours. Only when there is none are some neighbours renumbered, the fewest
+// that make room. Racks saved before gaps (1, 2, 3...) work as they are and get gaps the first time a move needs room.
+// The rules allow whole numbers 0 to 999 (firestore.rules isRackArrange); 0 = not placed.
+const RACK_MAX = 999, RACK_STEP = 10;
+// cur[i]: stored number of the i-th entity of the wanted order (0 = not placed yet); keep[i]: items saved if it keeps cur[i];
+// size[i]: its items. Returns the new numbers, choosing the cheapest plan (in asset saves) that leaves room for later moves.
+function planRackPos(cur, keep, size) {
+    const n = cur.length;
+    if (n > RACK_MAX) return cur.map((_, i) => i + 1);          // more than the rules can number: one per place, as before
+    const P = (i, c) => i < 0 ? 0 : i >= n ? RACK_MAX + 1 : c[i];
+    // Keep as many as possible where they are (in saves); between kept ones there must be room for the others,
+    // at least `gap` apart. Then spread the others evenly in their gap (10 apart below the last kept one).
+    const plan = (c, gap) => {
+        const fits = (a, b) => { const m = b - a - 1, d = P(b, c) - P(a, c); return m ? d >= gap * (m + 1) : d >= 1; };
+        const best = new Array(n + 1).fill(-1), from = new Array(n + 1).fill(-1);
+        for (let b = 0; b <= n; b++) {
+            if (b < n && !(c[b] >= 1 && c[b] <= RACK_MAX && Number.isInteger(c[b]))) continue;
+            let bs = fits(-1, b) ? 0 : -1, bf = -1;
+            for (let a = 0; a < b; a++) if (best[a] > bs && fits(a, b)) { bs = best[a]; bf = a; }
+            if (bs >= 0) { best[b] = bs + (b < n ? keep[b] : 0); from[b] = bf; }
+        }
+        if (best[n] < 0) return null;
+        const kept = [];
+        for (let b = from[n]; b >= 0; b = from[b]) kept.unshift(b);
+        const next = c.slice(), edges = [-1, ...kept, n];
+        for (let k = 1; k < edges.length; k++) {
+            const a = edges[k - 1], b = edges[k], m = b - a - 1, lo = P(a, c), hi = P(b, c);
+            const step = b === n ? Math.min(RACK_STEP, Math.floor((RACK_MAX - lo) / Math.max(1, m))) : 0;
+            for (let j = 1; j <= m; j++) next[a + j] = step ? lo + step * j : lo + Math.floor(j * (hi - lo) / (m + 1));
+        }
+        return next;
+    };
+    const cost = next => next ? next.reduce((t, p, i) => t + (p === cur[i] ? size[i] - keep[i] : size[i]), 0) : Infinity;
+    const tight = plan(cur, 1), c1 = cost(tight);                // fewest saves (always possible up to 999 places)
+    if (c1 <= 1) return tight;
+    // A renumber is needed: up to twice the fewest saves may be spent when that leaves wider gaps (the whole rack 10 apart,
+    // or the moved ones at least 10, 5, 3, 2 apart), so the next moves cost one save again; but never more than numbering
+    // 1, 2, 3 would (what this app did before gaps).
+    const allow = Math.min(2 * c1, cost(cur.map((_, i) => i + 1)));
+    const roomier = [plan(cur.map(() => 0), 1), ...[10, 5, 3, 2].map(g => plan(cur, g))];
+    return roomier.find(p => cost(p) <= allow) || tight;
+}
+// Write the order of one location: only assets whose number changed are saved. Not logged (it is layout, not a stock change).
+// A drawer's items all get the drawer's number. The new order shows at once (rackOpt) and goes back if the save fails.
+// Big saves go in parts (a Co-Admin's carries at most 9 assets). The parts are sent so that a save that stops part-way keeps
+// every other asset in its order (assets shifting down go bottom first, those shifting up top first) and the moved asset or
+// drawer (`moved`, sent last) somewhere between its old and new place. Pressing the same move again then finishes it.
+async function applyRackOrder(order, removed, moved) {
+    const next = planRackPos(order.map(e => e.pos), order.map(e => e.items.filter(a => rackPosOf(a) === e.pos).length), order.map(e => e.items.length));
+    const steps = order.map((e, i) => ({ e, n: next[i] })).filter(x => x.e.items.some(a => rackPosOf(a) !== x.n));
+    const rank = x => x.e.key === moved ? 2 : x.n > x.e.pos ? 0 : 1;
+    steps.sort((x, y) => rank(x) - rank(y) || (rank(x) === 0 ? y.n - x.n : x.n - y.n));
+    (removed || []).forEach(e => steps.push({ e, n: 0 }));
+    const ops = [], m = meta(), tok = {};
+    steps.forEach(({ e, n }) => e.items.forEach(a => {
+        if (rackPosOf(a) === n) return;
+        ops.push({ op: "update", col: "inventory", id: a.id, data: { rackPos: n, ...m } });
+        rackOpt.set(a.id, { pos: n, tok, done: 0, seen: String(a.updatedAt || "") });
+    }));
     if (!ops.length) return;
-    try { await commitOps(ops); } catch (er) { toast(friendlyError(er), "error"); }
+    renderRack();
+    const mine = () => [...rackOpt].filter(([, o]) => o.tok === tok);
+    try { await commitOps(ops); rackOptDone(mine()); }
+    catch (er) {
+        // What was saved stays shown (it is stored); the rest goes back.
+        const saved = new Set(er && er.partial ? er.partial.saved.filter(o => o.col === "inventory").map(o => o.id) : []);
+        mine().forEach(([id]) => { if (!saved.has(id)) rackOpt.delete(id); });
+        rackOptDone(mine());
+        toast(friendlyError(er), "err"); renderRack();
+    }
 }
 function rackMoveEnt(space, loc, key, toIndex) { // toIndex: 0-based place in the rack, or -1 to take out
     const all = entitiesFor(space, loc), e = all.find(x => x.key === key);
     if (!e) return;
-    const order = all.filter(x => x.pos > 0 && x.key !== key).sort((x, y) => x.pos - y.pos || byNum(x.label, y.label));
+    const order = all.filter(x => x.pos > 0 && x.key !== key).sort(byRackPos);
     if (toIndex < 0) return applyRackOrder(order, [e]);
     order.splice(Math.min(toIndex, order.length), 0, e);
-    return applyRackOrder(order);
+    return applyRackOrder(order, null, key);
 }
 function openPlaceModal(space, loc, ekey, afterKey) {
     const placed = placedEnts(space, loc), un = unplacedEnts(space, loc);
     if (!un.length) return toast("Everything here is already placed.");
     const lab = e => e.name ? `${e.name} (drawer, ${plural(e.items.length, "item")})` : `${assetLabel(e.items[0])} · ${subKeyOf(e.items[0])}`;
-    const posOpts = [`<option value="0">At the top</option>`].concat(placed.map((e, i) => `<option value="${i + 1}" ${e.key === afterKey ? "selected" : ""}>After ${e.pos} · ${esc(e.label)}</option>`));
+    const posOpts = [`<option value="0">At the top</option>`].concat(placed.map((e, i) => `<option value="${i + 1}" ${e.key === afterKey ? "selected" : ""}>After ${i + 1} · ${esc(e.label)}</option>`));
     // v5.19: a loose asset can also go straight into a drawer that already exists here (placed or not).
     const drawers = canEditCol("drawer") ? entitiesFor(space, loc).filter(e => e.name) : [];
     if (drawers.length) posOpts.push(`<optgroup label="Or put it inside a drawer" id="pl-dr">${drawers.map(e => `<option value="in:${esc(e.name)}">Inside ${esc(e.name)} (${plural(e.items.length, "item")})</option>`).join("")}</optgroup>`);
@@ -373,7 +547,7 @@ async function setDrawer(list, name) {
     const ops = list.filter(a => drawerOf(a) !== name).map(a => ({ op: "update", col: "inventory", id: a.id, data: { drawer: name, ...meta() } }));
     if (!ops.length) return;
     try { await commitOps(ops); rackSel.clear(); toast(name ? `${plural(ops.length, "item")} moved to ${name}` : `${plural(ops.length, "item")} taken out of their drawer`); renderRack(); }
-    catch (er) { toast(friendlyError(er), "error"); }
+    catch (er) { toast(friendlyError(er), "err"); }
 }
 document.addEventListener("click", e => {
     const v = e.target.closest("[data-rackview]");
@@ -385,12 +559,16 @@ document.addEventListener("click", e => {
     const dt = e.target.closest("[data-drawer-toggle]");
     if (dt) { const k = dt.dataset.drawerToggle; drawerOpen.has(k) ? drawerOpen.delete(k) : drawerOpen.add(k); redrawLoc("rack", dt); return; }
     const b = e.target.closest("[data-rackact]");
-    if (!b || !arrangeOn()) return;
+    if (!b) return;
     const act = b.dataset.rackact, pic = b.closest(".rack-pic"), space = pic && pic.dataset.space, loc = pic && pic.dataset.loc, ek = b.dataset.ek;
-    if (act === "todrawer") return openDrawerModal();
-    if (act === "outdrawer") return setDrawer(inventory.filter(a => rackSel.has(a.id)), "");
-    if (act === "selclear") { rackSel.clear(); document.querySelectorAll(".rack-sel").forEach(c => { c.checked = false; }); return refreshSelBars(); }
-    if (!pic) return;
+    // The selection bar follows the Drawer column right (canDrawer), not the arrange right, so its buttons do too.
+    if (["todrawer", "outdrawer", "selclear"].includes(act)) {
+        if (!canDrawer()) return;
+        if (act === "todrawer") return openDrawerModal();
+        if (act === "outdrawer") return setDrawer(inventory.filter(a => rackSel.has(a.id)), "");
+        rackSel.clear(); document.querySelectorAll(".rack-sel").forEach(c => { c.checked = false; }); return refreshSelBars();
+    }
+    if (!arrangeOn() || !pic) return;
     if (act === "number") { applyRackOrder([...placedEnts(space, loc), ...unplacedEnts(space, loc)]); return; }
     const idx = placedEnts(space, loc).findIndex(x => x.key === ek);
     if (act === "up" && idx > 0) rackMoveEnt(space, loc, ek, idx - 1);
@@ -518,6 +696,65 @@ function tickShard(assetId, n) {
     return h % Math.max(1, n || 1);
 }
 function isChecked(id) { const c = checks[tickId(id)]; return !!(c && c.checked); }
+// The "Checked" cell of a check row: drawn with the row, and patched alone when a tick arrives (F5).
+function checkByHtml(id) { const t = checks[tickId(id)]; return isChecked(id) ? html`✓ ${t.byName || t.by} · ${fmtDateTime(t.at)}` : ""; }
+const roundDone = r => roundScope(r).filter(a => checks[`${r.id}_${a.id}`] && checks[`${r.id}_${a.id}`].checked).length;
+
+// F5: new ticks arrived (anyone's, shell.js › syncTicks). Only the ticked rows and the counters change, so the tree,
+// the scroll position, open locations and focus stay as they are. The tree is redrawn only when the rows listed
+// change (the Unchecked only filter) or there is no tree to patch.
+function checkTicksArrived(prev) {
+    if (checkTab !== "current") return;                      // History does not show live ticks
+    const r = curRound(), ctx = treeCtx.check, host = $("check-container");
+    document.querySelectorAll("#check-rounds .round-chip[data-round]").forEach(chip => {
+        const x = audits.find(a => a.id === chip.dataset.round), bar = chip.querySelector(".progress");
+        if (x && bar) bar.outerHTML = progressHtml(roundDone(x), roundScope(x).length);
+    });
+    if (!r) return;
+    const banner = $("check-round"), hadFocus = banner.contains(document.activeElement);
+    renderRoundBanner();
+    if (hadFocus && banner.querySelector("button")) banner.querySelector("button").focus();
+    const tickOf = (m, id) => m[`${r.id}_${id}`] || null;
+    const differs = id => { const a = tickOf(prev, id), b = tickOf(checks, id);
+        return !!(a && a.checked) !== !!(b && b.checked) || (!!(b && b.checked) && (a.at !== b.at || a.by !== b.by)); };
+    if ($("check-unchecked").checked) { if (roundScope(r).some(a => differs(a.id))) renderTree("check"); return; }
+    if (!ctx || !ctx.isCheck || !host.querySelector(".rack-space")) return renderTree("check");
+    const changed = [...ctx.tree.values()].flatMap(m => [...m.values()].flatMap(c => [...c.values()].flat())).filter(a => differs(a.id));
+    if (!changed.length) return;
+    const ids = new Set(changed.map(a => a.id));
+    host.querySelectorAll(".check-box[data-id]").forEach(cb => {
+        if (!ids.has(cb.dataset.id)) return;
+        const done = isChecked(cb.dataset.id), tr = cb.closest("tr"), by = tr && tr.querySelector(".check-by");
+        cb.checked = done;
+        if (tr) tr.classList.toggle("is-checked", done);
+        if (by) by.innerHTML = checkByHtml(cb.dataset.id);
+    });
+    // Counters of the spaces / locations / categories / models that hold a changed row.
+    const doneOf = list => list.filter(a => isChecked(a.id)).length;
+    const spaces = new Set(changed.map(a => locOf(a)[0])), locs = new Set(changed.map(a => locOf(a).join("|")));
+    host.querySelectorAll(".rack-space[data-space]").forEach(sec => {
+        const space = sec.dataset.space, m = ctx.tree.get(space), bar = sec.querySelector(".rack-space-head > .progress");
+        if (!spaces.has(space) || !m || !bar) return;
+        const all = [...m.values()].flatMap(c => [...c.values()].flat());
+        bar.outerHTML = progressHtml(doneOf(all), all.length);
+    });
+    host.querySelectorAll(".rack-loc[data-space][data-loc]").forEach(box => {
+        const { space, loc } = box.dataset, m = ctx.tree.get(space), cats = m && m.get(loc);
+        if (!locs.has(space + "|" + loc) || !cats) return;
+        const all = [...cats.values()].flat(), right = box.querySelector(".rack-loc-head .loc-right");
+        if (right) right.innerHTML = progressHtml(doneOf(all), all.length);
+        const lists = new Map();
+        cats.forEach((list, cat) => {
+            lists.set(`C|${space}|${loc}|${cat}`, list);
+            const subs = subsOf(list);
+            if (subs) subs.forEach((items, name) => lists.set(`S|${space}|${loc}|${cat}|${name}`, items));
+        });
+        box.querySelectorAll(".rack-cat-head[data-node], .rack-sub-head[data-node]").forEach(h => {
+            const list = lists.get(h.dataset.node), pills = h.querySelector(".pills");
+            if (list && pills) pills.innerHTML = progressHtml(doneOf(list), list.length);
+        });
+    });
+}
 
 function renderCheck() {
     document.querySelectorAll("[data-check-tab]").forEach(b => b.classList.toggle("active", b.dataset.checkTab === checkTab));
@@ -547,7 +784,7 @@ function renderRoundPicker() {
         const scope = roundScope(r);
         const done = scope.filter(a => checks[`${r.id}_${a.id}`] && checks[`${r.id}_${a.id}`].checked).length;
         return `<button type="button" class="round-chip ${cur && cur.id === r.id ? "active" : ""}" data-round="${esc(r.id)}">
-            <b>${esc(r.venue)}</b><span>${esc(r.name)}</span>${progressHtml(done, scope.length)}</button>`;
+            <b>${esc(r.venue)}</b><span>${esc(r.name)}</span>${stockNotReady() ? "" : progressHtml(done, scope.length)}</button>`;
     }).join("");
 }
 
@@ -556,12 +793,15 @@ function renderRoundBanner() {
     const r = curRound();
     el.classList.toggle("hidden", !r);
     if (!r) { el.innerHTML = ""; return; }
+    const head = `<div class="stat"><span>${r.scopeType === "item" ? "Item" : "Venue"}</span><span class="round-name">${esc(r.venue)} · ${esc(r.name)}</span>
+            <span>Started ${fmtDateTime(r.startedAt)} by ${esc(r.startedByName || r.startedBy)}</span></div>`;
+    // no counts from an empty list while the stock is loading
+    if (stockNotReady()) { el.innerHTML = head + `<div class="stat"><span class="muted">${invError ? "Stock list not loaded" : "Loading stock…"}</span></div>`; return; }
     const scope = roundScope(r);
     const done = scope.filter(x => isChecked(x.id)).length;
     const pending = discrepancies.filter(d => d.status === "pending" && scope.some(a => a.id === d.assetId)).length;
     el.innerHTML = `
-        <div class="stat"><span>${r.scopeType === "item" ? "Item" : "Venue"}</span><span class="round-name">${esc(r.venue)} · ${esc(r.name)}</span>
-            <span>Started ${fmtDateTime(r.startedAt)} by ${esc(r.startedByName || r.startedBy)}</span></div>
+        ${head}
         <div class="stat"><b>${done} / ${scope.length}</b><span>records verified</span></div>
         ${progressHtml(done, scope.length)}
         <div class="stat"><b>${scope.length - done}</b><span>still to check</span></div>
@@ -587,7 +827,7 @@ function startCheckRound() {
     const count = s => inventory.filter(a => inVenue(a, s)).length;
     const cats = uniq(inventory.filter(a => !RETIRED.includes(a.condition)).map(a => a.category).filter(Boolean)).sort((x, y) => byNum(x, y));
     const itemCount = (c, m) => inventory.filter(a => inItemScope(a, c, m)).length;
-    const month = new Date().toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    const month = fmtWhen(today(), { month: "long", year: "numeric" });
     showModal({
         title: "Start a new check round", size: "sm", body: `
         <form id="nr-form" class="form-stack" novalidate>
@@ -637,6 +877,7 @@ function startCheckRound() {
                 const v = item ? (cat.value ? itemRoundLabel(cat.value, model.value) : "") : venue.value, name = root.querySelector("#nr-name").value.trim();
                 if (!v) return err(item ? "Choose the category to check." : "Choose the venue to check.");
                 if (!name) return err("Give the round a name.");
+                if (stockNotReady()) return err(stockNotReady());
                 const total = item ? itemCount(cat.value, model.value) : count(v);
                 try {
                     const prev = openBy.get(v);
@@ -656,10 +897,15 @@ function startCheckRound() {
     });
 }
 
+// A round's scope comes from the stock list: before it has loaded (or when it failed to load) the list is empty, and a
+// finish would freeze the round as 0 of 0 and delete every tick. stockNotReady() is defined once, in inventory.js.
+
 // Freeze the round's results into its audit record (History), then clear its ticks.
 async function finishRound(round, silent) {
     const r = round || curRound();
     if (!r || !can("check", "rounds")) return;
+    const wait = stockNotReady();
+    if (wait) { if (silent) throw new Error(wait); toast(wait, "err"); return; }
     const scope = roundScope(r);
     const tick = a => checks[`${r.id}_${a.id}`];
     const done = scope.filter(a => tick(a) && tick(a).checked).length;
@@ -674,22 +920,50 @@ async function finishRound(round, silent) {
     let roundDisc = discrepancies;
     try { roundDisc = await store.getAll("discrepancies", { where: [["at", ">=", String(r.startedAt)]] }); } catch (e) { /* not allowed to list them: use what's loaded */ }
     const disc = roundDisc.filter(d => scope.some(a => a.id === d.assetId) && String(d.at) >= String(r.startedAt)).length;
-    const ops = [
-        { op: "update", col: "audits", id: r.id, data: { status: "closed", closedBy: myEmail(), closedByName: myName(), closedAt: nowIso(),
-            summary: { total: items.length, checked: done, discrepancies: disc, items } } },
-        makeLog("Check round finished", { label: `${r.venue} · ${r.name}` }, [], `${done}/${items.length} verified${items.length - done ? `, ${items.length - done} not found` : ""}`)
-    ];
-    for (let n = 0; n < (r.shards || 1); n++) ops.push({ op: "delete", col: "checkTicks", id: `${r.id}_${n}` });
+    // B5: the totals go in the round, the lines in part records beside it, all in one batch (all or nothing).
+    const closing = { status: "closed", closedBy: myEmail(), closedByName: myName(), closedAt: nowIso() };
+    const summary = { total: items.length, checked: done, discrepancies: disc };
+    const tail = [makeLog("Check round finished", { label: `${r.venue} · ${r.name}` }, [], `${done}/${items.length} verified${items.length - done ? `, ${items.length - done} not found` : ""}`)];
+    for (let n = 0; n < (r.shards || 1); n++) tail.push({ op: "delete", col: "checkTicks", id: `${r.id}_${n}` });
+    const parts = splitLines(items);
+    const withParts = [{ op: "update", col: "audits", id: r.id, data: { ...closing, summary: { ...summary, parts: parts.length } } },
+        ...parts.map((p, n) => ({ op: "set", col: "auditLines", id: `${r.id}_${n}`, data: { roundId: r.id, part: n, items: p } })), ...tail];
     try {
-        await commitOps(ops);
+        try { await commitOps(withParts); }
+        catch (er) {
+            // Database rules from before part records refuse them. Nothing was saved (the ticks are still there), so save
+            // the old way, with the lines inside the round, when they fit comfortably in one record.
+            if (!(er && er.code === "permission-denied")) throw er;
+            // Refused also when someone else finished this round meanwhile (the rules only let an open round close):
+            // read it once (this error path only) and say so, rather than blaming the rules.
+            let now = null;
+            try { now = await store.getDoc("audits", r.id); }
+            catch (e) {
+                // Without History access only open rounds can be read, so a refusal means it is closed; otherwise we can't tell
+                now = e && e.code === "permission-denied" && can("check", "view") ? { status: "closed" } : undefined;
+            }
+            if (now === null || (now && now.status !== "open")) {
+                const by = now && (now.closedByName || now.closedBy);
+                if (silent) return;                       // starting a new round: the old one is closed already, which is all it needs
+                toast(now ? `“${r.name}” was already finished${by ? ` by ${by}` : " by someone else"}.${can("check", "history") ? " Its results are in History." : ""}`
+                    : `“${r.name}” is no longer open (someone else finished or deleted it).`, "err", 10000);
+                return;
+            }
+            if (jsonBytes(items) > INLINE_MAX_BYTES) {
+                throw new Error(`This round is too big to save until the new database rules are published. Ask the Admin to publish them, then finish the round again. Nothing is lost: the ticks are kept.`);
+            }
+            await commitOps([{ op: "update", col: "audits", id: r.id, data: { ...closing, summary: { ...summary, items } } }, ...tail]);
+        }
         if (!silent) toast(`Round finished - saved to History`);
-    } catch (er) { if (silent) throw er; toast(friendlyError(er), "err"); }
+    } catch (er) { if (silent) throw er; toast(friendlyError(er), "err", 10000); }
 }
 
 // ---------- History ----------
 function renderCheckHistory() {
     const el = $("check-history");
     if (!can("check", "history")) { el.innerHTML = `<div class="empty-state">You don't have access to check history.</div>`; return; }
+    if (!histState) { setTimeout(() => loadRoundHistory(false), 0); el.innerHTML = `<div class="empty-state">Loading check history…</div>`; return; }
+    if (histState === "loading" && !roundHist.size) { el.innerHTML = `<div class="empty-state">Loading check history…</div>`; return; }
     const list = closedRounds();
     el.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table">
         <thead><tr><th>Round</th><th>Venue / item</th><th>Started</th><th>Finished</th><th>Verified</th><th>Not found</th><th>Discrepancies</th><th></th></tr></thead>
@@ -708,10 +982,12 @@ function renderCheckHistory() {
                     ${can("check", "deleteHistory") ? `<button type="button" class="btn btn-danger btn-sm" data-hist="delete" data-id="${esc(r.id)}">Delete</button>` : ""}</td>
             </tr>`;
         }).join("") : `<tr><td colspan="8" class="empty-cell">No finished rounds yet. Finished rounds are kept here until someone deletes them.</td></tr>`}</tbody>
-    </table></div></div>`;
+    </table></div></div>
+    ${histState === "more" || (histState === "loading" && roundHist.size) ? `<p class="muted small old-bar">${histState === "loading" ? "Loading older rounds…" : `Showing the newest ${list.length} finished rounds. <button type="button" class="btn btn-sm" data-hist-older>Load older rounds</button>`}</p>` : ""}`;
 }
 
 $("check-history").addEventListener("click", async e => {
+    if (e.target.closest("[data-hist-older]")) return loadRoundHistory(true);
     const b = e.target.closest("[data-hist]");
     if (!b) return;
     const r = audits.find(x => x.id === b.dataset.id);
@@ -728,16 +1004,19 @@ $("check-history").addEventListener("click", async e => {
             message: "The check summary is removed from History for everyone. Download the PDF first if you need a copy." });
         if (!ok) return;
         try {
-            await commitOps([{ op: "delete", col: "audits", id: r.id }, makeLog("Check history deleted", { label: `${r.venue} · ${r.name}` }, [], `${(r.summary || {}).checked || 0}/${(r.summary || {}).total || 0} verified`)]);
+            await commitOps([{ op: "delete", col: "audits", id: r.id }, ...linePartIds(r).map(id => ({ op: "delete", col: "auditLines", id })), makeLog("Check history deleted", { label: `${r.venue} · ${r.name}` }, [], `${(r.summary || {}).checked || 0}/${(r.summary || {}).total || 0} verified`)]);
+            roundHist.delete(r.id); roundLinesRead.delete(r.id); mergeAudits(); renderCheckHistory();   // history isn't a live list
             toast("History record deleted");
         } catch (er) { toast(friendlyError(er), "err"); }
     }
 });
 
-function viewRound(r) {
+async function viewRound(r) {
     const s = r.summary || { items: [] };
+    let lines;
+    try { lines = await roundLines(r); } catch (er) { toast(`Couldn't open the round: ${friendlyError(er)}`, "err"); return; }
     const byLoc = {};
-    (s.items || []).forEach(i => { (byLoc[i.location || UNASSIGNED] = byLoc[i.location || UNASSIGNED] || []).push(i); });
+    lines.forEach(i => { (byLoc[i.location || UNASSIGNED] = byLoc[i.location || UNASSIGNED] || []).push(i); });
     showModal({
         title: `${esc(r.venue)} · ${esc(r.name)}`, size: "lg", body: `
         <div class="round-banner flat">
@@ -760,7 +1039,7 @@ function viewRound(r) {
 }
 
 async function buildAuditPdf(r) {
-    const s = r.summary || { items: [], total: 0, checked: 0 };
+    const s = { ...(r.summary || { total: 0, checked: 0 }), items: await roundLines(r) };
     const rep = await newReport({ title: `Inventory Check · ${r.venue}`, orientation: "portrait", meta: [
         `Round: ${r.name}`, `${pdfDate(r.startedAt)} - ${pdfDate(r.closedAt)}` ] });
     const pct = s.total ? Math.round(s.checked * 100 / s.total) : 0;
@@ -778,7 +1057,7 @@ async function buildAuditPdf(r) {
         body: (s.items || []).map(i => [i.location, i.label + (i.qty > 1 ? ` (x${i.qty})` : ""), i.model, i.condition, i.checked ? "Verified" : "NOT FOUND", i.by || "-", i.at ? pdfDate(i.at, true) : "-"].map(pdfText)),
         didParseCell: d => { if (d.section === "body" && d.column.index === 4 && d.cell.raw === "NOT FOUND") { d.cell.styles.textColor = [201, 54, 54]; d.cell.styles.fontStyle = "bold"; } },
         columnStyles: { 0: { cellWidth: 26 }, 1: { cellWidth: 34, fontStyle: "bold" }, 4: { cellWidth: 22 }, 6: { cellWidth: 30 } } });
-    return rep.save(`Inventory_Check_${String(r.venue).replace(/[^A-Za-z0-9]+/g, "_")}_${String(r.closedAt || r.startedAt).slice(0, 10)}.pdf`);
+    return rep.save(`Inventory_Check_${String(r.venue).replace(/[^A-Za-z0-9]+/g, "_")}_${calDay(r.closedAt || r.startedAt)}.pdf`);
 }
 
 // =====================================================================

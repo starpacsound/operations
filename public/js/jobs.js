@@ -9,8 +9,28 @@
 // Remembered lists for type-and-select live in settings/rosterLists { titles[], roles[], times[] }.
 // =====================================================================
 let monthJobs = [];        // bookers: jobs in the month on screen
-let myJobs = [];           // anyone: jobs I'm crew on
-let jobsUnsub = null, jobsKey = "";
+let myJobs = [];           // anyone: jobs I'm crew on (live ones + older ones loaded on request)
+// R4: only jobs from myJobsFrom on stay live (shell.js); the Calendar's "Load older" adds the rest, until sign-out.
+let myJobsLive = [], myJobsOld = [], myJobsOldAt = 0, myJobsFrom = "", myJobsOldLoading = false;
+function mergeMyJobs() {
+    const live = new Set(myJobsLive.map(j => j.id));
+    myJobs = [...myJobsLive, ...myJobsOld.filter(j => !live.has(j.id))];
+}
+async function loadOlderJobs() {
+    if (myJobsOldLoading || myJobsOldAt || !authUser || !myJobsFrom) return;
+    myJobsOldLoading = true;
+    const gen = listGen, uid = authUser.uid;
+    if (currentView === "events") renderEvents();
+    try {
+        const rows = await getBounded("jobs", { where: [["crewUids", "array-contains", uid], ["date", "<", myJobsFrom]] }, { where: [["crewUids", "array-contains", uid]] });
+        if (gen !== listGen) return;
+        myJobsOld = rows; myJobsOldAt = Date.now();
+        mergeMyJobs();
+    } catch (err) { toast(friendlyError(err), "err"); }
+    finally { myJobsOldLoading = false; }
+    if (currentView === "events") renderEvents();
+}
+let jobsUnsub = null, jobsKey = "", jobsAnswered = "";      // jobsAnswered: the month whose shows list has answered (K5)
 const jobOpen = new Set();
 
 const JOB_KIND = { show: "Show", maint: "Maintenance call" };
@@ -46,14 +66,15 @@ function watchMonthJobs() {
     stopMonthJobs();
     jobsKey = key;
     jobsUnsub = store.watchCol("jobs", { where: [["month", "==", key]] }, rows => {
-        monthJobs = rows;
+        monthJobs = rows; jobsAnswered = key;
         if (["availability", "events"].includes(currentView)) requestRender(true);
     }, err => { console.error(err); toast(`Couldn't load shows: ${friendlyError(err)}`, "err"); });
 }
 function stopMonthJobs() {
     if (jobsUnsub) { try { jobsUnsub(); } catch (e) { /* ignore */ } }
-    jobsUnsub = null; jobsKey = ""; monthJobs = [];
+    jobsUnsub = null; jobsKey = ""; jobsAnswered = ""; monthJobs = [];
 }
+const monthJobsReady = m => jobsKey === m && jobsAnswered === m;
 // ---- several venues on one show (v5.4): chips + the usual search box; picking or typing then leaving adds a chip ----
 const venuePickerHtml = (id, label, req, help) => `<div class="field span2"><label for="${id}">${label}${req ? " *" : ""}</label>
     <div class="cat-list vp-chips" id="${id}-chips"></div>
@@ -132,8 +153,9 @@ function listAddOps(add) {
     const data = {};
     Object.entries(add).forEach(([k, vals]) => {
         const list = cur[k] || [];
-        const fresh = vals.filter(v => v && !list.some(x => lc(x) === lc(v)));
-        if (fresh.length) data[k] = [...list, ...fresh].slice(-300);
+        const fresh = uniq(vals.filter(v => v && !list.some(x => lc(x) === lc(v))));
+        // B7: added to the stored list (a whole-list write only when it has to be trimmed to the last 300)
+        if (fresh.length) data[k] = list.length + fresh.length > 300 ? [...list, ...fresh].slice(-300) : Fv.union(...fresh);
     });
     return Object.keys(data).length ? [{ op: "merge", col: "settings", id: "rosterLists", data }] : [];
 }
@@ -295,6 +317,8 @@ function openDayModal(row, day) {
                         const mp = manpower.filter(x => x.role).map(x => ({ role: x.role.toUpperCase(), qty: x.qty }));
                         draft = { fresh: { kind, title, start, end, venue, venues, notes: $r("#dm-notes").value.trim(), manpower: mp }, role };
                     }
+                    // K5: "already on a show" is only known once this month's shows have loaded here.
+                    if (kind === "show" && !monthJobsReady(m)) return err("Still loading that month's shows. Try again in a moment.");
                     if (kind === "show" && hasShow()) return err(`${row.name} is already on a show this day.`);
                     const win = dayTimes(doc0, day), js_ = pickedJob || (draft && draft.fresh);
                     if (win && js_ && js_.start && (js_.start < win.split("-")[0] || (js_.end || js_.start) > win.split("-")[1])
@@ -326,47 +350,71 @@ async function saveDay(row, day, state, draft, currentJobs) {
         jobsAfter.push({ ...j, id });
     } else if (draft && draft.job) {
         const j = draft.job;
-        ops.push({ op: "update", col: "jobs", id: j.id, data: { crew: [...(j.crew || []).filter(c => c.uid !== row.uid), crewEntry(draft.role)], crewUids: uniq([...(j.crewUids || []), row.uid]), updatedBy: myEmail(), updatedAt: nowIso() } });
-        ops.push(...jobShowCrewOps(j.id, uniq([...(j.crewUids || []), row.uid])));
+        ops.push(jobCrewOp(j.id, row.uid, crewEntry(draft.role)));
         ops.push(...listAddOps({ roles: [draft.role] }));
         jobsAfter.push(j);
     }
     if (!state) {
         // Clearing: take them off every job that day.
-        currentJobs.forEach(j => {
-            ops.push({ op: "update", col: "jobs", id: j.id, data: { crew: (j.crew || []).filter(c => c.uid !== row.uid), crewUids: (j.crewUids || []).filter(u => u !== row.uid), updatedBy: myEmail(), updatedAt: nowIso() } });
-            ops.push(...jobShowCrewOps(j.id, (j.crewUids || []).filter(u => u !== row.uid)));
-        });
+        currentJobs.forEach(j => ops.push(jobCrewOp(j.id, row.uid, null)));
         jobsAfter = [];
     }
-    ops.push(dayStateOp(row, day, state));
+    // K5: booking onto a show a day this device shows as not booked: the stored record is checked inside the save, so two
+    // bookers at once can't put the same person on two shows that day (1 extra read when their month is loaded here).
+    const onShow = draft && ((draft.job && draft.job.kind === "show") || (draft.fresh && draft.fresh.kind === "show"));
+    ops.push(dayStateOp(row, day, state, m, !!(state && onShow && !["S", "C"].includes(dayState(d, day)))));
     const what = jobsAfter.map(j => `${j.title} (${(draft && (draft.job === j || (draft.fresh && j.title === draft.fresh.title))) ? draft.role : crewRoleOf(j, row.uid)})`).join(", ");
     logs.push(makeLog(state === "C" ? "Booking confirmed" : state === "S" ? "Soft booked" : "Booking cleared", { label: `${row.name} · ${fmtDay(m, day)}` },
         [{ field: "booking", from: AV_STATE[dayState(d, day)], to: AV_STATE[state] }], what));
     try {
         await commitOps([...ops, ...logs]);
+        sendNotes(ops);
         Roster.push(m);
         toast(`${row.name} · ${fmtDay(m, day)}: ${AV_STATE[state]}${what ? " · " + what : ""}`);
         return true;
     } catch (err) { toast(friendlyError(err), "err"); return false; }
 }
 
-// The avail-doc write that sets one person's day to soft / confirmed / cleared.
-function dayStateOp(row, day, kind) {
-    const m = availMonth, d = row.doc;
-    const lists = { avail: [...((d && d.avail) || [])], soft: ((d && d.soft) || []).filter(x => x !== day), conf: ((d && d.conf) || []).filter(x => x !== day),
-        withdrawn: ((d && d.withdrawn) || []).filter(x => x !== day) };
-    if (kind === "S") lists.soft.push(day);
-    if (kind === "C") lists.conf.push(day);
-    if (kind) lists.avail = uniq([...lists.avail, day]);
-    Object.keys(lists).forEach(k => lists[k].sort());
-    // A booking change for someone: the Shows Sheet script may email them (it checks the saved state first).
-    const was = dayState(d, day);
-    if (was !== kind && (["S", "C"].includes(was) || kind)) Roster.note({ uid: row.uid, month: m, day: +day, now: kind || "-" });
-    const stamp = { updatedAt: nowIso(), updatedBy: myEmail() };
-    return d ? { op: "update", col: "avail", id: d.id, data: { ...lists, ...stamp } }
-        : { op: "set", col: "avail", id: `${row.uid}_${m}`, data: { uid: row.uid, month: m, name: row.name, casualId: row.casualId || "", ...lists, ...stamp } };
+// B7: a job's crew is changed on the stored record (read inside the save: 1 read), so two bookers at once don't drop
+// each other's people. entry = the person's crew entry to add / replace, or null to take them off. The job's shared
+// sign-out list gets the same crew (the rules check it matches the job).
+// K2: a show deleted meanwhile refuses the whole save when someone is being added to it (taking someone off may stay silent).
+const SHOW_GONE = "That show was deleted a moment ago, so nothing was saved. Close this and check the list.";
+function jobCrewOp(jobId, uid, entry) {
+    return { op: "read", reads: [["jobs", jobId]], build: ([d]) => {
+        if (!d) { if (entry) throw new Error(SHOW_GONE); return []; }
+        const crew = (d.crew || []).filter(c => c.uid !== uid).concat(entry ? [entry] : []);
+        const crewUids = entry ? uniq([...(d.crewUids || []), uid]) : (d.crewUids || []).filter(u => u !== uid);
+        return [{ op: "update", col: "jobs", id: jobId, data: { crew, crewUids, updatedBy: myEmail(), updatedAt: nowIso() } }, ...jobShowCrewOps(jobId, crewUids)];
+    } };
 }
+
+// The avail-doc write that sets one person's day to soft / confirmed / cleared in month m.
+// B7: when their month record is loaded, only this day is added to / removed from the stored lists, so a change someone
+// else saved meanwhile stays. B8: when it isn't loaded here, the record is read inside the save (1 read).
+function dayStateOp(row, day, kind, m, mustBeFree) {
+    m = m || availMonth;
+    const d = row.doc, id = d ? d.id : `${row.uid}_${m}`;
+    const stamp = { updatedAt: nowIso(), updatedBy: myEmail() };
+    const change = { soft: kind === "S" ? Fv.union(day) : Fv.remove(day), conf: kind === "C" ? Fv.union(day) : Fv.remove(day), withdrawn: Fv.remove(day),
+        ...(kind ? { avail: Fv.union(day) } : {}), ...stamp };
+    // A booking change for someone: the Shows Sheet script may email them (it checks the saved state first).
+    // K2: the notice is held on the op and handed to Roster only once the save went through (sendNotes), so a refused
+    // save leaves nothing queued.
+    const notes = [];
+    const note = was => { if (was !== kind && (["S", "C"].includes(was) || kind)) notes.push({ uid: row.uid, month: m, day: +day, now: kind || "-" }); };
+    if (d && !mustBeFree) { note(dayState(d, day)); return { op: "update", col: "avail", id, data: change, notes }; }
+    return { op: "read", reads: [["avail", id]], notes, build: ([cur]) => {
+        notes.length = 0;               // a transaction that is tried again builds again
+        if (mustBeFree && ["S", "C"].includes(dayState(cur, day))) throw new Error(`${row.name} was booked on that day a moment ago. Check the grid.`);
+        if (cur) { const was = dayState(cur, day); if (!kind && !["S", "C"].includes(was)) return []; note(was); return [{ op: "update", col: "avail", id, data: change }]; }
+        if (!kind) return [];
+        note("");
+        return [{ op: "set", col: "avail", id, data: { uid: row.uid, month: m, name: row.name, casualId: row.casualId || "", avail: [day], soft: kind === "S" ? [day] : [], conf: kind === "C" ? [day] : [], withdrawn: [], ...stamp } }];
+    } };
+}
+
+const sendNotes = ops => ops.forEach(o => (o.notes || []).forEach(n => Roster.note(n)));
 
 async function removeFromJob(j, uid, name) {
     if (!j) return false;
@@ -375,13 +423,12 @@ async function removeFromJob(j, uid, name) {
     const row = { uid, name, doc: availGrid.find(d => d.uid === uid && d.month === m) || null, casualId: "" };
     if (!(await uiConfirm({ title: `Take ${name} off ${j.title}?`, confirmText: "Remove", danger: true,
         message: others.length ? `They stay booked for ${others.map(x => x.title).join(", ")} that day.` : `${fmtDay(m, day)} goes back to "available" for them.` }))) return false;
-    const ops = [{ op: "update", col: "jobs", id: j.id, data: { crew: (j.crew || []).filter(c => c.uid !== uid), crewUids: (j.crewUids || []).filter(u => u !== uid), updatedBy: myEmail(), updatedAt: nowIso() } }];
-    ops.push(...jobShowCrewOps(j.id, (j.crewUids || []).filter(u => u !== uid)));
-    if (!others.length && ["S", "C"].includes(dayState(row.doc, day))) {
-        const saved = availMonth; availMonth = m; ops.push(dayStateOp(row, day, "")); availMonth = saved;
-    }
+    const ops = [jobCrewOp(j.id, uid, null)];
+    // B8: when their month isn't loaded here, dayStateOp reads it inside the save, so the day never stays booked by mistake.
+    if (!others.length && (!row.doc || ["S", "C"].includes(dayState(row.doc, day)))) ops.push(dayStateOp(row, day, "", m));
     try {
         await commitOps([...ops, makeLog("Removed from show", { label: `${name} · ${j.title}` }, [], fmtDay(m, day))]);
+        sendNotes(ops);
         Roster.push(m);
         toast(`${name} removed from ${j.title}`);
         return true;
@@ -484,7 +531,11 @@ function openJobEditor(j, preset) {
                     if (!changes.length && !roleChanges.length) return closeDynModal();
                     if (changes.length && crew.length > 1 && !(await uiConfirm({ title: `Update ${j.title} for everyone?`, confirmText: `Update all ${crew.length}`,
                         message: `${changes.map(c => `${c.field}: ${c.field === "start" || c.field === "end" ? fmtTime(c.from) : c.from || "(blank)"} → ${c.field === "start" || c.field === "end" ? fmtTime(c.to) : c.to || "(blank)"}`).join("\n")}\n\nEveryone booked sees the new details:\n${crew.map(c => "• " + c.name).join("\n")}` }))) return;
-                    ops.push({ op: "update", col: "jobs", id: j.id, data: { ...data, crew } });
+                    // B7: crew roles changed here are applied to the stored crew (read inside the save), so someone booked or
+                    // taken off meanwhile isn't undone; with no role change the crew isn't written at all.
+                    if (roleChanges.length) ops.push({ op: "read", reads: [["jobs", j.id]], build: ([d]) => { if (!d) throw new Error(SHOW_GONE); return [{ op: "update", col: "jobs", id: j.id,
+                        data: { ...data, crew: (d.crew || []).map(c => { const r = roleChanges.find(x => x.uid === c.uid); return r ? { ...c, role: r.role } : c; }) } }]; } });
+                    else ops.push({ op: "update", col: "jobs", id: j.id, data });
                     ops.push(makeLog("Show details changed", { label: `${title} · ${fmtDay(j.month, jobDay(j))}` }, changes.map(c => ({ field: c.field, from: String(c.from), to: String(c.to) })),
                         `${plural(crew.length, "person")} updated${roleChanges.length ? ` · roles: ${roleChanges.map(c => `${c.name} ${c.role}`).join(", ")}` : ""}`));
                 }
@@ -514,10 +565,10 @@ function repeatDates(from, mode, count, picked) {
     const step = { week: 7, fortnight: 14, day: 1, month: 0 }[mode];
     const out = [];
     for (let i = 1; i <= Math.min(count, REPEAT_MAX); i++) {
-        const d = new Date(from + "T00:00:00");
-        if (mode === "month") { d.setMonth(d.getMonth() + i); if (d.getDate() !== +from.slice(8)) continue; }   // e.g. no 31 Feb
-        else d.setDate(d.getDate() + step * i);
-        out.push(d.toLocaleDateString("en-CA"));
+        const d = dateUtc(from);                   // calendar maths in UTC, so no device time zone can shift a day
+        if (mode === "month") { d.setUTCMonth(d.getUTCMonth() + i); if (d.getUTCDate() !== +from.slice(8)) continue; }   // e.g. no 31 Feb
+        else d.setUTCDate(d.getUTCDate() + step * i);
+        out.push(d.toISOString().slice(0, 10));
     }
     return out;
 }
@@ -598,17 +649,23 @@ function openRepeatJob(j) {
 }
 
 async function deleteJob(j) {
-    const ops = [{ op: "delete", col: "jobs", id: j.id }];
-    const saved = availMonth;
-    availMonth = j.month;
+    // K4: the show is read inside the save: if someone changed who is on it since this editor opened, those people would
+    // stay booked on nothing, so the delete is refused and the person reopens it.
+    const crewKey = x => uniq((x.crew || []).map(c => c.uid)).sort().join();
+    const ops = [{ op: "read", reads: [["jobs", j.id]], build: ([d]) => {
+        if (!d) throw new Error(`${j.title} was already deleted by someone else.`);
+        if (crewKey(d) !== crewKey(j)) throw new Error(`Someone changed who is booked on ${j.title} a moment ago. Close this, open it again and delete it then.`);
+        return [{ op: "delete", col: "jobs", id: j.id }];
+    } }];
     (j.crew || []).forEach(c => {
         const others = jobsOfPerson(c.uid, j.date).filter(x => x.id !== j.id);
-        const doc = availGrid.find(d => d.uid === c.uid && d.month === j.month);
-        if (!others.length && doc && ["S", "C"].includes(dayState(doc, jobDay(j)))) ops.push(dayStateOp({ uid: c.uid, name: c.name, casualId: c.casualId, doc }, jobDay(j), ""));
+        const doc = availGrid.find(d => d.uid === c.uid && d.month === j.month) || null;
+        // B8: a month record that isn't loaded here is read inside the save (dayStateOp)
+        if (!others.length && (!doc || ["S", "C"].includes(dayState(doc, jobDay(j))))) ops.push(dayStateOp({ uid: c.uid, name: c.name, casualId: c.casualId, doc }, jobDay(j), "", j.month));
     });
-    availMonth = saved;
     try {
         await commitOps([...ops, makeLog(j.kind === "show" ? "Show deleted" : "Maintenance call deleted", { label: `${j.title} · ${fmtDay(j.month, jobDay(j))}` }, [], `${plural((j.crew || []).length, "person")} taken off`)]);
+        sendNotes(ops);
         Roster.push(j.month);
         toast(`${j.title} deleted`);
         return true;
@@ -618,7 +675,7 @@ async function deleteJob(j) {
 // Book someone straight from the Shows list.
 async function addPersonToJob(j, uid, role) {
     const doc = availGrid.find(d => d.uid === uid && d.month === j.month);
-    const person = gridRows().find(r => r.uid === uid) || { uid, name: (doc && doc.name) || "?", casualId: (doc && doc.casualId) || "", doc };
+    const person = rosterPeople().find(r => r.uid === uid) || { uid, name: (doc && doc.name) || "?", casualId: (doc && doc.casualId) || "", doc };
     if (j.kind === "show" && jobsOfPerson(uid, j.date).some(x => x.kind === "show")) return toast(`${person.name} is already on a show that day.`, "err");
     const st = dayState(person.doc, jobDay(j));
     return saveDay(person, jobDay(j), st === "C" ? "C" : "S", { job: j, role: role.toUpperCase() }, jobsOfPerson(uid, j.date));
@@ -636,7 +693,7 @@ function jobsHtml() {
         if (!jobsOfPerson(d.uid, jobDate(m, day)).length) loose.push({ d, day, st: dayState(d, day) });
     }));
     loose.sort((a, b) => a.day.localeCompare(b.day) || String(a.d.name).localeCompare(String(b.d.name)));
-    const people = gridRows();
+    const people = rosterPeople().sort(rosterCmp);     // K6: everyone on the roster, not only the Team tab's search / filters
     const groups = shown.map(j => {
         const open = jobOpen.has(j.id) || (q && shown.length <= 3);
         const crewRows = (j.crew || []).map(c => {
@@ -703,7 +760,7 @@ function jobsHtml() {
         const rm = t.closest("[data-jb-remove]");
         if (rm) { const j = monthJobs.find(x => x.id === rm.dataset.jbRemove); const c = (j.crew || []).find(x => x.uid === rm.dataset.uid); return removeFromJob(j, c.uid, c.name); }
         const dy = t.closest("[data-jb-day]");
-        if (dy) { const row = gridRows().find(r => r.uid === dy.dataset.jbDay); if (row) openDayModal(row, dy.dataset.day); }
+        if (dy) { const row = rosterPeople().find(r => r.uid === dy.dataset.jbDay); if (row) openDayModal(row, dy.dataset.day); }
     });
     view.addEventListener("submit", async e => {
         const f = e.target.closest("[data-jb-add]");

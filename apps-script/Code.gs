@@ -15,7 +15,9 @@
  *   Shows        one row per show sign-out list, upserted by ID
  *   Discrepancies  one row per inventory-check report, upserted by ID
  *   Audits       one row per inventory-check round (venue, progress, result), upserted by ID
- *   Log          append-only audit trail
+ *   Log          append-only audit trail (a line whose id is already among the last 2,000 is not written again)
+ *
+ * Each batch writes only the rows it changes; Backup now and the nightly snapshot rewrite the Inventory tab whole.
  *
  * It also handles one admin action: { action: 'resetPassword', idToken, uid, password }.
  * The caller must be an active Admin, or (v5.4) an active Co-Admin an Admin has given "Reset other
@@ -107,12 +109,14 @@ function doPost(e) {
     const items = trustedItems_(sent, user);
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
+    let stats;
     try {
-      applyItems_(SpreadsheetApp.getActiveSpreadsheet(), items);
+      stats = applyItems_(SpreadsheetApp.getActiveSpreadsheet(), items);
     } finally {
       lock.releaseLock();
     }
-    return json_({ ok: true, count: items.length, by: user.email });
+    // logSkipped: Log lines already in the Sheet (a batch sent again after a lost reply). Older apps ignore it.
+    return json_({ ok: true, count: items.length, by: user.email, logSkipped: stats.logSkipped });
   } catch (err) {
     console.error(err);
     return json_({ ok: false, error: String((err && err.message) || err) });
@@ -180,12 +184,39 @@ function trustedItems_(sent, user) {
     Object.keys(x.found.fields || {}).forEach(function (k) { o[k] = fromValue_(x.found.fields[k]); });
     found[x.found.name] = o;
   });
+  addRoundLines_(wanted.filter(function (it) { return it.kind === 'audit' && found[path(it)]; })
+    .map(function (it) { return Object.assign(found[path(it)], { id: it.id }); }));
   wanted.forEach(function (it) {
     const d = found[path(it)];
     if (d) out.push({ kind: it.kind, op: it.kind === 'log' ? 'append' : 'upsert', data: Object.assign({}, d, { id: it.id }) });
     else if (it.op === 'delete' && it.kind !== 'log') out.push({ kind: it.kind, op: 'delete', data: { id: it.id } });   // gone: keep the old row, stamp deletedAt
   });
   return out;
+}
+
+// A finished round keeps its item lines in part records beside it (auditLines/{roundId}_{n}, summary.parts); rounds
+// finished before that keep them in summary.items. Read the parts (one request, one read each) so the Audits tab's
+// not-found column is built the same way for both.
+function addRoundLines_(rounds) {
+  const docPath = 'projects/' + CFG.FIREBASE_PROJECT_ID + '/databases/(default)/documents/auditLines/';
+  const todo = rounds.filter(function (r, i) { return r && r.summary && !Array.isArray(r.summary.items) && +r.summary.parts > 0 && rounds.indexOf(r) === i; });
+  if (!todo.length) return;
+  const names = [];
+  todo.forEach(function (r) { for (let n = 0; n < Math.min(+r.summary.parts, 100); n++) names.push(docPath + r.id + '_' + n); });
+  const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID + '/databases/(default)/documents:batchGet', {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    headers: ownerAuth_(), payload: JSON.stringify({ documents: names })
+  });
+  if (res.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + res.getContentText());
+  const parts = {};
+  JSON.parse(res.getContentText()).forEach(function (x) {
+    if (x.found) parts[x.found.name.split('/').pop()] = fromValue_((x.found.fields || {}).items || { arrayValue: {} });
+  });
+  todo.forEach(function (r) {
+    let items = [];
+    for (let n = 0; n < +r.summary.parts; n++) items = items.concat(parts[r.id + '_' + n] || []);
+    r.summary.items = items;
+  });
 }
 
 // ------------------------------------------------------------------ admin: temporary password
@@ -248,20 +279,37 @@ function resetPassword_(body) {
 }
 
 // ------------------------------------------------------------------ sheet writing
+// A batch usually touches a few rows, so a tab is not read or rewritten whole for it (at 20,000 assets that was
+// about 480,000 cells per batch, under the lock). Per tab, once per request: read the ID column, read only the
+// rows being merged into, write changed rows back in a few blocks, delete removed rows, and append new rows in
+// one call. Only a full snapshot (nightly / Backup now) still reads and rewrites the Inventory tab whole.
+const RUN_GAP_ = 25;      // changed rows this close together are read / written as one block
+const MAX_RUNS_ = 30;     // more blocks than this in one tab: one call over the whole span instead (no worse than before)
+const MAX_CUTS_ = 20;     // more separate blocks of removed rows than this (a Replace-all import): rewrite the tab whole, as before
+const LOG_TAIL_ = 2000;   // Log lines whose ids are checked, so a batch sent again (reply lost) isn't logged twice
+
 function applyItems_(ss, items) {
+  const whole = {};
+  items.forEach(function (it) { if (it && it.op === 'snapshot') whole[it.kind] = true; });
   const tables = {};
-  const table = kind => tables[kind] || (tables[kind] = loadTable_(ss, TABS[kind]));
+  const table = kind => tables[kind] || (tables[kind] = loadTable_(ss, TABS[kind], !!whole[kind]));
   const received = new Date().toISOString();
+  const stats = { logSkipped: 0 };
+
+  // Read the existing rows this batch merges into in a few blocks, not one call per row.
+  const need = {};
+  items.forEach(function (it) {
+    if (!it || !TABS[it.kind] || TABS[it.kind].append || it.op === 'snapshot') return;
+    (need[it.kind] = need[it.kind] || []).push(String((it.data && it.data.id) || ''));
+  });
+  Object.keys(need).forEach(function (k) { table(k).prefetch(need[k]); });
 
   // Move one Inventory row (already in Sheet format) to the Deleted Inventory tab.
   const moveToDeleted = function (row, when) {
-    const del = table('assetDeleted');
     const out = row.slice();
     const at = TABS.asset.cols.indexOf('deletedAt');
     if (!out[at]) out[at] = sgt_(when);
-    const id = String(out[0]);
-    if (del.index[id] !== undefined) del.rows[del.index[id]] = out; else { del.index[id] = del.rows.length; del.rows.push(out); }
-    del.dirty = true;
+    table('assetDeleted').put(String(out[0]), out);
   };
 
   items.forEach(function (it) {
@@ -269,15 +317,18 @@ function applyItems_(ss, items) {
     if (!def) return;
     const t = table(it.kind);
     if (it.op === 'append') {
-      t.appends.push(toRow_(def, Object.assign({}, it.data, { receivedAt: received })));
+      if (!t.append(toRow_(def, Object.assign({}, it.data, { receivedAt: received })))) stats.logSkipped++;
     } else if (it.op === 'upsert') {
       upsert_(t, def, it.data);
     } else if (it.op === 'delete' && it.kind === 'asset') {
       // Take the asset out of Inventory and keep its last known row in Deleted Inventory.
       const id = String(it.data.id || '');
-      const row = t.index[id] !== undefined ? t.rows[t.index[id]] : toRow_(def, it.data);
-      moveToDeleted(row, received);
-      if (t.index[id] !== undefined) { t.rows.splice(t.index[id], 1); reindex_(t); t.dirty = true; }
+      const row = t.get(id);
+      // Not in Inventory but already in Deleted Inventory: this delete was sent again (the reply was lost, or the
+      // request stopped part way). Keep that row: the asset is gone from the database, so all we could write is its id.
+      if (row) moveToDeleted(row, received);
+      else if (!table('assetDeleted').has(id)) moveToDeleted(toRow_(def, it.data), received);
+      t.remove(id);
     } else if (it.op === 'delete') {
       upsert_(t, def, Object.assign({}, it.data, { deletedAt: received }));
     } else if (it.op === 'snapshot') {
@@ -292,7 +343,11 @@ function applyItems_(ss, items) {
     }
   });
 
-  Object.keys(tables).forEach(function (k) { saveTable_(tables[k]); });
+  // Deleted Inventory first: if a later save fails, a deleted asset is in both tabs until the batch is sent again
+  // (which takes it out of Inventory), never in neither.
+  Object.keys(tables).sort(function (a, b) { return (b === 'assetDeleted') - (a === 'assetDeleted'); })
+    .forEach(function (k) { tables[k].save(); });
+  return stats;
 }
 
 function reindex_(t) {
@@ -310,7 +365,9 @@ function sgt_(v) {
 const isTimeCol_ = c => c === 'at' || /At$/.test(c);
 const headerOf_ = c => isTimeCol_(c) ? c + ' (SGT)' : c;
 
-function loadTable_(ss, def) {
+// Opens (or creates) a tab and returns a table with get / put / remove / append / prefetch / save.
+// whole: read every row now and rewrite the tab on save (full snapshot only).
+function loadTable_(ss, def, whole) {
   let sheet = ss.getSheetByName(def.name);
   if (!sheet) {
     sheet = ss.insertSheet(def.name);
@@ -319,42 +376,207 @@ function loadTable_(ss, def) {
   const header = sheet.getRange(1, 1, 1, def.cols.length);
   header.setValues([def.cols.map(headerOf_)]).setFontWeight('bold');
   sheet.setFrozenRows(1);
+  const last = sheet.getLastRow();
+  return def.append ? logTable_(sheet, def, last) : whole ? wholeTable_(sheet, def, last) : rowTable_(sheet, def, last);
+}
 
-  const t = { sheet: sheet, def: def, rows: [], index: {}, appends: [], dirty: false, origCount: 0 };
-  if (!def.append) {
-    const last = sheet.getLastRow();
-    if (last > 1) t.rows = sheet.getRange(2, 1, last - 1, def.cols.length).getValues();
-    t.origCount = t.rows.length;
-    reindex_(t);
+// Append-only (Log). Skips a line whose id is already in the last LOG_TAIL_ lines or earlier in this batch.
+function logTable_(sheet, def, last) {
+  const n = def.cols.length, idAt = def.cols.indexOf('id');
+  const key = v => String(v === undefined || v === null ? '' : v).replace(/^'/, '');
+  const seen = {}, added = [];
+  const from = Math.max(2, last - LOG_TAIL_ + 1);
+  if (idAt >= 0 && last >= 2) {
+    sheet.getRange(from, idAt + 1, last - from + 1, 1).getValues().forEach(function (r) { if (key(r[0])) seen[key(r[0])] = true; });
   }
+  return {
+    prefetch: function () {},
+    append: function (row) {
+      const id = idAt >= 0 ? key(row[idAt]) : '';
+      if (id && seen[id]) return false;
+      if (id) seen[id] = true;
+      added.push(row);
+      return true;
+    },
+    save: function () {
+      // after the current last row: the owner may have added lines by hand since the tab was opened
+      if (added.length) sheet.getRange(sheet.getLastRow() + 1, 1, added.length, n).setNumberFormat('@').setValues(added);
+    }
+  };
+}
+
+// Full snapshot: every row in memory, the tab rewritten whole (as all batches did before).
+function wholeTable_(sheet, def, last) {
+  const n = def.cols.length;
+  const t = { def: def, rows: last > 1 ? sheet.getRange(2, 1, last - 1, n).getValues() : [], index: {}, dirty: false };
+  const origCount = t.rows.length, origIds = t.rows.map(function (r) { return r[0]; });
+  reindex_(t);
+  t.prefetch = function () {};
+  t.get = id => t.index[id] !== undefined ? t.rows[t.index[id]] : null;
+  t.has = id => t.index[id] !== undefined;
+  t.put = function (id, row) {
+    if (t.index[id] !== undefined) t.rows[t.index[id]] = row; else { t.index[id] = t.rows.length; t.rows.push(row); }
+    t.dirty = true;
+  };
+  t.remove = function (id) {
+    if (t.index[id] === undefined) return;
+    t.rows.splice(t.index[id], 1);
+    reindex_(t);
+    t.dirty = true;
+  };
+  t.save = function () {
+    if (!t.dirty) return;
+    if (origCount) sameIds_(sheet, def, 2, origIds);
+    if (origCount > t.rows.length) sheet.getRange(2, 1, origCount, n).clearContent();
+    if (t.rows.length) sheet.getRange(2, 1, t.rows.length, n).setNumberFormat('@').setValues(t.rows);
+  };
   return t;
+}
+
+// Normal batches: only the ID column is read up front; rows are read and written only where they change.
+function rowTable_(sheet, def, last) {
+  const n = def.cols.length;
+  const ids = last > 1 ? sheet.getRange(2, 1, last - 1, 1).getValues().map(function (r) { return r[0]; }) : [];
+  const index = {};                          // id -> sheet row; the last copy of an id wins, as before
+  ids.forEach(function (v, i) { if (v !== '') index[String(v)] = i + 2; });
+  const known = {}, changed = {}, removed = {}, added = [], addedAt = {};
+  const value = r => changed[r] || known[r];
+  const read = function (a, b) {
+    sheet.getRange(a, 1, b - a + 1, n).getValues().forEach(function (v, i) {
+      if (a + i <= last && idKey_(v[0]) !== idKey_(ids[a + i - 2])) throw moved_(def);   // sorted since the ID column was read
+      if (!known[a + i]) known[a + i] = v;
+    });
+  };
+  // The old way, for many scattered removals: read the tab, drop the removed rows, write it back in one call.
+  // (Columns the owner added on the right do not move with it, as with the old whole-tab writes.)
+  const rewrite = function () {
+    if (last > 1) sameIds_(sheet, def, 2, ids);
+    const end = sheet.getLastRow();
+    const missing = [];                      // rows not read yet, read in as few calls as there are gaps
+    for (let r = 2; r <= end; r++) if (!value(r)) missing.push(r);
+    runs_(missing, function () { return false; }).forEach(function (x) { read(x[0], x[1]); });
+    const out = [];
+    for (let r = 2; r <= end; r++) if (!removed[r]) out.push(value(r));
+    added.forEach(function (row) { out.push(row); });
+    if (end > 1) sheet.getRange(2, 1, end - 1, n).clearContent();
+    if (out.length) sheet.getRange(2, 1, out.length, n).setNumberFormat('@').setValues(out);
+  };
+  const blocks = function (rows, ok) {
+    let out = runs_(rows, ok);
+    if (out.length > MAX_RUNS_) out = [[rows[0], rows[rows.length - 1]]];
+    return out;
+  };
+  return {
+    prefetch: function (list) {
+      const rows = list.map(function (id) { return index[id]; })
+        .filter(function (r, i, a) { return r && !known[r] && a.indexOf(r) === i; })
+        .sort(function (a, b) { return a - b; });
+      blocks(rows, function () { return true; }).forEach(function (x) { read(x[0], x[1]); });
+    },
+    has: function (id) { return addedAt[id] !== undefined || !!index[id]; },
+    get: function (id) {
+      if (addedAt[id] !== undefined) return added[addedAt[id]];
+      const r = index[id];
+      if (!r) return null;
+      if (!value(r)) read(r, r);              // not prefetched: one row
+      return value(r);
+    },
+    put: function (id, row) {
+      if (addedAt[id] !== undefined) added[addedAt[id]] = row;
+      else if (index[id]) changed[index[id]] = row;
+      else { addedAt[id] = added.length; added.push(row); }
+    },
+    remove: function (id) {
+      if (addedAt[id] !== undefined) {
+        added.splice(addedAt[id], 1);
+        Object.keys(addedAt).forEach(function (k) { if (addedAt[k] > addedAt[id]) addedAt[k]--; });
+        delete addedAt[id];
+        return;
+      }
+      const r = index[id];
+      if (!r) return;
+      removed[r] = true;
+      delete changed[r];
+      delete index[id];
+      for (let i = r - 1; i >= 2; i--) if (!removed[i] && String(ids[i - 2]) === id) { index[id] = i; break; }   // an older copy, as before
+    },
+    save: function () {
+      // Removed rows as [first row, count] blocks, bottom up. Each block is one deleteRows call (about one per
+      // removed row when they are scattered), so past MAX_CUTS_ blocks the tab is rewritten whole instead.
+      const gone = Object.keys(removed).map(Number).sort(function (a, b) { return b - a; });
+      const cuts = [];
+      for (let i = 0; i < gone.length;) {
+        let j = i;
+        while (j + 1 < gone.length && gone[j + 1] === gone[j] - 1) j++;
+        cuts.push([gone[j], j - i + 1]);
+        i = j + 1;
+      }
+      if (cuts.length > MAX_CUTS_) return rewrite();
+      // 1. changed rows, in blocks (a gap is bridged only with rows whose values we already hold)
+      const rows = Object.keys(changed).map(Number).sort(function (a, b) { return a - b; });
+      let runs = runs_(rows, function (r) { return !!value(r); });
+      if (runs.length > MAX_RUNS_) {
+        const a = rows[0], b = rows[rows.length - 1];
+        for (let r = a; r <= b; r++) if (!value(r)) { read(a, b); break; }
+        runs = [[a, b]];
+      }
+      // Rows are written and deleted by number: first make sure each one still holds the record it held when the
+      // ID column was read (one small read per block).
+      runs.concat(cuts.map(function (c) { return [c[0], c[0] + c[1] - 1]; })).forEach(function (x) {
+        sameIds_(sheet, def, x[0], ids.slice(x[0] - 2, x[1] - 1));
+      });
+      runs.forEach(function (x) {
+        const block = [];
+        for (let r = x[0]; r <= x[1]; r++) block.push(value(r));
+        sheet.getRange(x[0], 1, block.length, n).setNumberFormat('@').setValues(block);
+      });
+      // 2. removed rows, bottom up so the row numbers above stay right. Sheets refuses to delete every
+      //    non-frozen row, so keep one spare row if this would.
+      if (gone.length) {
+        const max = sheet.getMaxRows();
+        if (max - gone.length < 2) sheet.insertRowsAfter(max, 1);
+        cuts.forEach(function (c) { sheet.deleteRows(c[0], c[1]); });
+      }
+      // 3. new rows, in one call, after the current last row (the owner may have added rows by hand meanwhile)
+      if (added.length) sheet.getRange(sheet.getLastRow() + 1, 1, added.length, n).setNumberFormat('@').setValues(added);
+    }
+  };
+}
+
+// The owner sorted or edited a tab by hand while a request ran (the script lock only keeps other backups and the
+// nightly snapshot out), so rows can no longer be written by number. Nothing more is written to that tab and the
+// request fails; the app keeps the batch and sends it again in 30 s (backup.js treats a message with "lock" in it as a
+// reason to wait, not as a bad item), which is harmless: rows already written are found by id, Log lines are skipped.
+const idKey_ = v => String(v === undefined || v === null ? '' : v);
+const moved_ = def => new Error('The ' + def.name + ' tab was sorted or edited during the backup, so nothing was written to it ' +
+  'this time (the backup lock does not cover edits by hand). It will try again shortly.');
+function sameIds_(sheet, def, from, want) {
+  if (!want.length) return;
+  sheet.getRange(from, 1, want.length, 1).getValues().forEach(function (v, i) {
+    if (idKey_(v[0]) !== idKey_(want[i])) throw moved_(def);
+  });
+}
+
+// Sorted row numbers -> [[first, last], ...] blocks. Rows up to RUN_GAP_ apart share a block when ok(row)
+// holds for every row in between.
+function runs_(rows, ok) {
+  const out = [];
+  rows.forEach(function (r) {
+    const cur = out[out.length - 1];
+    let join = !!cur && r - cur[1] <= RUN_GAP_;
+    for (let i = cur ? cur[1] + 1 : r; join && i < r; i++) if (!ok(i)) join = false;
+    if (join) cur[1] = r; else out.push([r, r]);
+  });
+  return out;
 }
 
 function upsert_(t, def, data) {
   const id = String(data.id || '');
   if (!id) return;
   const row = toRow_(def, data);
-  if (t.index[id] !== undefined) {
-    // keep existing values for columns the new payload doesn't carry
-    const old = t.rows[t.index[id]];
-    t.rows[t.index[id]] = row.map(function (v, i) { return v === '' && !(def.cols[i] in data) ? old[i] : v; });
-  } else {
-    t.index[id] = t.rows.length;
-    t.rows.push(row);
-  }
-  t.dirty = true;
-}
-
-function saveTable_(t) {
-  const n = t.def.cols.length;
-  if (t.dirty) {
-    if (t.origCount > t.rows.length) t.sheet.getRange(2, 1, t.origCount, n).clearContent();
-    if (t.rows.length) t.sheet.getRange(2, 1, t.rows.length, n).setNumberFormat('@').setValues(t.rows);
-  }
-  if (t.appends.length) {
-    const start = t.sheet.getLastRow() + 1;
-    t.sheet.getRange(start, 1, t.appends.length, n).setNumberFormat('@').setValues(t.appends);
-  }
+  const old = t.get(id);
+  // keep existing values for columns the new payload doesn't carry
+  t.put(id, old ? row.map(function (v, i) { return v === '' && !(def.cols[i] in data) ? old[i] : v; }) : row);
 }
 
 function toRow_(def, data) {
@@ -365,11 +587,22 @@ function toRow_(def, data) {
     if (c === 'returnDate' && data.returnTbc && !data.returnDate) return 'TBC';   // loan with no return date yet (v5.3)
     if (data.summary && ['total', 'checked', 'discrepancies'].indexOf(c) >= 0) return cell_(data.summary[c]);
     if (data.summary && c === 'notFound') return cell_((data.summary.total || 0) - (data.summary.checked || 0));
-    if (data.summary && c === 'notFoundItems') return cell_((data.summary.items || []).filter(function (i) { return !i.checked; })
-      .map(function (i) { return i.label + (i.location ? ' @ ' + i.location : ''); }).join('; '));
+    if (data.summary && c === 'notFoundItems') return cell_(capCell_((data.summary.items || []).filter(function (i) { return !i.checked; })
+      .map(function (i) { return i.label + (i.location ? ' @ ' + i.location : ''); })));
     if (typeof data[c] === 'string' && ISO_TIME_.test(data[c])) return sgt_(data[c]);
     return cell_(data[c]);
   });
+}
+
+// A Sheet cell holds at most 50,000 characters (a longer one makes the whole write fail): join a list up to that.
+function capCell_(list) {
+  let out = '', n = 0;
+  for (; n < list.length; n++) {
+    const next = (n ? '; ' : '') + list[n];
+    if (out.length + next.length > 49000) break;
+    out += next;
+  }
+  return n < list.length ? out + '; ... and ' + (list.length - n) + ' more (see the PDF)' : out;
 }
 
 // [{qty, name}] -> "2 x SM58; 1 x XLR"   [{label, serialNo}] -> "SM58 #1 (S/N 123); ..."
@@ -459,7 +692,9 @@ function hostUpsert_(email, pw) {
   const now = new Date().toISOString();
   const s = v => ({ stringValue: v }), b = v => ({ booleanValue: v });
   const arr = list => ({ arrayValue: { values: list.map(s) } });
-  const ROW = ['internalAssetNo', 'qty', 'assetNo', 'serialNo', 'code', 'itemSpace', 'itemLocation', 'condition', 'yearOfPurchase', 'remarks'];
+  // Same lists, in the same order, as ROW_COLUMNS / ALL_FIELDS in public/js/perms.js (tests/backup_sheet.test.cjs checks).
+  const ROW = ['internalAssetNo', 'qty', 'assetNo', 'serialNo', 'code', 'itemSpace', 'itemLocation', 'designation', 'condition',
+               'yearOfPurchase', 'remarks', 'drawer'];
   const fields = {
     email: s(email), role: s('Admin'), status: s('active'), isPrimary: b(true), mustChangePassword: b(false), emailVerified: b(true),
     viewCols: arr(ROW), editCols: arr(['category', 'brand', 'model', 'description'].concat(ROW)),
@@ -482,7 +717,14 @@ function hostUpsert_(email, pw) {
 // then rewrites the Inventory tab. Run installNightlySnapshot() once from the editor to schedule it.
 function nightlySnapshot() {
   const docs = listInventory_();
-  applyItems_(SpreadsheetApp.getActiveSpreadsheet(), [{ kind: 'asset', op: 'snapshot', rows: docs }]);
+  // Same lock as the app's batches: they now write single rows by position, so they must not run mid-rewrite.
+  const lock = LockService.getScriptLock();
+  lock.waitLock(60000);
+  try {
+    applyItems_(SpreadsheetApp.getActiveSpreadsheet(), [{ kind: 'asset', op: 'snapshot', rows: docs }]);
+  } finally {
+    lock.releaseLock();
+  }
   PropertiesService.getScriptProperties().setProperty('lastSnapshot', new Date().toISOString() + ' (' + docs.length + ' assets)');
 }
 

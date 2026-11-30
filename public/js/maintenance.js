@@ -104,7 +104,7 @@ function renderRepairRows() {
     const limit = window.APP_CONFIG.repairOverdueDays || 14;
     const all = repairTickets();
     const list = all.filter(t => {
-        const sent = String(t.dateSent || t.sentAt || "").slice(0, 10);
+        const sent = t.dateSent ? String(t.dateSent).slice(0, 10) : t.sentAt ? calDay(t.sentAt) : "";
         if (vendor !== "ALL" && t.vendor !== vendor) return false;
         if (from && sent < from) return false;
         if (to && sent > to) return false;
@@ -157,8 +157,9 @@ function openLogMaintenance(preselectId, opts) {
     const faultQtys = new Map();   // general assets: how many units this report is about
     const mgr = canVerify();
     const openFor = new Map(tickets.map(t => [t.assetId, t]));
+    const saveKey = "fault-report:" + Date.now();      // B6: a report over many assets that stopped part-way is finished by pressing Submit again
     Combo.register("maintAsset", () => inventory.map(a => ({
-        value: assetLabel(a), data: a, disabled: (openFor.has(a.id) && !isGeneral(a)) || selected.has(a.id) || (isGeneral(a) && usableUnits(a) < 1),
+        value: assetLabel(a), data: a, disabled: ((openFor.has(a.id) || hiddenPaperwork(a) === "ticket") && !isGeneral(a)) || selected.has(a.id) || (isGeneral(a) && usableUnits(a) < 1),
         sub: [`${dv(a.brand)} ${dv(a.model)}`, isGeneral(a) && `${usableUnits(a)} of ${units(a)} available`, canViewCol("assetNo") && a.assetNo, canViewCol("serialNo") && a.serialNo && `S/N ${a.serialNo}`,
             openFor.has(a.id) ? stageLabel(openFor.get(a.id).stage) : selected.has(a.id) ? "selected" : ""].filter(Boolean).join(" · "),
         search: [a.assetNo, a.serialNo, a.code, a.brand, a.model].filter((v, i) => i > 2 || canViewCol(["assetNo", "serialNo", "code"][i])).join(" ")
@@ -217,6 +218,7 @@ function openLogMaintenance(preselectId, opts) {
             const add = a => {
                 if (!a) return;
                 if (openFor.has(a.id) && !isGeneral(a)) return err(`${assetLabel(a)} already has an open ticket (${stageLabel(openFor.get(a.id).stage)}).`);
+                if (hiddenPaperwork(a) === "ticket") return err(`${assetLabel(a)} already has an open ticket by someone else.`);   // H3
                 if (isGeneral(a) && usableUnits(a) < 1) return err(`${assetLabel(a)} has no available units left to report.`);
                 err("");
                 selected.set(a.id, a);
@@ -261,7 +263,7 @@ function openLogMaintenance(preselectId, opts) {
                 try {
                     const ops = [];
                     selected.forEach(a => ops.push(...newTicketOps(a, isGeneral(a) && mode !== "log" ? { ...v, faultQty: faultQtys.get(a.id) || 1 } : v, mode)));
-                    await commitOps(ops);
+                    await commitOps(ops, { resume: saveKey });
                     closeDynModal();
                     toast(mode === "request" ? `Fault report submitted for ${selected.size} asset(s)` : mode === "confirm" ? `${selected.size} asset(s) filed as Confirmed Faulty` : "Maintenance logged");
                     if (currentView !== "maintenance" && mode !== "log" && tabOn("maintenance")) switchView("maintenance");
@@ -289,8 +291,9 @@ function newTicketOps(a, v, mode) {
     if (isGeneral(a) && mode !== "log") {
         // v5.13: a general asset keeps its condition; only the faulty units are counted (the rest stay available).
         const n = v.faultQty;
-        const patch = { faultyQty: faultyUnits(a) + n };
-        if (mode === "request") patch.faultPendingQty = pendingUnits(a) + n;
+        // B7: counted up by the database from what is stored, so two reports at once both count
+        const patch = { faultyQty: Fv.add(n) };
+        if (mode === "request") patch.faultPendingQty = Fv.add(n);
         const m = wfAssetOps(a, patch, "maintenance", id, stage);
         ops.push(...m.ops);
         if (mode === "confirm") Object.assign(ticket, { verifiedBy: myEmail(), verifiedAt: now, verifyNotes: "Confirmed on submission", confirmedCondition: "Faulty" });
@@ -362,7 +365,7 @@ function openVerifyModal(t) {
                 const patch = unit
                     // units that were reported but not confirmed go back to available
                     ? { itemSpace: root.querySelector("#vf-space").value.trim(), itemLocation: root.querySelector("#vf-loc").value.trim(),
-                        faultyQty: Math.max(0, faultyUnits(a) - (t.faultQty - confirmedQty)), faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty) }
+                        faultyQty: Fv.add(-(t.faultQty - confirmedQty), 0), faultPendingQty: Fv.add(-t.faultQty, 0) }
                     : { condition: cond, itemSpace: root.querySelector("#vf-space").value.trim(), itemLocation: root.querySelector("#vf-loc").value.trim(),
                         faultStatus: cond === "Available" ? "" : "confirmed", condBefore: "" };
                 const m = wfAssetOps(a, patch, "maintenance", t.id, "confirmed");
@@ -371,7 +374,7 @@ function openVerifyModal(t) {
                         { op: "update", col: "maintenance", id: t.id, data: {
                             stage: "confirmed", verifiedBy: myEmail(), verifiedAt: nowIso(), verifyNotes: notes,
                             confirmedCondition: cond, ...(unit ? { faultQty: confirmedQty, reportedQty: t.faultQty } : {}),
-                            history: [...(t.history || []), histEntry("confirmed", notes)] } },
+                            history: Fv.union(histEntry("confirmed", notes)) } },
                         ...m.ops,
                         makeLog("Maintenance verified", a || { label: t.assetLabel }, m.changes, notes, { ticketId: t.id })
                     ]);
@@ -392,7 +395,7 @@ async function rejectTicket(t) {
     const others = tickets.some(x => x.id !== t.id && x.assetId === t.assetId && x.stage === "request");
     const back = a && isGeneral(a) && t.faultQty
         // general asset: the reported units simply stop counting as faulty
-        ? wfAssetOps(a, { faultyQty: Math.max(0, faultyUnits(a) - t.faultQty), faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty) }, "maintenance", t.id, "rejected")
+        ? wfAssetOps(a, { faultyQty: Fv.add(-t.faultQty, 0), faultPendingQty: Fv.add(-t.faultQty, 0) }, "maintenance", t.id, "rejected")
         : a && !others && a.faultStatus === "pending"
         ? wfAssetOps(a, { condition: a.condition === "Faulty" && a.condBefore ? a.condBefore : a.condition, faultStatus: "", condBefore: "" }, "maintenance", t.id, "rejected")
         : { ops: [], changes: [] };
@@ -400,7 +403,7 @@ async function rejectTicket(t) {
         await commitOps([
             { op: "update", col: "maintenance", id: t.id, data: {
                 stage: "rejected", rejectReason: reason, rejectedBy: myEmail(), rejectedAt: nowIso(),
-                history: [...(t.history || []), histEntry("rejected", reason)] } },
+                history: Fv.union(histEntry("rejected", reason)) } },
             ...back.ops,
             makeLog("Maintenance request rejected", a || { label: t.assetLabel }, back.changes, reason, { ticketId: t.id })
         ]);
@@ -439,7 +442,7 @@ function openSendRepairModal(t) {
                     await commitOps([
                         { op: "update", col: "maintenance", id: t.id, data: {
                             stage: "repairing", vendor, dateSent: date, expectedReturn: root.querySelector("#sr-eta").value, sendNotes: notes,
-                            sentBy: myEmail(), sentAt: nowIso(), history: [...(t.history || []), histEntry("repairing", `Vendor: ${vendor}`)] } },
+                            sentBy: myEmail(), sentAt: nowIso(), history: Fv.union(histEntry("repairing", `Vendor: ${vendor}`)) } },
                         ...m.ops,
                         makeLog("Sent to repair", a || { label: t.assetLabel }, m.changes, `Vendor: ${vendor}`, { ticketId: t.id })
                     ]);
@@ -480,7 +483,7 @@ function openEditRepairModal(t) {
                 const summary = changes.map(c => `${c.field}: ${c.from || "-"} → ${c.to || "-"}`).join(" · ");
                 try {
                     await commitOps([
-                        { op: "update", col: "maintenance", id: t.id, data: { ...next, history: [...(t.history || []), histEntry("repairing", `Repair details edited - ${summary}`)] } },
+                        { op: "update", col: "maintenance", id: t.id, data: { ...next, history: Fv.union(histEntry("repairing", `Repair details edited - ${summary}`)) } },
                         makeLog("Repair details edited", a || { label: t.assetLabel }, [], summary, { ticketId: t.id })
                     ]);
                     closeDynModal();
@@ -534,7 +537,8 @@ function openResolveModal(t) {
                     // the repaired units go back to available; units that are written off leave the quantity
                     const gone = RETIRED.includes(cond) ? t.faultQty : 0;
                     m = wfAssetOps(a, { itemSpace: patch.itemSpace, itemLocation: patch.itemLocation, remarks: patch.remarks, serialNo: patch.serialNo,
-                        faultyQty: Math.max(0, faultyUnits(a) - t.faultQty), faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty), ...(gone ? { qty: Math.max(0, units(a) - gone) } : {}) },
+                        // H7: confirming already took these units off "awaiting confirmation" (only a report closed unconfirmed still counts there)
+                        faultyQty: Fv.add(-t.faultQty, 0), ...(t.stage === "request" ? { faultPendingQty: Fv.add(-t.faultQty, 0) } : {}), ...(gone ? { qty: Math.max(0, units(a) - gone) } : {}) },
                         "maintenance", t.id, "closed");
                 } else m = wfAssetOps(a, patch, "maintenance", t.id, "closed");
                 const cost = root.querySelector("#rs-cost").value.trim();
@@ -543,7 +547,7 @@ function openResolveModal(t) {
                     await commitOps([
                         { op: "update", col: "maintenance", id: t.id, data: {
                             stage: "closed", resolution: notes, finalCondition: cond, dateReturned: root.querySelector("#rs-date").value,
-                            cost, resolvedBy: myEmail(), resolvedAt: nowIso(), history: [...(t.history || []), histEntry("closed", notes)] } },
+                            cost, resolvedBy: myEmail(), resolvedAt: nowIso(), history: Fv.union(histEntry("closed", notes)) } },
                         ...m.ops,
                         makeLog(fromVendor ? "Repair completed" : "Fixed in-house", a || { label: t.assetLabel }, m.changes, summary, { ticketId: t.id })
                     ]);

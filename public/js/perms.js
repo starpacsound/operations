@@ -77,7 +77,7 @@ const PERM_MODULES = [
     ] },
     { key: "avail", label: "My Availability", features: [
         { key: "view", label: "See the tab" },
-        { key: "edit", label: "Mark own available days", srv: true, hint: "People with this are listed in the roster sheet" },
+        { key: "edit", label: "Mark own available days", srv: true, hint: "People with this are listed in the Team roster" },
         { key: "viewAll", label: "See everyone's availability", srv: true },
         { key: "book", label: "Book people (soft / confirmed)", srv: true, hint: "Also lets them see everyone" }
     ] },
@@ -163,7 +163,23 @@ function withEventsDefault(stored) {
     const a = stored.avail || {};
     return { ...stored, events: { view: a.view !== false, viewAll: !!(a.viewAll || a.book) } };
 }
-const effectivePerm = u => applyLocks(u.role, mergePerm(permAll(false), withEventsDefault(u.perm) || ((u.tabs || u.can) ? permFromV3(u) : {})));
+// What firestore.rules does with a feature the profile has no value for (older profiles lack ticks added later):
+// can() reads it as off, except "Arrange assets in racks", which the rules treat as on for Co-Admins (v5.18).
+const rulesDefault = (role, mod, feat) => mod === "rack" && feat === "arrange" && role === "Co-Admin";
+// Features the rules enforce (srv) follow the rules exactly: the profile's own perm value if it has one (only
+// true counts, like `== true` in the rules), otherwise rulesDefault. The v3 translation only fills the rest
+// (tabs and other screen-only ticks), since the rules never read tabs / can. The one filled-in srv value kept is
+// withEventsDefault's events.viewAll: it equals avail viewAll / book, which already lets the rules show every show.
+function effectivePerm(u) {
+    const own = withEventsDefault(u.perm);
+    const p = mergePerm(permAll(false), own || ((u.tabs || u.can) ? permFromV3(u) : {}));
+    PERM_MODULES.forEach(m => m.features.forEach(f => {
+        if (!f.srv) return;
+        const v = own && own[m.key] && typeof own[m.key] === "object" ? own[m.key][f.key] : undefined;
+        p[m.key][f.key] = v === undefined ? rulesDefault(u.role, m.key, f.key) : v === true;
+    }));
+    return applyLocks(u.role, p);
+}
 
 // True when a user's permissions differ from their role template.
 function differsFromTemplate(u, tpl) {

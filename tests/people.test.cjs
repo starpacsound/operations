@@ -107,6 +107,32 @@ const iso = minsAgo => new Date(Date.now() - minsAgo * 60000).toISOString();
     check("watch: a copy older than a day is rebuilt from the live list", Date.now() - Date.parse(st.docs.peopleCopy.all.builtAt) < 60000);
     stop();
 
+    // ---------------------------------------------------------------- K3: a copy stamped in the future (a device whose clock runs fast)
+    {
+        const ahead = new Date(Date.now() + 3 * 3600e3).toISOString();      // saved by a phone 3 hours fast
+        const avail = {};
+        for (let i = 0; i < 40; i++) avail[`p${i}_2026-12`] = { uid: "p" + i, month: "2026-12", avail: ["05"], soft: [], updatedAt: iso(60) };
+        const copyRows = Object.fromEntries(Object.entries(avail).map(([id, d]) => [id, clone(d)]));
+        const sa = fakeStore({ avail, availMonths: { "2026-12": { month: "2026-12", rows: copyRows, mark: ahead, builtAt: ahead, n: 40 } } });
+        // Since then, a booker (correct clock) soft-booked p3 and a new person marked a day.
+        sa.docs.avail["p3_2026-12"] = { ...avail["p3_2026-12"], avail: ["05", "12"], soft: ["12"], updatedAt: iso(0) };
+        sa.docs.avail["p99_2026-12"] = { uid: "p99", month: "2026-12", avail: ["07"], soft: [], updatedAt: iso(0) };
+        let grid = [];
+        const stopA = ctx.Bundles.watchAvailMonth(sa, "2026-12", { canWrite: true }, r => { grid = r; });
+        await tick(); await tick();
+        check("K3: a month copy stamped in the future is not trusted: changes made since show", grid.length === 41
+            && JSON.stringify((grid.find(r => r.uid === "p3") || {}).soft) === '["12"]' && grid.some(r => r.uid === "p99"));
+        check("K3: ...and a copy with this device's time is saved in its place", Date.parse(sa.docs.availMonths["2026-12"].mark) <= Date.now() && sa.docs.availMonths["2026-12"].n === 41);
+        stopA();
+        // The same for the people copy, when only its mark is ahead.
+        st.docs.peopleCopy.all = { ...st.docs.peopleCopy.all, mark: ahead };
+        await st.commitPlain([{ op: "set", col: "users", id: "late", data: { email: "late@x.com", status: "pending", updatedAt: iso(0) } }]);
+        stop = P.watch(st, { all: true }, r => { rows = r; });
+        await tick(); await tick();
+        check("K3: a people copy whose mark is in the future is not trusted: a new sign-up shows", rows.some(r => r.id === "late"));
+        stop();
+    }
+
     // ---------------------------------------------------------------- bookers: active only
     stop = P.watch(st, { all: false }, r => { rows = r; });
     await tick(); await tick();
@@ -130,6 +156,27 @@ const iso = minsAgo => new Date(Date.now() - minsAgo * 60000).toISOString();
     const w = st.writes;
     await st.commit([{ op: "update", col: "users", id: "u11", data: { status: "disabled" } }]);
     check("afterCommit: only Admins fix the copies", st.writes === w + 1);
+
+    // ===== Fix round B (H12) =====
+    // A sign-up stamped by a phone whose clock is 15 minutes slow, just after an Admin's copy was saved: the copy's
+    // "changed since" look-up (mark - 10 minutes) misses it. Admins also follow pending sign-ups live.
+    {
+        const now = Date.now(), at = ms => new Date(ms).toISOString();
+        const s2 = fakeStore({ users: { a1: { email: "admin@x.com", status: "active", role: "Admin", updatedAt: at(now - 3 * 86400000) } } });
+        s2.docs.peopleCopy = { all: { rows: clone(s2.docs.users), mark: at(now - 60000), builtAt: at(now - 60000), n: 1 } };
+        s2.docs.users.slow = { email: "new@x.com", status: "pending", role: "Member", createdAt: at(now - 15 * 60000), updatedAt: at(now - 15 * 60000) };
+        P.setCanFix(() => true);
+        let r1 = [], r2 = [];
+        const s1 = P.watch(s2, { all: true }, r => { r1 = r; });
+        const sp = P.watch(s2, { all: true, pending: true }, r => { r2 = r; });
+        await tick(); await tick();
+        check("H12: without the pending listener a slow-clock sign-up is missed (the bug)", !r1.some(r => r.id === "slow"));
+        check("H12: Admins following pending sign-ups see it, once, next to everyone in the copy", r2.filter(r => r.id === "slow").length === 1 && r2.some(r => r.id === "a1") && r2.length === 2);
+        await s2.commitPlain([{ op: "update", col: "users", id: "slow", data: { status: "active", updatedAt: at(now - 14 * 60000) } }]);
+        await tick();
+        check("H12: approved (even by a slow clock) it leaves the pending list and is not shown twice", r2.filter(r => r.id === "slow").length <= 1);
+        s1(); sp();
+    }
 
     console.log(`\n${pass}/${pass + fail} people checks passed`);
     process.exit(fail ? 1 : 0);

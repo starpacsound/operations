@@ -145,17 +145,45 @@ let currentView = "today";
 // ---------- Helpers ----------
 const $ = id => document.getElementById(id);
 const esc = s => String(s === undefined || s === null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// M4: html`<b>${value}</b>` escapes every value unless it is markup made by html`` itself (or raw()); arrays are joined and
+// null / undefined / false give nothing. The result works anywhere a string does (innerHTML, ${} in a plain template).
+function SafeHtml(s) { this.s = s; }
+SafeHtml.prototype.toString = function () { return this.s; };
+const raw = s => new SafeHtml(String(s));
+const htmlPart = v => v instanceof SafeHtml ? v.s : Array.isArray(v) ? v.map(htmlPart).join("") : v === undefined || v === null || v === false ? "" : esc(v);
+const html = (strings, ...vals) => new SafeHtml(strings.reduce((out, s, i) => out + s + (i < vals.length ? htmlPart(vals[i]) : ""), ""));
 const dv = v => (v === undefined || v === null || v === "-") ? "" : String(v);
 const lc = v => String(v === undefined || v === null ? "" : v).toLowerCase();
 const uniq = arr => Array.from(new Set(arr.filter(Boolean)));
 const nowIso = () => new Date().toISOString();
-const localDate = (d = new Date()) => d.toLocaleDateString("en-CA"); // YYYY-MM-DD in local time
-const today = () => localDate();
-const addDays = (n, from = new Date()) => { const d = new Date(from); d.setDate(d.getDate() + n); return localDate(d); };
-const fmtDateTime = iso => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? esc(iso) : d.toLocaleString(undefined, { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }); };
-const fmtDate = iso => { if (!iso) return "—"; const d = new Date(String(iso).length === 10 ? iso + "T00:00:00" : iso); return isNaN(d) ? esc(iso) : d.toLocaleDateString(undefined, { weekday: "short", day: "2-digit", month: "short", year: "numeric" }); };
+// ---------- Dates and times: always Singapore time (SGT), whatever time zone the device is set to ----------
+// Two kinds of value. A timestamp (an ISO instant such as updatedAt) is shown in SGT. A calendar date
+// "YYYY-MM-DD" (show dates, loan dates, availability days) is shown exactly as stored, never moved by a zone:
+// it is read as UTC midnight and formatted in UTC. "Today" is Singapore's date.
+const SG_TZ = "Asia/Singapore";
+const SG_OFFSET_MS = 8 * 3600000;                  // Singapore is UTC+8 all year (no daylight saving since 1982)
+const isDateOnly = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v));
+const dateUtc = s => new Date(s + "T00:00:00Z");
+// Singapore's calendar date of an instant (Date, ISO string or ms).
+const sgDate = (d = new Date()) => { const t = new Date(d).getTime(); return isNaN(t) ? "" : new Date(t + SG_OFFSET_MS).toISOString().slice(0, 10); };
+const localDate = sgDate;                          // old name, still used by other files
+const today = () => sgDate();
+// The calendar day of a value: a date as stored, a timestamp as its Singapore date.
+const calDay = v => v === undefined || v === null || v === "" ? "" : isDateOnly(v) ? String(v) : (sgDate(v) || String(v).slice(0, 10));
+// n days after a calendar date (default today), as "YYYY-MM-DD".
+const addDays = (n, from) => { const d = dateUtc(from === undefined ? today() : calDay(from)); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+// One formatter for everything shown or printed: opts are Intl options (no timeZone). Null when not a date.
+function fmtWhen(v, opts) {
+    if (v === undefined || v === null || v === "") return null;
+    const dateOnly = isDateOnly(v), d = dateOnly ? dateUtc(v) : new Date(v);
+    return isNaN(d) ? null : d.toLocaleString(undefined, { ...opts, timeZone: dateOnly ? "UTC" : SG_TZ });
+}
+const DATE_OPTS = { day: "2-digit", month: "short", year: "numeric" };
+const TIME_OPTS = { hour: "2-digit", minute: "2-digit" };
+const fmtDateTime = iso => { if (!iso) return "—"; return fmtWhen(iso, isDateOnly(iso) ? DATE_OPTS : { ...DATE_OPTS, ...TIME_OPTS }) || esc(iso); };
+const fmtDate = iso => { if (!iso) return "—"; return fmtWhen(iso, { weekday: "short", ...DATE_OPTS }) || esc(iso); };
 const daysSince = iso => iso ? Math.floor((Date.now() - new Date(iso).getTime()) / 86400000) : 0;
-const daysBetween = (a, b) => Math.round((new Date(b + "T00:00:00") - new Date(a + "T00:00:00")) / 86400000);
+const daysBetween = (a, b) => Math.round((dateUtc(calDay(b)) - dateUtc(calDay(a))) / 86400000);
 const groupKeyOf = it => `${it.category || "Unassigned"} - ${it.brand || "Generic"} - ${it.model || "Unknown Model"}`;
 const assetLabel = a => dv(a.internalAssetNo) || `${dv(a.brand)} ${dv(a.model)}`.trim() || "Unnamed asset";
 const equipName = a => `${dv(a.brand) === "Generic" ? "" : dv(a.brand)} ${dv(a.model)}`.trim();
@@ -169,18 +197,36 @@ const isUsernameEmail = email => String(email || "").toLowerCase().endsWith("@" 
 const loginLabel = (email, name) => isUsernameEmail(email) ? `Username: ${name || String(email).split("@")[0]}` : String(email || "");
 const myName = () => (profile && profile.displayName) || myEmail().split("@")[0];
 const appName = () => (settings.app && settings.app.appName) || window.APP_CONFIG.appName || "Showbase";
-const assetById = id => inventory.find(a => a.id === id) || null;
+// F3: ready-made look-ups, rebuilt only when their list changes. Every list is replaced (never changed in place) when
+// new data arrives, so "same array" means "same data".
+const lookupOn = build => { let src = null, map = null; return list => { if (list !== src) { src = list; map = build(list); } return map; }; };
+const firstBy = (list, keysOf) => { const m = new Map(); list.forEach(x => keysOf(x).forEach(k => { if (!m.has(k)) m.set(k, x); })); return m; };
+const invById = lookupOn(list => new Map(list.map(a => [a.id, a])));
+const assetById = id => invById(inventory).get(id) || null;
 
-function toast(msg, kind) {
+// ms: how long it stays (optional; most toasts use the default 3.4 s). ms = Infinity: it stays until the person clicks it or its close button, and
+// is not pushed out by newer toasts (only the 4 newest timed ones are kept).
+function toast(msg, kind, ms) {
     let stack = $("toast-stack");
     if (!stack) { stack = document.createElement("div"); stack.id = "toast-stack"; document.body.appendChild(stack); }
     const t = document.createElement("div");
-    t.className = "toast" + (kind ? " " + kind : "");
-    t.setAttribute("role", "status");
-    t.textContent = msg;
+    const stay = ms === Infinity;
+    t.className = "toast" + (kind ? " " + kind : "") + (stay ? " stay" : "");
+    t.setAttribute("role", stay ? "alert" : "status");
+    if (stay) {
+        const m = document.createElement("span");
+        m.textContent = msg;
+        t.appendChild(m);
+        const x = document.createElement("button");
+        x.type = "button"; x.className = "toast-x"; x.setAttribute("aria-label", "Dismiss"); x.textContent = "×";
+        t.appendChild(x);
+        t.title = "Click to dismiss";
+        t.addEventListener("click", () => t.remove());
+    } else t.textContent = msg;
     stack.appendChild(t);
-    while (stack.children.length > 4) stack.firstChild.remove();
-    setTimeout(() => t.remove(), 3400);
+    const timed = [...stack.children].filter(x => !x.classList.contains("stay"));
+    timed.slice(0, Math.max(0, timed.length - 4)).forEach(x => x.remove());
+    if (!stay) setTimeout(() => t.remove(), ms > 0 ? ms : 3400);
 }
 
 // ---------- Free-plan limit ----------
@@ -225,6 +271,7 @@ function friendlyError(err) {
     }
     const map = {
         "permission-denied": "Permission denied - your account isn't allowed to make that change.",
+        "unavailable": "No connection to the database right now. Check your signal and try again.",
         "auth/invalid-credential": "Invalid email or password.",
         "auth/wrong-password": "Invalid email or password.",
         "auth/user-not-found": "Invalid email or password.",
@@ -235,7 +282,13 @@ function friendlyError(err) {
         "auth/configuration-not-found": "Sign-in isn't set up yet: in the Firebase console open Authentication → Get started, then enable Email/Password.",
         "auth/operation-not-allowed": "Email/Password sign-in is switched off in the Firebase console (Authentication → Sign-in method)."
     };
-    return map[code] || (err && err.message) || String(err);
+    const msg = map[code] || (err && err.message) || String(err);
+    // B6: a big save that stopped part-way. The parts already sent are saved; the button sends the rest.
+    if (err && err.partial) {
+        const p = err.partial;
+        return `Saved ${p.done} of ${p.total} assets, then stopped (${msg.replace(/[.\s]+$/, "")}). Nothing is lost: press the same button again to save the rest.`;
+    }
+    return msg;
 }
 
 // Save a generated file. The preview build can override this via window.__saveFileHook.
@@ -272,7 +325,7 @@ const canEditNonCondition = () => isAdmin() || pList("editCols").some(k => k !==
 const units = a => a && a.kind === "general" ? Math.max(0, parseInt(a.qty, 10) || 0) : 1;   // general records carry a quantity
 const isGeneral = a => !!a && a.kind === "general";
 // Year of Purchase: next year back to 2010
-const YEARS = (() => { const y = new Date().getFullYear() + 1; return Array.from({ length: y - 2009 }, (_, i) => String(y - i)); })();
+const YEARS = (() => { const y = +today().slice(0, 4) + 1; return Array.from({ length: y - 2009 }, (_, i) => String(y - i)); })();
 const yearOptions = (sel, blank) => `<option value="">${blank || "Not set"}</option>` + uniq([...(sel && !YEARS.includes(String(sel)) ? [String(sel)] : []), ...YEARS])
     .map(y => `<option value="${esc(y)}" ${String(sel) === y ? "selected" : ""}>${esc(y)}</option>`).join("");
 // Bought (year set) but no finance asset code yet -> send to finance
@@ -399,12 +452,36 @@ const logWanted = action => !LOG_SKIP.has(String(action || ""));
 const keepUsefulLogs = ops => ops.filter(o => o.col !== "logs" || o.op !== "set" || logWanted(o.data && o.data.action));
 
 // opts.onProgress(doneAssets, totalAssets): called after each saved chunk of a big inventory save (imports).
+//   Without it, a save that needs several parts shows "Saving 9 of 24 assets…" (B6).
+// opts.resume: a name for the button (e.g. "loan-approve:<id>"). If the last save under that name stopped part-way,
+//   pressing it again sends exactly what was left (B6), so nothing is saved or logged twice.
+// A save that stops part-way throws an error with .partial; friendlyError() says what was saved.
+const unfinishedSaves = new Map();
 async function commitOps(ops, opts) {
-    ops = keepUsefulLogs(ops);
+    opts = opts || {};
+    const left = opts.resume && unfinishedSaves.get(opts.resume);
+    if (left) unfinishedSaves.delete(opts.resume);
+    ops = left || keepUsefulLogs(ops);
     if (!ops.length) return;
-    const backupItems = Backup.fromOps(ops); // built before the snapshot listener replaces the cache
-    await store.commit(ops, opts);
-    Backup.push(backupItems);
+    // H11b: a "read" op needs this load's store.js to know it (an older one would save the rest without it)
+    if (ops.some(o => o.op === "read") && !Bundles.Fv.ready()) { if (left) unfinishedSaves.set(opts.resume, left); throw new Error("The app is updating on this device. Reload the page and try again."); }
+    const items = ops.map(o => Backup.fromOps([o])); // built before the snapshot listener replaces the cache
+    const progress = opts.onProgress || ((done, total, part, parts) => { if (parts > 1 && part < parts) toast(`Saving… ${done} of ${total} assets done`); });
+    const backup = (list, res) => {
+        const out = list.flat();
+        out.forEach(i => { const r = res && i.kind === "asset" && res.resolved[i.id]; if (r) Object.assign(i.data, r); });
+        Backup.push([...out, ...(res ? Backup.fromOps(res.built) : [])]);
+    };
+    let res;
+    try { res = await store.commit(ops, { ...opts, onProgress: progress }); }
+    catch (err) {
+        if (err && err.partial) {
+            backup(items.filter((x, i) => err.partial.saved.includes(ops[i])));
+            if (opts.resume) unfinishedSaves.set(opts.resume, err.partial.rest);
+        } else if (left) unfinishedSaves.set(opts.resume, left);     // nothing of the rest went through: keep it for the next press
+        throw err;
+    }
+    backup(items, res);
 }
 
 function makeLog(action, asset, changes, note, extra) {
@@ -480,12 +557,15 @@ function wfAssetOps(asset, patch, col, ref, step) {
     const changes = diffFields(asset, clean).filter(c => !QUIET.includes(c.field));
     const data = Object.fromEntries(changes.map(c => [c.field, c.field === "remarks" && !c.to ? "-" : clean[c.field]]));
     ["faultStatus", "condBefore"].forEach(k => { if (clean[k] !== undefined && dv(asset[k]).trim() !== dv(clean[k]).trim()) data[k] = clean[k]; });
-    ["faultyQty", "faultPendingQty"].forEach(k => { if (clean[k] !== undefined && (parseInt(asset[k], 10) || 0) !== clean[k]) data[k] = clean[k]; });
+    ["faultyQty", "faultPendingQty"].forEach(k => { if (clean[k] !== undefined && (Fv.is(clean[k]) ? clean[k].n !== 0 : (parseInt(asset[k], 10) || 0) !== clean[k])) data[k] = clean[k]; });
     return {
         changes,
         ops: [{ op: "update", col: "inventory", id: asset.id, data: { ...data, wfCol: col, wfRef: ref, wfStep: `${step}:${Date.now()}`, ...meta() } }]
     };
 }
+// B7: field changes the database works out from what is stored when the save lands (see bundles.js)
+const Fv = Bundles.Fv;
+var CORE_KNOWS_FV = true;   // H11b: commitOps passes them on whole (bundles.js checks this flag and store.js's)
 const histEntry = (stage, note) => ({ stage, at: nowIso(), by: myEmail(), note: note || "" });
 
 // =====================================================================
@@ -500,15 +580,19 @@ function spaceFor(inp) {
     return "";
 }
 
+// F4: each inventory-built list names the asset fields it uses (plus whatever else its answer depends on), so it is rebuilt
+// only when one of those changed (Bundles.stamp), not each time it is opened.
+const fieldsStamp = (...f) => () => Bundles.stamp(f);
+const inputVal = id => { const el = id && $(id); return el ? el.value.trim().toLowerCase() : ""; };
 function registerComboSources() {
     Combo.register("category", () => {
         const c = countBy(inventory, a => a.category);
         return uniq([...Object.keys(c), ...DEFAULT_CATEGORIES]).sort().map(v => ({ value: v, sub: c[v] ? plural(c[v], "asset") : "" }));
-    });
+    }, { stamp: fieldsStamp("category") });
     Combo.register("brand", () => {
         const c = countBy(inventory, a => a.brand);
         return Object.keys(c).sort().map(v => ({ value: v, sub: plural(c[v], "asset") }));
-    });
+    }, { stamp: fieldsStamp("brand") });
     Combo.register("model", inp => {
         const brandEl = inp.dataset.comboBrand && $(inp.dataset.comboBrand);
         const brand = brandEl ? brandEl.value.trim().toLowerCase() : "";
@@ -519,11 +603,11 @@ function registerComboSources() {
         const rest = brand ? all.filter(([, m]) => lc(m.brand) !== brand) : all;
         const opt = (g) => ([k, m]) => ({ value: k, sub: `${m.brand || ""} · ${plural(m.n, "unit")}`, group: g });
         return [...(mine.length ? mine.map(opt(`${brandEl.value.trim()} models`)) : []), ...rest.map(opt(mine.length ? "Other models" : ""))];
-    });
+    }, { stamp: inp => Bundles.stamp(["model", "brand", "description", "kind", "qty"]) + "|" + (inp.dataset.comboBrand && $(inp.dataset.comboBrand) ? $(inp.dataset.comboBrand).value.trim() : "") });
     Combo.register("space", () => {
         const c = countBy(inventory, a => dv(a.itemSpace));
         return Object.keys(c).sort().map(v => ({ value: v, sub: plural(c[v], "item") }));
-    });
+    }, { stamp: fieldsStamp("itemSpace") });
     Combo.register("location", inp => {
         const space = spaceFor(inp).toLowerCase();
         const locs = {};
@@ -539,7 +623,7 @@ function registerComboSources() {
             ...inSpace.map(([k, v]) => ({ value: k, sub: plural(v.n, "item"), group: `In ${label}` })),
             ...other.map(([k, v]) => ({ value: k, sub: [...v.spaces].filter(Boolean).join(", "), group: inSpace.length ? "Other locations" : "" }))
         ];
-    });
+    }, { stamp: inp => Bundles.stamp(["itemLocation", "itemSpace"]) + "|" + spaceFor(inp) });
     // v5.19: drawers already named. Ones in the same space + location come first, then drawers in other racks.
     Combo.register("drawer", inp => {
         const val = id => { const el = id && $(id); return el ? lc(el.value).trim() : ""; };
@@ -556,7 +640,7 @@ function registerComboSources() {
             ...[...here.values()].sort(byName).map(e => ({ value: e.name, sub: plural(e.n, "item"), group: lo ? "In this rack" : "" })),
             ...[...other.values()].sort(byName).map(e => ({ value: e.name, sub: [e.loc, plural(e.n, "item")].filter(Boolean).join(" · "), group: here.size ? "Other racks" : "" }))
         ];
-    });
+    }, { stamp: inp => Bundles.stamp(["drawer", "itemSpace", "itemLocation"]) + "|" + inputVal(inp.dataset.comboSpace) + "|" + inputVal(inp.dataset.comboLoc) });
     Combo.register("borrower", () => uniq([...loans.map(l => l.borrowerName), ...loans.map(l => l.requestedByName), ...users.filter(u => u.status === "active").map(u => u.displayName)]).sort());
     Combo.register("vendor", () => uniq([...tickets.map(t => t.vendor),
         ...logs.map(l => (String(l.note || "").match(/Vendor: ([^·]+)/) || [])[1]).map(v => v && v.trim())]).sort());
@@ -564,7 +648,7 @@ function registerComboSources() {
     Combo.register("equipment", () => equipmentList().map(e => ({
         value: e.name, sub: [e.description, e.loanable ? `${e.available} available` : null].filter(Boolean).join(" · "),
         search: `${e.category} ${e.model} ${e.brand}`, data: e
-    })));
+    })), { stamp: () => Bundles.stamp(["condition", "brand", "model", "category", "description", "kind", "qty"]) + "|" + Combo.ver(loans) + "|" + RETIRED.join() });   // Y5: retired set too
     // Exact units for loan fulfilment (strict)
     Combo.register("loanAsset", inp => {
         const [brand, model] = (inp.dataset.model || "|").split("|");
@@ -576,11 +660,13 @@ function registerComboSources() {
             sub: [isGeneral(a) && `Bulk ×${a.qty}`, a.assetNo && `Asset ${a.assetNo}`, a.serialNo && `S/N ${a.serialNo}`, [dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" / ")].filter(Boolean).join(" · ") + (taken.has(a.id) ? " · picked" : ""),
             search: `${a.assetNo} ${a.serialNo} ${a.code} ${a.brand} ${a.model}`
         });
-        const avail = inventory.filter(a => a.condition === "Available" && !busy.has(a.id));
+        const avail = inventory.filter(a => (a.condition === "Available" && !busy.has(a.id)) || setAsideFor(a, inp.dataset.loan));   // H1: or already set aside for this loan
         const same = avail.filter(a => lc(a.model) === lc(model) && (!brand || lc(a.brand) === lc(brand)));
         const others = avail.filter(a => !same.includes(a));
         return [...same.map(a => opt(a, `Available ${model || "units"}`)), ...others.map(a => opt(a, same.length ? "Other available units" : "Available units"))];
-    });
+    }, { stamp: inp => Bundles.stamp(["condition", "brand", "model", "internalAssetNo", "assetNo", "serialNo", "code", "itemSpace", "itemLocation", "kind", "qty", "wfRef"])
+        + "|" + Combo.ver(loans) + "|" + (inp.dataset.model || "") + "|" + (inp.dataset.loan || "")
+        + "|" + Array.from(document.querySelectorAll("input[data-combo='loanAsset']")).filter(x => x !== inp && x.dataset.assetId).map(x => x.dataset.assetId).sort().join(",") });
 }
 
 // Distinct equipment by brand + model, with how many units are free to lend.

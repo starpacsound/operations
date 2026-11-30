@@ -1,7 +1,7 @@
 // =====================================================================
 // Log History: filterable audit trail, PDF export, reset (primary admin only)
 // =====================================================================
-function logLocalDay(l) { const d = new Date(l.at); return isNaN(d) ? String(l.at).slice(0, 10) : localDate(d); }
+function logLocalDay(l) { return calDay(l.at); }   // Singapore date of the entry
 
 function logFilters() {
     return { q: lc($("log-search").value).trim(), act: $("log-action").value, from: $("log-from").value, to: $("log-to").value };
@@ -47,15 +47,21 @@ function onLiveLogs(rows) {
 async function loadOlderLogs() {
     if (logLoading || logNoMore || !logs.length) return;
     logLoading = true; renderLogs();
+    const gen = listGen;   // H4: an answer that arrives after sign-out is dropped
     try {
-        const oldest = logs[logs.length - 1].at;
-        const more = await store.getAll("logs", { where: [["at", "<", oldest]], orderBy: ["at", "desc"], limit: LOG_PAGE });
-        more.forEach(l => logOlder.set(l.id, l));
-        if (more.length < LOG_PAGE) logNoMore = true;
+        // H10: many entries can share one time (a big save writes them together), so ask from that time on (<=) and
+        // read past the ones already here: every page so far is the start of the same order, so those are the first
+        // `held` of the answer and the rest are LOG_PAGE new ones. Nothing is skipped and nothing shows twice.
+        const oldest = logs[logs.length - 1].at, held = logs.filter(l => l.at === oldest).length;
+        const more = await store.getAll("logs", { where: [["at", "<=", oldest]], orderBy: ["at", "desc"], limit: LOG_PAGE + held });
+        if (gen !== listGen) return;
+        const had = new Set(logs.map(l => l.id)), fresh = more.filter(l => !had.has(l.id));
+        fresh.forEach(l => logOlder.set(l.id, l));
+        if (more.length < LOG_PAGE + held || !fresh.length) logNoMore = true;   // the end, and never a button that finds nothing new
         mergeLogs();
-    } catch (err) { toast(friendlyError(err), "err"); }
-    logLoading = false;
-    renderLogs();
+    } catch (err) { if (gen === listGen) toast(friendlyError(err), "err"); }
+    finally { logLoading = false; }
+    if (gen === listGen) renderLogs();
 }
 
 const actionClass = a => /deleted|replaced|reject|reset|disabled|missing|cancel/i.test(a) ? "danger"
@@ -159,7 +165,7 @@ async function buildLogPdf(rows, opts) {
     r.table({
         head: [["When", "User", "Action", "Asset", ...(opts.changes ? ["Changes"] : []), "Note"]],
         body: rows.map(l => [
-            pdfText(new Date(l.at).toLocaleString(undefined, { day: "2-digit", month: "short", year: "2-digit", hour: "2-digit", minute: "2-digit" })),
+            pdfText(fmtWhen(l.at, { day: "2-digit", month: "short", year: "2-digit", ...TIME_OPTS }) || l.at),
             pdfText(`${l.byName || ""}\n${l.by || ""}`),
             pdfText(l.action),
             pdfText([l.assetLabel, l.category].filter(Boolean).join("\n")),

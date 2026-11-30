@@ -4,10 +4,29 @@
 // =====================================================================
 
 // ---------- Shared asset row pieces ----------
-function openTicketFor(id) { return tickets.find(t => t.assetId === id) || null; }
-function openLoanFor(id) { return loans.find(l => OPEN_LOAN.includes(l.status) && (l.assigned || []).some(a => a.assetId === id)) || null; }
-function pendingDiscFor(id) { return discrepancies.find(d => d.assetId === id && d.status === "pending") || null; }
+// F3: each is a ready-made map (first match, as find() gave), rebuilt only when its list changes (core.js › lookupOn).
+const ticketByAsset = lookupOn(list => firstBy(list, t => [t.assetId]));
+const loanByAsset = lookupOn(list => firstBy(list, l => OPEN_LOAN.includes(l.status) ? (l.assigned || []).map(a => a.assetId) : []));
+const discByAsset = lookupOn(list => firstBy(list, d => d.status === "pending" ? [d.assetId] : []));
+function openTicketFor(id) { return ticketByAsset(tickets).get(id) || null; }
+function openLoanFor(id) { return loanByAsset(loans).get(id) || null; }
+function pendingDiscFor(id) { return discByAsset(discrepancies).get(id) || null; }
 const loanWho = l => l.borrowerName || l.requestedByName || l.requestedBy || "";
+// H3: people who may see only their own tickets (or loans) don't hold everyone's. For them the asset's own marks show
+// paperwork someone else has open: a fault flag, or a repair / loan step still under way. A finished loan or ticket
+// leaves wfRef behind too, but with a closing step (returned, cancelled, closed …) and, mostly, another condition.
+const seesAllTickets = () => can("maintenance", "viewAll") || can("maintenance", "viewWork") || can("maintenance", "verify") || can("maintenance", "repair");
+const seesAllLoans = () => can("loans", "manage") || can("loans", "viewAll");
+function hiddenPaperwork(it) {
+    if (!it || isGeneral(it)) return "";      // a bulk line's condition isn't moved by its tickets or loans
+    const step = String(it.wfStep || "");
+    if (!seesAllTickets() && !openTicketFor(it.id) && (it.faultStatus || (it.condition === "On Repair" && it.wfCol === "maintenance" && step.startsWith("repairing:")))) return "ticket";
+    if (!seesAllLoans() && !openLoanFor(it.id) && it.condition === "On Loan" && it.wfCol === "loans" && /^(approved|lent):/.test(step)) return "loan";
+    return "";
+}
+const hiddenPaperworkText = (it, kind) => kind === "loan"
+    ? `${assetLabel(it)} is on a loan you can't see. Ask someone who runs Equipment Loans to change it.`
+    : `${assetLabel(it)} has a repair ticket you can't see. Ask someone who runs Maintenance to change it.`;
 
 function assetTags(it) {
     const t = openTicketFor(it.id), l = openLoanFor(it.id), d = pendingDiscFor(it.id);
@@ -69,7 +88,12 @@ const allCategories = () => uniq(inventory.map(i => i.category)).sort();
 const allSpaces = () => uniq(inventory.map(i => dv(i.itemSpace))).sort();
 const usedYears = () => uniq(inventory.map(i => dv(i.yearOfPurchase))).sort().reverse();
 
+// F4: refilled only when a category, space, location or year changed somewhere (or the person's column rights did).
+let dropdownsStamp = "";
 function refreshDynamicDropdowns() {
+    const s = Bundles.stamp(["category", "itemSpace", "itemLocation", "yearOfPurchase"]) + "|" + Combo.ver(profile);
+    if (s === dropdownsStamp) return;
+    dropdownsStamp = s;
     fillSelect("filter-category", "All categories", allCategories());
     fillSelect("rack-category", "All categories", allCategories());
     fillSelect("rack-space", "All spaces", allSpaces());
@@ -334,9 +358,24 @@ const unitsNote = it => {
     const f = faultyUnits(it), p = pendingUnits(it);
     return f ? `<div class="units-note"><span>${usableUnits(it)} available · <b>${f} faulty</b></span>${p ? `<span class="fault-tag pending">${p} awaiting confirmation</span>` : ""}</div>` : "";
 };
-const faultReportFirst = it => it && it.condition !== "Faulty" && can("maintenance", "submit") && (isGeneral(it) ? usableUnits(it) > 0 : !tickets.some(t => t.assetId === it.id));
+const faultReportFirst = it => it && it.condition !== "Faulty" && can("maintenance", "submit") && (isGeneral(it) ? usableUnits(it) > 0 : !openTicketFor(it.id) && !hiddenPaperwork(it));
 function openFaultFor(it) {
     openLogMaintenance(it.id, { fromFaulty: true, onClose: () => requestRender(true) });
+}
+
+// B10: a condition changed by hand while a loan or repair ticket on the asset is still open leaves that paperwork out of
+// step (the loan stays open, the fault flag stays). Say so, point to the page that closes it, and let the person choose.
+async function condPaperworkOk(it, next) {
+    const hidden = hiddenPaperwork(it);        // H3: someone else's paperwork: nothing is changed from here
+    if (hidden) { await uiConfirm({ title: `${assetLabel(it)} can't be changed here`, message: hiddenPaperworkText(it, hidden), confirmText: "OK", cancelText: "Close" }); return false; }
+    const loan = openLoanFor(it.id), t = openTicketFor(it.id);
+    if (!loan && !t) return true;
+    // a change that matches the open paperwork needs no warning
+    if (loan ? next === "On Loan" : (next === "Faulty" || next === "On Repair")) return true;
+    const msg = loan
+        ? `${assetLabel(it)} is on loan to ${loanWho(loan) || "someone"}. Changing the condition here doesn't close the loan: receive it in Equipment Loans instead.`
+        : `${assetLabel(it)} has an open repair ticket (${stageLabel(t.stage)}). Changing the condition here doesn't move the ticket: confirm, repair or close it in Maintenance instead.`;
+    return uiConfirm({ title: `Change to ${next} anyway?`, message: msg, confirmText: "Change anyway", cancelText: "Keep it" });
 }
 
 async function changeCondition(sel) {
@@ -352,6 +391,7 @@ async function changeCondition(sel) {
             sel.value = it.condition;
             return;
         }
+        if (!(await condPaperworkOk(it, next))) { sel.value = it.condition; return; }   // H3: an open repair ticket first
         return openCatalogueLoan(it, () => { sel.value = it.condition; requestRender(true); });
     }
     // Coming back from On Loan with an open loan: offer to close it.
@@ -360,7 +400,7 @@ async function changeCondition(sel) {
         const close = await uiConfirm({ title: `Close the loan to ${loanWho(loan)}?`, confirmText: "Close loan & update", cancelText: "Only change condition",
             message: `${assetLabel(it)} is on loan (due ${loanReturnText(loan)}). Closing records it as returned in Equipment Loans.` });
         if (close) return closeLoanFromCatalogue(it, loan, next);
-    }
+    } else if (!(await condPaperworkOk(it, next))) { sel.value = it.condition; return; }
     updateAsset(it.id, { condition: next });
 }
 
@@ -561,6 +601,7 @@ async function saveAsset(e) {
             const fault = patch.condition === "Faulty" && faultReportFirst(it);
             if (fault) delete patch.condition;
             if (!diffFields(it, patch).length) { closeModal(); if (fault) return openFaultFor(it); return toast("No changes to save"); }
+            if (patch.condition !== undefined && patch.condition !== it.condition && !(await condPaperworkOk(it, patch.condition))) return;
             const ok = await updateAsset(id, patch, "Edited via asset form");
             if (ok) { openDrawers.add(groupKeyOf({ ...it, ...patch })); closeModal(); if (fault) openFaultFor(assetById(id) || it); }
         }
@@ -631,6 +672,10 @@ async function deleteAsset(id) {
     if (!can("catalogue", "delete")) return;
     const it = assetById(id);
     if (!it) return;
+    // B9: not while a loan, ticket or check report on it is still open (it would point at an asset that's gone).
+    const open = openPaperwork([it]);
+    if (open.length) return uiConfirm({ title: `${assetLabel(it)} can't be deleted yet`, confirmText: "OK", cancelText: "Close",
+        message: `It still has open paperwork:\n${paperworkText(open)}\nClose it there first, then delete the asset.` });
     const ok = await uiConfirm({ title: `Delete ${assetLabel(it)}?`, danger: true, confirmText: "Delete asset",
         message: `${it.brand} ${it.model}${isGeneral(it) ? ` · ${it.qty} pcs` : ` · S/N ${dv(it.serialNo) || "-"}`}\n\nThis can't be undone. The Sheets backup keeps a copy marked as deleted.` });
     if (!ok) return;
@@ -674,22 +719,42 @@ const HEADER_ALIASES = {
     internalassetno: "internalAssetNo", quantity: "qty", qty: "qty", totalqty: "qty", itemspace: "itemSpace", itemlocation: "itemLocation",
     condition: "condition", yearofpurchase: "yearOfPurchase", year: "yearOfPurchase", purchaseyear: "yearOfPurchase", remarks: "remarks", designation: "designation", drawer: "drawer"
 };
-const csvCell = v => `"${String(v === undefined || v === null ? "" : v).replace(/"/g, '""')}"`;
+// M11: a cell starting with = + - @ (or a tab / return) would run as a formula in Excel or Sheets, so it gets a
+// leading ' and stays text (the same guard as cell_ in apps-script/Code.gs). Plain numbers such as -5 and a lone
+// "-" are left alone. Import takes the ' off again (csvUnguard), so an exported file re-imports unchanged.
+const CSV_FORMULA_RE = /^'*[=+\-@\t\r]/;
+const csvPlain = s => s === "-" || /^-\d+(\.\d+)?$/.test(s);
+const csvGuard = s => CSV_FORMULA_RE.test(s) && !csvPlain(s) ? "'" + s : s;
+const csvUnguard = s => s[0] === "'" && CSV_FORMULA_RE.test(s.slice(1)) && !csvPlain(s.slice(1)) ? s.slice(1) : s;
+const csvCell = v => `"${csvGuard(String(v === undefined || v === null ? "" : v)).replace(/"/g, '""')}"`;
 const csvBlob = text => new Blob(["﻿" + text], { type: "text/csv;charset=utf-8;" });
+
+// H2 / H5: while stock is loading (or failed to load) `inventory` is empty or out of date, so anything matched
+// against it, or meant for every asset, must wait. People limited to some categories hold only those assets.
+// Also used by rack.js (P6: a check round's scope comes from the stock list), so the wording fits every page.
+const stockNotReady = () => invError ? "The stock list couldn't be loaded. Check your connection, then reload the page."
+    : !invLoaded ? "Stock is still loading. Try again in a moment." : "";
+const seesAllStock = () => isAdmin() || !pList("viewCats").length;
 
 function exportDataCSV() {
     if (!can("catalogue", "export")) return;
+    if (stockNotReady()) return toast(stockNotReady(), "err");
     if (!inventory.length) return toast("No data to export");
+    const list = getFiltered();
+    saveFile(`Inventory_Export_${today()}.csv`, csvBlob(inventoryCsvText(list)));
+    toast(`Exported ${list.length} rows (current filters)`);
+}
+// The export file's text for these assets (only the columns this person may see).
+function inventoryCsvText(list) {
     const idx = CSV_FIELDS.map((f, i) => (f === "kind" || canViewCol(f)) ? i : -1).filter(i => i >= 0);
     const head = idx.map(i => csvCell(CSV_HEADERS[i])).join(",");
-    const rows = getFiltered().map(it => idx.map(i => {
+    const rows = list.map(it => idx.map(i => {
         const f = CSV_FIELDS[i];
         if (f === "kind") return csvCell(isGeneral(it) ? "General" : "Detailed");
         if (f === "qty") return csvCell(units(it));
         return csvCell(f === "condition" ? (it.condition || "Available") : dv(it[f]));
     }).join(","));
-    saveFile(`Inventory_Export_${today()}.csv`, csvBlob([head, ...rows].join("\n")));
-    toast(`Exported ${rows.length} rows (current filters)`);
+    return [head, ...rows].join("\n");
 }
 
 function parseCSV(text) {
@@ -715,11 +780,12 @@ function parseCSV(text) {
 function csvRowsToItems(rows) {
     const header = rows[0].map(h => HEADER_ALIASES[String(h).toLowerCase().replace(/[^a-z]/g, "")] || null);
     const fields = header.filter(Boolean).length >= 3 ? header : CSV_FIELDS;
+    const cols = new Set(fields.filter(Boolean));       // B4: the columns this file has (a repeat import updates only these)
     const items = [];
     let skipped = 0, fixedCondition = 0;
     rows.slice(1).forEach(cols => {
         const rec = {};
-        fields.forEach((f, i) => { if (f) rec[f] = (cols[i] || "").trim(); });
+        fields.forEach((f, i) => { if (f) rec[f] = csvUnguard((cols[i] || "").trim()); });
         if (!rec.model && !rec.brand) { skipped++; return; }
         // Any condition on the list (built-in or added by an Admin), by name or short label; unknown ones become To Check.
         const want = lc(rec.condition).trim();
@@ -737,12 +803,68 @@ function csvRowsToItems(rows) {
             condition: cond, yearOfPurchase: year, remarks: rec.remarks || "-", designation: rec.designation || "", drawer: rec.drawer || "", ...(general ? { qty: qty > 0 ? qty : 1 } : {})
         });
     });
-    return { items, skipped, fixedCondition };
+    return { items, skipped, fixedCondition, cols };
+}
+
+// B9: what is still open on these assets, in plain words with the page that closes it. Loans, tickets and check
+// reports are already loaded for anyone who may delete, so this costs no reads.
+function openPaperwork(list) {
+    const out = [];
+    list.forEach(a => {
+        const l = openLoanFor(a.id), t = openTicketFor(a.id), d = pendingDiscFor(a.id), h = hiddenPaperwork(a);
+        if (h) out.push(`${assetLabel(a)}: ${h === "loan" ? "on a loan you can't see - ask someone who runs Equipment Loans" : "repair ticket you can't see - ask someone who runs Maintenance"}`);
+        if (l) out.push(`${assetLabel(a)}: on loan to ${loanWho(l) || "someone"} - close the loan in Equipment Loans`);
+        if (t) out.push(`${assetLabel(a)}: repair ticket (${stageLabel(t.stage)}) - finish or reject it in Maintenance`);
+        if (d) out.push(`${assetLabel(a)}: check report waiting for review - approve or reject it in Inventory Check`);
+    });
+    return out;
+}
+const paperworkText = (lines, max) => lines.slice(0, max || 8).map(x => "• " + x).join("\n") + (lines.length > (max || 8) ? `\n…and ${lines.length - (max || 8)} more` : "");
+
+// B4: what an import would do to the assets already here. A row imported before updates only the columns in the
+// file, and only where they differ, so the rest of the asset (rack position, fault flags and counts, Designation /
+// Drawer when the file has no such column) stays. A condition is left alone while the asset has an open loan or
+// ticket (that page owns it), and non-Admins change only the columns they may edit. An unchanged row costs nothing.
+function importPlan(items, ids, cols) {
+    const byId = new Map(inventory.map(a => [a.id, a]));
+    const plan = { add: [], change: [], same: 0, keptCond: 0, notMine: 0 };
+    items.forEach((r, i) => {
+        const it = byId.get(ids[i]);
+        if (!it) return void plan.add.push([ids[i], r]);
+        const patch = {};
+        [...cols].forEach(k => {
+            if (k === "kind" || !(k in r)) return;              // an asset doesn't change kind on import
+            if (k === "qty" && !isGeneral(it)) return;
+            const same = k === "qty" ? (parseInt(it.qty, 10) || 0) === r.qty : dv(it[k]).trim() === dv(r[k]).trim();
+            if (same) return;
+            if (k === "condition" && (openLoanFor(it.id) || openTicketFor(it.id) || hiddenPaperwork(it))) return void plan.keptCond++;
+            if (!isAdmin() && !canEditCell(it, k)) return void plan.notMine++;
+            patch[k] = r[k];
+        });
+        if (Object.keys(patch).length) plan.change.push([it.id, patch]); else plan.same++;
+    });
+    return plan;
+}
+
+// H6: rows are matched by their whole content, so a row exported and edited (or an asset added in the app and then
+// exported) comes back as new. New rows with the serial no, asset no or internal no of an asset that stays, as text.
+function importLookalikes(add, gone) {
+    const left = new Set(gone.map(a => a.id)), keep = inventory.filter(a => !left.has(a.id));   // Replace all removes the rest
+    const keys = [["serialNo", "serial no"], ["assetNo", "asset no"], ["internalAssetNo", "internal no"]];
+    const norm = v => dv(v).trim().toLowerCase();
+    const have = keys.map(([k]) => new Map(keep.map(a => [norm(a[k]), a]).filter(([v]) => v)));
+    const out = [];
+    add.forEach(([, r]) => {
+        const j = keys.findIndex(([k], i) => norm(r[k]) && have[i].has(norm(r[k])));
+        if (j >= 0) out.push(`${dv(r.internalAssetNo) || dv(r.model)}: same ${keys[j][1]} (${dv(r[keys[j][0]]).trim()}) as ${assetLabel(have[j].get(norm(r[keys[j][0]])))}`);
+    });
+    return out;
 }
 
 const importErr = m => { $("import-error").textContent = m || ""; $("import-error").classList.toggle("hidden", !m); };
 function openImportModal() {
     if (!can("catalogue", "import") || !can("catalogue", "addDetailed")) return;
+    if (stockNotReady()) return toast(stockNotReady(), "err");
     $("csv-file-input").value = "";
     $("file-input-label").textContent = "Click to choose a CSV file";
     document.querySelector('input[name="importMode"][value="append"]').checked = true;
@@ -800,11 +922,15 @@ async function parseCSVAndImport() {
     setImportBusy(true);
     importErr(""); importProgress("Reading the file…");
     try {
+        // H2: matching rows to assets needs the whole, current stock list: an empty one would save every row as new
+        // over the asset already there (rack position, fault flags and counts lost).
+        await Bundles.catchUp();
+        if (stockNotReady()) return importErr(stockNotReady());
         let text;
         try { text = await file.text(); } catch (err) { return importErr("Couldn't read that file."); }
         const rows = parseCSV(text);
         if (rows.length < 2) return importErr("The CSV is empty or has no data rows.");
-        const { items, skipped, fixedCondition } = csvRowsToItems(rows);
+        const { items, skipped, fixedCondition, cols } = csvRowsToItems(rows);
         if (!items.length) return importErr("No valid rows found (each row needs at least a brand or model).");
         if (items.some(isGeneral) && !can("catalogue", "addGeneral")) return importErr("This file has general (bulk) rows, and you can't add general assets.");
         if (!isAdmin() && pList("editCats").length) {
@@ -813,25 +939,43 @@ async function parseCSVAndImport() {
         }
         const ids = importIds(items);
         const idSet = new Set(ids);
-        const already = inventory.filter(a => idSet.has(a.id)).length;
         const gone = replace ? inventory.filter(a => !idSet.has(a.id)) : [];
+        const plan = importPlan(items, ids, cols);
         importProgress("");
-        if (replace && !(await uiConfirm({ title: "Replace all inventory?", danger: true, confirmText: "Replace",
-            message: `This removes ${plural(gone.length, "asset")} that ${gone.length === 1 ? "isn't" : "aren't"} in this file and saves its ${items.length} rows${already ? ` (${already} are already in from an earlier import of this file and are just overwritten)` : ""}.\nIf it stops part-way, run the same Replace again: it finishes the job without duplicates.` }))) return;
-        if (!replace && already && !(await uiConfirm({ title: "Some rows are already in", confirmText: "Import",
-            message: `${already} of the ${items.length} rows were imported from this file before. They'll be overwritten with the file's values, not added twice. ${items.length - already} new rows will be added.` }))) return;
+        // B9: Replace all can't delete an asset that still has an open loan, ticket or check report.
+        const open = openPaperwork(gone);
+        if (open.length) return importErr(`Nothing was imported. Replace all would delete assets that still have open paperwork: ${open.slice(0, 5).join("; ")}${open.length > 5 ? `; and ${open.length - 5} more` : ""}. Close these first, then run Replace all again.`);
+        // H6: new rows that look like assets already here would be added next to them: say so first.
+        const alike = importLookalikes(plan.add, gone);
+        if (alike.length && !(await uiConfirm({ title: "Some rows look like assets already here", confirmText: "Import anyway", cancelText: "Cancel",
+            message: `${plural(alike.length, "new row")} ${alike.length === 1 ? "has" : "have"} the same serial no, asset no or internal no as an asset already in the catalogue, for example:\n`
+                + `${paperworkText(alike, 3)}\nImporting adds ${alike.length === 1 ? "it" : "them"} as new assets next to the old ones. To change an asset that's already here, edit it in the catalogue.` }))) return;
+        // B4: show what will change before anything existing is touched (a first import of new rows just goes ahead).
+        if (plan.change.length || plan.same || gone.length) {
+            const notes = [plan.keptCond && `${plural(plan.keptCond, "condition")} left as they are, because the asset is on an open loan or repair ticket.`,
+                plan.notMine && `${plural(plan.notMine, "value")} in columns you can't edit left as they are.`].filter(Boolean);
+            const nothing = !plan.add.length && !plan.change.length && !gone.length;
+            const ok = await uiConfirm({ title: replace ? "Replace all inventory?" : "Check before importing", danger: replace && gone.length > 0,
+                confirmText: nothing ? "OK" : replace ? "Replace" : "Import",
+                message: [`New: ${plan.add.length}`, `Changed: ${plan.change.length} (only the columns in this file; rack positions, fault flags and other columns stay)`,
+                    `Unchanged: ${plan.same} (not saved again)`, ...(replace ? [`Removed: ${gone.length} (not in this file)`] : []), ...notes,
+                    nothing ? "Nothing to save - every row is already in." : "If it stops part-way, run the same import again: it finishes the job without duplicates."].join("\n") });
+            if (!ok) return;
+            if (nothing) { closeImportModal(true); return toast("Nothing to import - every row is already in"); }
+        }
 
         const stamp = meta();
-        const ops = items.map((r, i) => ({ op: "set", col: "inventory", id: ids[i], data: { ...r, ...stamp } }));
+        const ops = [...plan.add.map(([id, r]) => ({ op: "set", col: "inventory", id, data: { ...r, ...stamp } })),
+            ...plan.change.map(([id, patch]) => ({ op: "update", col: "inventory", id, data: { ...patch, ...stamp } }))];
         gone.forEach(it => ops.push({ op: "delete", col: "inventory", id: it.id }));
         ops.push(makeLog(replace ? "Inventory replaced (import)" : "Assets imported", { label: file.name }, [],
-            `${items.length} rows from ${file.name}${replace ? `, ${gone.length} old assets removed` : ""}`));
+            `${items.length} rows from ${file.name}: ${plan.add.length} new, ${plan.change.length} changed, ${plan.same} unchanged${replace ? `, ${gone.length} old assets removed` : ""}`));
         const total = ops.filter(o => o.col === "inventory").length;
         importProgress(`Saving 0 of ${total.toLocaleString()}… Keep this page open.`);
         await commitOps(ops, { onProgress: (done, all) => importProgress(`Saving ${done.toLocaleString()} of ${all.toLocaleString()}… Keep this page open.`) });
         importProgress("");
         closeImportModal(true);
-        let msg = `Imported ${items.length} rows`;
+        let msg = `Imported ${items.length} rows (${plan.add.length} new, ${plan.change.length} changed)`;
         if (replace && gone.length) msg += `, removed ${gone.length} old`;
         if (skipped) msg += `, skipped ${skipped} blank`;
         if (fixedCondition) msg += `, ${fixedCondition} unknown condition(s) set to To Check`;
@@ -840,7 +984,8 @@ async function parseCSVAndImport() {
         console.error(err);
         const p = $("import-progress").textContent.match(/Saving ([\d,]+) of ([\d,]+)/);
         importProgress("");
-        importErr(`Import stopped${p ? ` after ${p[1]} of ${p[2]}` : ""}: ${friendlyError(err)} Nothing is duplicated if you import the same file again, so run it again to finish.`);
+        const why = friendlyError(err.partial ? Object.assign(new Error(err.message), { code: err.code }) : err);
+        importErr(`Import stopped${p ? ` after ${p[1]} of ${p[2]}` : ""}: ${why} Nothing is duplicated if you import the same file again, so run it again to finish.`);
     } finally {
         setImportBusy(false);
     }

@@ -59,8 +59,10 @@ function doPost(e) {
     }
     // Only bookers' changes are emailed (members changing their own days never are).
     const canBook = me.role === 'Admin' || !!(me.perm && me.perm.avail && me.perm.avail.book === true);
-    if (canBook && Array.isArray(body.notices) && body.notices.length) emailNotices_(body.notices.slice(0, 200), me);
-    return json_({ ok: true, months: months });
+    const emails = canBook && Array.isArray(body.notices) && body.notices.length ? emailNotices_(body.notices.slice(0, 200), me) : null;
+    // emails: { sent, unsent, unsentNames } when booking emails were due, so the booker hears about any not sent.
+    // Older apps ignore it.
+    return json_(emails ? { ok: true, months: months, emails: emails } : { ok: true, months: months });
   } catch (err) {
     console.error(err);
     return json_({ ok: false, error: String((err && err.message) || err) });
@@ -277,10 +279,21 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
 
 // ------------------------------------------------------------------ email (only when switched on in the app)
 // notices come from the booker's app; each is checked against the person's saved availability first.
+// Returns { sent, unsent, quotaOut, unsentNames, repeat } (people, one email each; quotaOut = not sent because the
+// daily limit was already used up; repeat = notices already emailed), or null when emails are switched off.
+// A notice already emailed is not emailed again: the app re-sends its notices when a reply is lost. Each sent
+// notice is remembered for 6 hours in the script cache. The key carries the time the booker's app made the notice
+// (t, from v5.25): a re-send has the same t, while the same day booked again later is a new notice with a new t, so it
+// is still emailed. Notices from older apps have no t: their key carries the saved availability's updatedAt instead
+// (which also changes when anything else in that person's month is saved, so a re-send can then be emailed again).
 function emailNotices_(notices, booker) {
   const s = fsGet_('settings/availability');
-  if (!s || s.emailOnBooking !== true) return;
-  const byUid = {}, docs = {}, jobsOf = {};
+  if (!s || s.emailOnBooking !== true) return null;
+  const res = { sent: 0, unsent: 0, quotaOut: 0, unsentNames: [], repeat: 0 };
+  const missed = u => { res.unsent++; if (res.unsentNames.length < 20) res.unsentNames.push(u.displayName || String(u.email).split('@')[0]); };
+  const byUid = {}, docs = {}, jobsOf = {}, marks = [];
+  let cache = null;
+  try { cache = CacheService.getScriptCache(); } catch (e) { console.warn('Script cache unavailable: ' + e); }
   notices.forEach(function (x) {
     if (!x || !/^[A-Za-z0-9_-]{1,128}$/.test(String(x.uid)) || !/^\d{4}-\d{2}$/.test(String(x.month)) || !(x.day >= 1 && x.day <= 31)) return;
     if (x.uid === booker.uid) return;                                  // your own change
@@ -288,12 +301,23 @@ function emailNotices_(notices, booker) {
     if (!(key in docs)) docs[key] = fsGet_('avail/' + key);
     const now = docStates_(docs[key], daysIn_(x.month))[x.day - 1];
     if (now !== (x.now === 'S' || x.now === 'C' ? x.now : '-') && !(x.now === '-' && now === 'A')) return;   // not what's saved: ignore
-    (byUid[x.uid] = byUid[x.uid] || []).push({ month: x.month, day: +x.day, now: now });
+    const at = typeof x.t === 'number' && isFinite(x.t) && x.t > 0 ? 't' + Math.floor(x.t) : docs[key] && docs[key].updatedAt;
+    const mark = at ? 'bk_' + [x.uid, x.month, +x.day, now, at].join('|') : '';
+    if (mark && marks.indexOf(mark) >= 0) return;                     // the same notice twice in one request
+    if (mark) marks.push(mark);
+    (byUid[x.uid] = byUid[x.uid] || []).push({ month: x.month, day: +x.day, now: now, mark: mark });
+  });
+  let done = {};
+  try { done = cache && marks.length ? cache.getAll(marks) || {} : {}; } catch (e) { console.warn('Script cache unavailable: ' + e); }
+  Object.keys(byUid).forEach(function (uid) {
+    const keep = byUid[uid].filter(function (x) { return !(x.mark && done[x.mark]); });
+    res.repeat += byUid[uid].length - keep.length;
+    if (keep.length) byUid[uid] = keep; else delete byUid[uid];
   });
   Object.keys(byUid).forEach(function (uid) {
     const u = fsGet_('users/' + uid);
     if (!u || !u.email || /@/.test(u.email) === false || u.email.toLowerCase().endsWith('@' + CFG.USERNAME_DOMAIN)) return;
-    if (MailApp.getRemainingDailyQuota() < 1) return console.warn('Email quota used up for today');
+    if (MailApp.getRemainingDailyQuota() < 1) { console.warn('Email quota used up for today'); res.quotaOut++; return missed(u); }
     const lines = byUid[uid].map(function (x) {
       const m = x.month;
       if (!jobsOf[m]) jobsOf[m] = queryCol_('jobs', 'month', m);
@@ -306,15 +330,34 @@ function emailNotices_(notices, booker) {
         const role = ((j.crew || []).filter(function (c) { return c.uid === uid; })[0] || {}).role || '';
         return j.title + ', ' + hm_(j.start) + (j.end ? '-' + hm_(j.end) : '') + (j.venue ? ' @ ' + j.venue : '') + (role ? ' (you: ' + role + ')' : '');
       }).join('; ');
-      return '<li><b>' + when + '</b> - ' + what + (detail ? ': ' + detail : '') + '</li>';
+      return '<li><b>' + html_(when) + '</b> - ' + what + (detail ? ': ' + html_(detail) : '') + '</li>';
     });
-    MailApp.sendEmail({
-      to: u.email,
-      subject: 'Your bookings were updated (' + byUid[uid].length + ')',
-      htmlBody: '<p>Hi ' + (u.displayName || '') + ',</p><p>Your bookings changed:</p><ul>' + lines.join('') + '</ul>' +
-        (CFG.APP_URL ? '<p><a href="' + CFG.APP_URL + '#availability">Open your availability</a></p>' : '') +
-        '<p style="color:#888">Sent automatically by Showbase.</p>'
-    });
+    try {
+      MailApp.sendEmail({
+        to: u.email,
+        subject: 'Your bookings were updated (' + byUid[uid].length + ')',   // a number only: nothing typed by people
+        htmlBody: '<p>Hi ' + html_(u.displayName || '') + ',</p><p>Your bookings changed:</p><ul>' + lines.join('') + '</ul>' +
+          (CFG.APP_URL ? '<p><a href="' + html_(CFG.APP_URL) + '#availability">Open your availability</a></p>' : '') +
+          '<p style="color:#888">Sent automatically by Showbase.</p>'
+      });
+      res.sent++;
+      const sentMarks = {};
+      byUid[uid].forEach(function (x) { if (x.mark) sentMarks[x.mark] = '1'; });
+      try { if (cache && Object.keys(sentMarks).length) cache.putAll(sentMarks, 21600); } catch (e) { console.warn('Script cache unavailable: ' + e); }
+    } catch (err) {
+      // e.g. the daily limit ran out mid-batch. Count it and carry on: failing the whole request would make the
+      // app send it again and email the people already emailed.
+      console.warn('Booking email not sent: ' + ((err && err.message) || err));
+      missed(u);
+    }
+  });
+  return res;
+}
+
+// Names, show titles, venues and roles are typed by people: escape them so they show as text in the email.
+function html_(v) {
+  return String(v === undefined || v === null ? '' : v).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
   });
 }
 
