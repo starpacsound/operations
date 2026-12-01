@@ -54,6 +54,11 @@ const PERM_MODULES = [
         { key: "view", label: "See the IP Allocation and Software Version pages", hint: "Needs the IP / Software columns ticked above to see the values" },
         { key: "manage", label: "Edit the Networks list (IP ranges)", srv: true }
     ] },
+    // v5.27: Guides (PDF manuals from Drive). Everyone may read by default; Admins pick which Co-Admins may manage them.
+    { key: "guides", label: "Guides", features: [
+        { key: "view", label: "Read guides" },
+        { key: "manage", label: "Manage guides (who sees what, refresh PDFs)", hint: "Co-Admins only. The Guides script address is set by an Admin" }
+    ] },
     { key: "check", label: "Inventory Check", features: [
         { key: "view", label: "See the tab & tick assets", srv: true },
         { key: "report", label: "Report discrepancies", srv: true },
@@ -104,7 +109,7 @@ const PERM_MODULES = [
 ];
 const ROLES = ["Admin", "Co-Admin", "Member"];
 // Features a role can never have, whatever the matrix says (also enforced in firestore.rules).
-const ROLE_LOCKS = { Member: { shows: ["viewAll"], admin: ["conditions", "resetPw"] } };
+const ROLE_LOCKS = { Member: { shows: ["viewAll"], admin: ["conditions", "resetPw"], guides: ["manage"] } };
 const isLocked = (role, mod, feat) => !!(ROLE_LOCKS[role] && (ROLE_LOCKS[role][mod] || []).includes(feat));
 function applyLocks(role, perm) {
     Object.entries(ROLE_LOCKS[role] || {}).forEach(([m, fs]) => fs.forEach(f => { if (perm[m]) perm[m][f] = false; }));
@@ -121,14 +126,14 @@ const permWith = (base, overrides) => {
 
 const BUILTIN_TEMPLATES = {
     "Co-Admin": {
-        perm: permWith(permAll(true), { catalogue: { delete: false }, net: { manage: false }, admin: { conditions: false, resetPw: false } }),
+        perm: permWith(permAll(true), { catalogue: { delete: false }, net: { manage: false }, guides: { manage: false }, admin: { conditions: false, resetPw: false } }),
         viewCols: [...ROW_KEYS], editCols: [...ALL_FIELD_KEYS], viewCats: [], editCats: []
     },
     "Member": {
         perm: permWith(permAll(false), {
             catalogue: { view: true }, rack: { view: true }, check: { view: true, report: true },
             maintenance: { view: true, submit: true }, loans: { view: true, request: true },
-            shows: { view: true, signOut: true }, avail: { view: true, edit: true }, events: { view: true }
+            shows: { view: true, signOut: true }, avail: { view: true, edit: true }, events: { view: true }, guides: { view: true }
         }),
         viewCols: [...ROW_KEYS], editCols: [], viewCats: [], editCats: []
     }
@@ -175,7 +180,12 @@ function withNetDefault(stored, role) {
     if (!stored || stored.net) return stored;
     return { ...stored, net: { view: role === "Co-Admin", manage: false } };
 }
-const effectivePerm = u => applyLocks(u.role, mergePerm(permAll(false), withNetDefault(withEventsDefault(u.perm), u.role) || ((u.tabs || u.can) ? permFromV3(u) : {})));
+// v5.27: profiles saved before Guides existed: everyone may read, nobody manages.
+function withGuidesDefault(stored) {
+    if (!stored || stored.guides || !Object.keys(stored).length) return stored;
+    return { ...stored, guides: { view: true, manage: false } };
+}
+const effectivePerm = u => applyLocks(u.role, mergePerm(permAll(false), withGuidesDefault(withNetDefault(withEventsDefault(u.perm), u.role)) || ((u.tabs || u.can) ? permFromV3(u) : {})));
 
 // True when a user's permissions differ from their role template.
 function differsFromTemplate(u, tpl) {

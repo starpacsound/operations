@@ -159,11 +159,16 @@
                     <a href="#availability" class="nav-item" data-view="availability"><span class="ni">▦</span>My Availability<span class="nav-badge hidden" id="badge-avail"></span></a>
                     <a href="#events" class="nav-item" data-view="events"><span class="ni">◷</span>Show Calendar</a>
                 </div>
+                <div class="nav-group" data-group="guides">
+                    <div class="nav-heading">Guides</div>
+                    <div id="guides-nav" class="gd-nav"></div>
+                </div>
                 <div class="nav-group" data-group="admin">
                     <div class="nav-heading">Admin</div>
                     <a href="#logs" class="nav-item" data-view="logs"><span class="ni">≡</span>Activity Log</a>
                     <a href="#users" class="nav-item" data-view="users"><span class="ni">⚿</span>People &amp; Access<span class="nav-badge hidden" id="badge-users"></span></a>
                     <a href="#branding" class="nav-item" data-view="branding"><span class="ni">◈</span>Settings</a>
+                    <a href="#guidesmanage" class="nav-item" data-view="guidesmanage"><span class="ni">✎</span>Manage guides<span class="nav-badge hidden" id="badge-guides"></span></a>
                 </div>
             </nav>
 
@@ -325,6 +330,44 @@
                     <select id="sw-sort" class="filter-select" onchange="renderSoftware()" aria-label="Sort"><option value="OLD">Oldest update first</option><option value="NEW">Newest update first</option><option value="NAME">Device name</option></select>
                 </div>
                 <div id="sw-body"></div>
+            </section>
+
+            <!-- ---------- Guides (v5.27) ---------- -->
+            <section id="view-guides" class="view hidden">
+                <div class="view-top stick">
+                <div class="view-head">
+                    <div><h1 id="gd-title">Guides</h1><p class="view-sub" id="gd-sub">Manuals and how-to guides. Tap one to read it here.</p></div>
+                    <div class="toolbar"><button type="button" class="btn gd-manage-only" onclick="switchView('guidesmanage')">✎ Manage guides</button></div>
+                </div>
+                </div>
+                <div class="filter-bar">
+                    <input type="search" id="gd-search" class="filter-input" oninput="renderGuides()" placeholder="Search all guides" aria-label="Search all guides">
+                </div>
+                <div id="gd-status" class="gd-status hidden"></div>
+                <div id="gd-body"></div>
+                <div id="gd-foot" class="gd-foot hidden">
+                    <label class="check-row"><input type="checkbox" id="gd-keep" onchange="gdKeepChanged(this.checked)"> Keep every guide on this device (they open with no signal)</label>
+                    <button type="button" class="link-btn" onclick="gdRemoveSaved()">Remove saved guides from this device</button>
+                </div>
+            </section>
+
+            <section id="view-guidesmanage" class="view hidden">
+                <div class="view-top stick">
+                <div class="view-head">
+                    <div><h1>Manage guides</h1><p class="view-sub">Choose who sees each guide and keep them up to date. The PDFs themselves live in one Google Drive folder.</p></div>
+                    <div class="toolbar"><button type="button" class="btn" id="gdm-refresh" onclick="gdMgrRefresh()">⟳ Refresh PDFs now</button></div>
+                </div>
+                </div>
+                <div class="panel gd-setup gd-admin-only">
+                    <label>Guides script address <span class="muted small">(from Deploy &gt; Manage deployments, ends in /exec)</span>
+                        <span class="gd-inline"><input type="text" id="gdm-url" class="mono" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off"><button type="button" class="btn btn-primary" onclick="gdSaveUrl()">Save</button></span></label>
+                    <p id="gdm-err" class="error-msg hidden"></p>
+                    <label>Drive folder <span class="muted small">(open the folder in Drive, copy its link from the address bar)</span>
+                        <span class="gd-inline"><input type="text" id="gdm-folder" placeholder="https://drive.google.com/drive/folders/…" autocomplete="off"><button type="button" class="btn" id="gdm-fsave" onclick="gdSaveFolder()">Use this folder</button></span></label>
+                    <p id="gdm-ferr" class="error-msg hidden"></p>
+                </div>
+                <p id="gdm-health" class="gd-health small"></p>
+                <div id="gdm-body"></div>
             </section>
 
             <section id="view-maintenance" class="view hidden">
@@ -617,6 +660,7 @@
     <script src="js/inventory.js"></script>
     <script src="js/rack.js"></script>
     <script src="js/net.js"></script>
+    <script src="js/guides.js"></script>
     <script src="js/maintenance.js"></script>
     <script src="js/loans.js"></script>
     <script src="js/shows.js"></script>

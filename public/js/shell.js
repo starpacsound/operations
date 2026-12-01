@@ -17,6 +17,8 @@ const VIEWS = {
     check: { tab: "check", render: renderCheck },
     ip: { tab: "net", render: renderIp },
     sw: { tab: "net", render: renderSoftware },
+    guides: { tab: "guides", render: renderGuides },
+    guidesmanage: { admin: true, also: () => gdCanManage(), render: renderGuidesManage },
     maintenance: { tab: "maintenance", render: renderMaintenance },
     loans: { tab: "loans", render: renderLoans },
     shows: { tab: "shows", render: renderShows },
@@ -118,7 +120,7 @@ async function handleForgot(e) {
     catch (err) { authMsg(friendlyError(err)); }
 }
 
-function doSignOut() { idleForget(); store.signOut(); }
+function doSignOut() { idleForget(); gdWipe(); store.signOut(); }
 
 // ---------- auto sign-out when idle (v5.4) ----------
 // Last activity sits in localStorage, so every open tab shares it (busy in one tab = active in all).
@@ -179,7 +181,7 @@ function teardown() {
     stopData();
     if (profileUnsub) { profileUnsub(); profileUnsub = null; }
     profile = null; inventory = []; tickets = []; loans = []; liveLoans = []; oldLoans = []; oldLoansAt = 0; shows = []; showsOld = []; showsOldAt = 0; availMine = []; reminders = []; askToastShown = false; availMonth = ""; availTab = "mine"; crewRoleMap = {}; myJobs = []; showOpen.clear(); stopAvailGrid(); stopMonthJobs(); settings.rosterLists = null; settings.availability = null; checks = {}; audits = []; discrepancies = []; logs = []; users = [];
-    settings.roles = null; settings.venues = null; settings.conditions = null; netReset(); applyConditions(null); selectedRound = null;
+    settings.roles = null; settings.venues = null; settings.conditions = null; netReset(); gdReset(); applyConditions(null); selectedRound = null;
     Object.keys(viewScroll).forEach(k => delete viewScroll[k]);
     appRunning = false; permKey = ""; invLoaded = false; editMode = false; brandDraft = null;
     openDrawers.clear();
@@ -335,6 +337,7 @@ function startApp() {
     try { localStorage.removeItem("sb_edit_" + authUser.uid); } catch (e) { /* ignore */ }
     applyRoleVisibility();
     startData();
+    gdBoot();
     store.commit([{ op: "update", col: "users", id: authUser.uid, data: { lastSeen: nowIso() } }]).catch(() => {});
     const want = (location.hash || "").replace("#", "");
     switchView(canOpenView(want) ? want : firstView(), true);
@@ -356,7 +359,7 @@ function applyRoleVisibility() {
     show(".loan-request-only", can("loans", "request"));
     show(".show-signout-only", can("shows", "signOut"));
     document.querySelectorAll(".nav-item").forEach(a => a.classList.toggle("hidden", !canOpenView(a.dataset.view)));
-    document.querySelectorAll(".nav-group").forEach(g => g.classList.toggle("hidden", !g.querySelector(".nav-item:not(.hidden)")));
+    document.querySelectorAll(".nav-group").forEach(g => g.classList.toggle("hidden", !g.querySelector(".nav-item:not(.hidden), .gd-nav-item")));
     $("backup-now").classList.toggle("hidden", !(isAdmin() && Backup.enabled()));
     renderEditToggle();
 }
