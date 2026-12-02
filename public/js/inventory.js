@@ -757,7 +757,7 @@ function parseCSV(text) {
 }
 
 function csvRowsToItems(rows) {
-    const header = rows[0].map(h => HEADER_ALIASES[String(h).toLowerCase().replace(/[^a-z]/g, "")] || null);
+    const header = rows[0].map(h => /\d/.test(String(h)) ? null : (HEADER_ALIASES[String(h).toLowerCase().replace(/[^a-z]/g, "")] || null));   // v6.2: helper columns like "Software 1" / "IP 2" are never read; the grey joined columns are
     const fields = header.filter(Boolean).length >= 3 ? header : CSV_FIELDS;
     const items = [];
     let skipped = 0, fixedCondition = 0;

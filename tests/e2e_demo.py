@@ -1629,6 +1629,7 @@ with sync_playwright() as p:
     check("v5.23: an old version date is greyed and says how long ago", page.locator("#sw-body tr.ip-old").count() == 1)
     check("v5.23: Members never get the pages by default; Co-Admins do (older profiles too)", ev(page, "effectivePerm({role:'Member', perm:{catalogue:{view:true}}}).net.view") is False and ev(page, "effectivePerm({role:'Co-Admin', perm:{catalogue:{view:true}}}).net.view") is True and ev(page, "effectivePerm({role:'Co-Admin', perm:{catalogue:{view:true}}}).net.manage") is False)
     check("v5.23: IP and software are searchable in the catalogue", ev(page, "searchHay(inventory.find(a => a.ips)).includes('dante primary')"))
+    check("v6.2: template helper columns (Software 1, IP 1) are ignored; the grey Software column is read", ev(page, "csvRowsToItems([['Brand','Model','Software 1','Software 1 for','Software','IP 1','IP addresses'],['Yamaha','CL5','9.9','junk','V2.14.1 Console | V1.8 Remote app','1.1.1.1','192.168.1.20 Control']]).items[0].software") == "V2.14.1 Console\nV1.8 Remote app")
     check("v6: CSV round trip keeps several software entries", ev(page, "swFromCsv(swToCsv('V2.14.1 Console OS\\nV4.0 Dante firmware'))") == "V2.14.1 Console OS\nV4.0 Dante firmware")
     check("v5.23: CSV export/import round trip keeps multi-IP", ev(page, "ipsFromCsv(ipsToCsv('192.168.1.20 Control\\n10.20.5.14 Dante primary'))") == "192.168.1.20 Control\n10.20.5.14 Dante primary")
 
