@@ -1,0 +1,93 @@
+const fs = require("fs"), vm = require("vm"), crypto = require("crypto");
+// Offline test of apps-script/sheet-import/Code.gs against a mock Sheet and Firestore.  Run: node tests/sheet_import_script.test.cjs
+const src = fs.readFileSync(require("path").join(__dirname, "../apps-script/sheet-import/Code.gs"), "utf8").replace("PASTE-YOUR-SCRIPT-KEY-HERE", "TESTKEY");
+let pass = 0, fail = 0;
+const check = (name, ok) => { ok ? pass++ : fail++; console.log((ok ? "PASS " : "FAIL ") + name); };
+
+// ---------- mock spreadsheet ----------
+const mkSheet = (name, rows, maxRows) => {
+  const sh = { name, rows, max: maxRows || rows.length, frozen: 0 };
+  Object.assign(sh, {
+    getLastRow: () => { let l = 0; sh.rows.forEach((r, i) => { if (r.some(c => String(c) !== "")) l = i + 1; }); return l; },
+    getLastColumn: () => sh.rows.reduce((m, r) => Math.max(m, r.reduce((k, c, i) => (String(c) !== "" ? i + 1 : k), 0)), 0),
+    getMaxRows: () => sh.max,
+    getRange: (r, c, nr, nc) => ({
+      getDisplayValues: () => Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => String((sh.rows[r - 1 + i] || [])[c - 1 + j] ?? ""))),
+      setNumberFormat() { return this; },
+      setValues(v) { v.forEach((row, i) => { while (sh.rows.length < r + i) sh.rows.push([]); sh.rows[r - 1 + i] = row.slice(); }); sh.max = Math.max(sh.max, sh.rows.length); return this; }
+    }),
+    setFrozenRows: n => { sh.frozen = n; },
+    insertRowsAfter: (a, n) => { for (let i = 0; i < n; i++) sh.rows.splice(a, 0, []); sh.max += n; },
+    deleteRows: (at, n) => { sh.rows.splice(at - 1, n); sh.max -= n; }
+  });
+  return sh;
+};
+const sheets = {};
+let ss;
+const resetSheet = () => {
+  sheets.Assets = mkSheet("Assets", [
+    ["Type", "Category", "Brand", "Model", "Serial No.", "Row check"],
+    ["Detailed", "Mics", "Shure", "SM58", "S1", "OK"],
+    ["", "", "", "", "", ""],
+    ["Detailed", "Mics", "Shure", "SM58", "S2", "OK"],
+    ["Detailed", "Mics", "Sennheiser", "e935", "S3", "OK"],
+    ["", "", "", "", "", ""]
+  ], 6);
+  delete sheets.Imported;
+  ss = { getName: () => "Test Sheet", getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = mkSheet(n, [], 1)) };
+};
+resetSheet();
+
+const users = { tAdmin: { uid: "a", role: "Admin" }, tCoOk: { uid: "c1", role: "Co-Admin", perm: { catalogue: { import: true, addDetailed: true, addGeneral: false } } }, tCo: { uid: "c2", role: "Co-Admin" }, tMem: { uid: "m", role: "Member" } };
+const enc = v => typeof v === "boolean" ? { booleanValue: v } : typeof v === "object" ? { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)])) } } : { stringValue: String(v) };
+let lookups = 0;
+const resp = (code, body) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
+const ctx = {
+  console, JSON, Math, Date, Object, Array, Number, String, Error, Buffer, RegExp,
+  UrlFetchApp: { fetch(url, opt) {
+    if (url.includes("accounts:lookup")) { lookups++; const t = JSON.parse(opt.payload).idToken; return users[t] ? resp(200, { users: [{ localId: users[t].uid, emailVerified: true }] }) : resp(403, { error: { message: "Requests from referer <empty> are blocked." } }); }
+    const uid = url.split("/users/")[1]; const u = Object.values(users).find(x => x.uid === uid);
+    return u ? resp(200, { fields: { role: enc(u.role), status: enc("active"), perm: enc(u.perm || {}) } }) : resp(404, {});
+  } },
+  ScriptApp: { getOAuthToken: () => "x" },
+  LockService: { getScriptLock: () => ({ tryLock: () => ctx.lockFree, releaseLock: () => {} }) }, lockFree: true,
+  SpreadsheetApp: { openById: id => { if (id === "A".repeat(30)) return ss; throw new Error("no access"); } },
+  ContentService: { createTextOutput: s => ({ s, setMimeType() { return this; } }), MimeType: { JSON: "json" } },
+  Utilities: { base64EncodeWebSafe: b => Buffer.from(b).toString("base64url"), computeDigest: (a, s) => crypto.createHash("md5").update(s).digest(), DigestAlgorithm: { MD5: 1 }, Charset: { UTF_8: 1 }, formatDate: () => "2026-12-01 18:00" }
+};
+vm.createContext(ctx); vm.runInContext(src, ctx);
+const call = (token, body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ idToken: token, ...body }) } }).s);
+const SH = "https://docs.google.com/spreadsheets/d/" + "A".repeat(30) + "/edit";
+
+check("a bad token is refused, with Google's reason", (r => r.ok === false && /403/.test(r.error) && /referer/.test(r.error))(call("nope", { action: "check", sheet: SH })));
+check("a Member is refused", call("tMem", { action: "check", sheet: SH }).ok === false);
+check("a Co-Admin with no import permission is refused", call("tCo", { action: "check", sheet: SH }).ok === false);
+check("a Co-Admin who may import can check detailed but not general", call("tCoOk", { action: "check", sheet: SH }).ok === true && call("tCoOk", { action: "check", sheet: SH, kind: "general" }).ok === false);
+check("a bad link is refused", /does not look like/.test(call("tAdmin", { action: "check", sheet: "hello" }).error));
+check("a Sheet the script cannot open is refused", /cannot open/.test(call("tAdmin", { action: "check", sheet: "https://docs.google.com/spreadsheets/d/" + "B".repeat(30) }).error));
+const c1 = call("tAdmin", { action: "check", sheet: SH });
+check("check says how many rows are waiting (blank rows are not counted)", c1.ok && c1.title === "Test Sheet" && c1.waiting === 3 && c1.imported === 0);
+const rd = call("tAdmin", { action: "read", sheet: SH });
+check("read returns the headings and the waiting rows with their row numbers", rd.ok && rd.headers[2] === "Brand" && rd.rows.length === 3 && JSON.stringify(rd.rows.map(r => r.n)) === "[2,4,5]" && rd.rows[0].c[3] === "SM58");
+check("a Sheet without an Assets tab is refused", (() => { const s = sheets.Assets; delete sheets.Assets; const r = call("tAdmin", { action: "check", sheet: SH }); sheets.Assets = s; return /no tab called "Assets"/.test(r.error); })());
+// done: move rows 2 and 4 (added) ; row 5 had a problem so stays
+const mv = call("tAdmin", { action: "done", sheet: SH, rows: [{ n: 2, sig: rd.rows[0].sig, result: "Added" }, { n: 4, sig: rd.rows[1].sig, result: "Already there" }] });
+check("done moves the finished rows and keeps the rest", mv.ok && mv.moved === 2 && mv.kept === 0 && sheets.Assets.rows.filter(r => r[0] === "Detailed").length === 1 && sheets.Assets.rows.find(r => r[3] === "e935"));
+check("the Imported tab is created with the headings, the date and the result", sheets.Imported && sheets.Imported.rows[0].slice(-2).join() === "Imported on,Result" && sheets.Imported.rows.length === 3 && sheets.Imported.rows[1][3] === "SM58" && sheets.Imported.rows[2][7] === "Already there" && sheets.Imported.rows[1][6] === "2026-12-01 18:00");
+check("the check now sees one waiting and two imported", (r => r.waiting === 1 && r.imported === 2)(call("tAdmin", { action: "check", sheet: SH })));
+// changed row is not moved
+resetSheet();
+const rd2 = call("tAdmin", { action: "read", sheet: SH });
+sheets.Assets.rows[1][3] = "SM57";   // someone edited row 2 after the check
+const mv2 = call("tAdmin", { action: "done", sheet: SH, rows: [{ n: 2, sig: rd2.rows[0].sig, result: "Added" }, { n: 4, sig: rd2.rows[1].sig, result: "Added" }] });
+check("a row edited after the check is left alone", mv2.moved === 1 && mv2.kept === 1 && sheets.Assets.rows.some(r => r[3] === "SM57") && !sheets.Assets.rows.some(r => r[4] === "S2"));
+// moving every row keeps the sheet usable
+resetSheet();
+sheets.Assets.rows = [["Type", "Category", "Brand", "Model"], ["Detailed", "A", "B", "C"], ["Detailed", "A", "B", "D"]]; sheets.Assets.max = 3;
+const rd3 = call("tAdmin", { action: "read", sheet: SH });
+const mv3 = call("tAdmin", { action: "done", sheet: SH, rows: rd3.rows.map(r => ({ n: r.n, sig: r.sig, result: "Added" })) });
+check("moving every row still leaves the headings and room to add more", mv3.moved === 2 && sheets.Assets.rows[0][0] === "Type" && sheets.Assets.max >= 2);
+check("a busy script says so", (() => { ctx.lockFree = false; const r = call("tAdmin", { action: "done", sheet: SH, rows: [{ n: 2, sig: "x" }] }); ctx.lockFree = true; return r.busy === true; })());
+check("the placeholder key is caught with a clear message", (() => { const c2 = vm.createContext({ ...ctx }); vm.runInContext(src.replace("TESTKEY", "PASTE-YOUR-SCRIPT-KEY-HERE"), c2); const r = JSON.parse(c2.doPost({ postData: { contents: JSON.stringify({ idToken: "tAdmin", action: "check", sheet: SH }) } }).s); return /not been pasted/.test(r.error); })());
+console.log(`\n${pass}/${pass + fail} checks passed`);
+process.exit(fail ? 1 : 0);

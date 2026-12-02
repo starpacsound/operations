@@ -1,6 +1,6 @@
 // =====================================================================
 // v5.23: Software / firmware versions and IP addresses.
-//   asset.software  "v 2.14.1"            asset.softwareAt  date the version last changed
+//   asset.software  one line per software: "V2.14.1 Console OS" (version, then what it is for)   asset.softwareAt  date the versions last changed
 //   asset.ips       one line per address: "192.168.1.20 Control"   asset.ipsAt  date the IPs were last saved/confirmed
 //   settings/networks  { list: [{ name, start, end }] }  - the IP ranges, read only when IP Allocation is opened
 // Everything on the two pages is worked out from the assets the app already holds, so they add no database reads.
@@ -51,19 +51,29 @@ function swNorm(v) {
     if (/^v\s*\d/i.test(t)) return "V" + t.slice(1).trim();
     return /^\d/.test(t) ? "V" + t : t;
 }
+// "V2.14.1 Console OS" lines -> [{ ver, why }]  (the first word is the version, the rest says what it is for)
+function parseSw(text) {
+    return String(text === undefined || text === null || text === "-" ? "" : text).split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(l => {
+        const m = /^(\S+)\s*(.*)$/.exec(l);
+        return { ver: swNorm(m[1]), why: m[2].trim() };
+    });
+}
+const swText = rows => rows.filter(r => r.ver.trim()).map(r => `${swNorm(r.ver.replace(/\s+/g, ""))}${r.why.trim() ? " " + r.why.trim() : ""}`).join("\n");
+const swToCsv = text => parseSw(text).map(r => `${r.ver}${r.why ? " " + r.why : ""}`).join(" | ");
+const swFromCsv = text => swText(String(text || "").split(/\s*\|\s*|\r?\n/).map(l => l.trim()).filter(Boolean).map(l => { const m = /^(\S+)\s*(.*)$/.exec(l); return { ver: m[1], why: m[2] }; }));
 document.addEventListener("input", e => {
     const el = e.target;
-    if (el && el.id === "form-software" && /^\d/.test(el.value)) el.value = "V" + el.value;   // typing 2.14 shows V2.14
+    if (el && el.matches && el.matches("#sw-rows [data-k=ver]") && /^\d/.test(el.value)) el.value = "V" + el.value;   // typing 2.14 shows V2.14
 });
-document.addEventListener("change", e => { const el = e.target; if (el && el.id === "form-software") el.value = swNorm(el.value); });
 // the 10 most recently saved distinct values (shared by everyone, taken from the assets already loaded: no reads)
 function recentValues(pairs, n) {   // pairs: [[value, isoDate]]
     const seen = new Map();
     pairs.forEach(([v, at]) => { const k = lc(v); const e = seen.get(k); if (!e) seen.set(k, { v, at: at || "", n: 1 }); else { e.n++; if ((at || "") > e.at) { e.at = at || ""; e.v = v; } } });
     return [...seen.values()].sort((a, b) => b.at.localeCompare(a.at) || a.v.localeCompare(b.v)).slice(0, n);
 }
-Combo.register("swver", () => recentValues(inventory.filter(a => dv(a.software).trim()).map(a => [dv(a.software).trim(), a.softwareAt]), 10)
-    .map(e => ({ value: e.v, sub: plural(e.n, "asset"), group: "Recent versions" })));
+const swPairs = () => { const out = []; inventory.forEach(a => { if (dv(a.software).trim()) parseSw(a.software).forEach(r => out.push([r, a.softwareAt])); }); return out; };
+Combo.register("swver", () => recentValues(swPairs().map(([r, at]) => [r.ver, at]), 10).map(e => ({ value: e.v, sub: plural(e.n, "entry").replace("entrys", "entries"), group: "Recent versions" })));
+Combo.register("swwhy", () => recentValues(swPairs().filter(([r]) => r.why).map(([r, at]) => [r.why, at]), 10).map(e => ({ value: e.v, sub: plural(e.n, "entry").replace("entrys", "entries"), group: "Recent" })));
 Combo.register("ipwhy", () => {
     const pairs = [];
     inventory.forEach(a => { if (a.ips && a.ips !== "-") parseIps(a.ips).forEach(r => { if (r.why) pairs.push([r.why, a.ipsAt]); }); });
@@ -141,6 +151,46 @@ document.addEventListener("input", e => {
     if (!el.matches || !el.matches("#ip-rows [data-ipi]")) return;
     const r = ipRows[+el.dataset.ipi];
     if (r) { r[el.dataset.k] = el.value; ipFormSync(); }
+});
+
+// ---------- the Software boxes in the Edit window (same idea as the IP boxes) ----------
+let swRows = [], swFormOff = false;
+function swFormLoad(value, disabled) {
+    swRows = parseSw(value).map(r => ({ ver: r.ver, why: r.why }));
+    if (!swRows.length) swRows.push({ ver: "", why: "" });
+    swFormOff = !!disabled;
+    swFormDraw(); swFormSync();
+}
+function swFormDraw() {
+    const box = $("sw-rows");
+    if (!box) return;
+    box.innerHTML = swRows.map((r, i) => `<div class="ip-row">
+        <input type="text" class="ip-in mono" data-combo="swver" data-swi="${i}" data-k="ver" value="${esc(r.ver)}" placeholder="V2.14.1" maxlength="30" autocomplete="off" aria-label="Software version ${i + 1}" ${swFormOff ? "disabled" : ""}>
+        <input type="text" class="ip-why" data-combo="swwhy" data-swi="${i}" data-k="why" value="${esc(r.why)}" placeholder="What it is for (Console OS)" maxlength="40" autocomplete="off" aria-label="What software ${i + 1} is for" ${swFormOff ? "disabled" : ""}>
+        <button type="button" class="btn btn-sm ip-del" onclick="swDelRow(${i})" title="Remove this one" aria-label="Remove software ${i + 1}" ${swFormOff ? "disabled" : ""}>✕</button>
+    </div>`).join("");
+    const add = $("sw-add");
+    if (add) add.classList.toggle("hidden", swFormOff);
+}
+function swAddRow() {
+    if (swFormOff) return;
+    swRows.push({ ver: "", why: "" });
+    swFormDraw();
+    const last = document.querySelector("#sw-rows .ip-row:last-child .ip-in");
+    if (last) last.focus();
+}
+function swDelRow(i) {
+    if (swFormOff) return;
+    swRows.splice(i, 1);
+    if (!swRows.length) swRows.push({ ver: "", why: "" });
+    swFormDraw(); swFormSync();
+}
+function swFormSync() { const h = $("form-software"); if (h) h.value = swText(swRows); }
+document.addEventListener("input", e => {
+    const el = e.target;
+    if (!el.matches || !el.matches("#sw-rows [data-swi]")) return;
+    const r = swRows[+el.dataset.swi];
+    if (r) { r[el.dataset.k] = el.value; swFormSync(); }
 });
 
 // ---------- networks (the IP ranges) ----------
@@ -247,11 +297,15 @@ function renderIp() {
     const body = $("ip-body");
     if (!all.length) { body.innerHTML = `<div class="empty-state">No IP addresses yet. Add one in an asset's Edit window.</div>`; return; }
     if (!rows.length) { body.innerHTML = `<div class="empty-state">Nothing matches.</div>`; return; }
-    const anyEdit = rows.some(e => canEditCell(e.it, "ips"));
-    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table ip-table"><thead><tr><th>IP address</th><th>For</th><th>Device</th><th>Where</th><th>Status</th>${anyEdit ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(e => {
-        const canEdit = canEditCell(e.it, "ips");
-        const status = e.retired ? `Reserved (${esc(e.it.condition)})` : e.old ? `Not checked in ${ageText(e.age)}${canEdit ? ` · <button type="button" class="link-btn" data-ipconfirm="${esc(e.it.id)}">Confirm</button>` : ""}` : "In use";
-        return `<tr class="${e.clash ? "ip-clash" : ""} ${e.old || e.retired ? "ip-old" : ""}"><td class="mono ip-addr">${esc(e.ip)}${e.ok ? "" : ` <span class="ip-tag">check format</span>`}</td><td>${esc(e.why)}</td><td>${esc(assetLabel(e.it))}${e.clash ? ` <span class="ip-tag">clash</span>` : ""}</td><td>${esc([dv(e.it.itemSpace), dv(e.it.itemLocation)].filter(Boolean).join(" › "))}${dv(e.it.designation) ? ` · ${esc(dv(e.it.designation))}` : ""}</td><td>${status}</td>${anyEdit ? `<td>${canEdit ? pencilBtn(e.it.id, "Edit IP addresses") : ""}</td>` : ""}</tr>`;
+    // One row per device: its addresses sit together and the device, place and status are shown once.
+    const groups = [], gmap = new Map();
+    rows.forEach(e => { let g = gmap.get(e.it.id); if (!g) { g = { it: e.it, lines: [] }; gmap.set(e.it.id, g); groups.push(g); } g.lines.push(e); });
+    groups.forEach(g => { g.clash = g.lines.some(l => l.clash); g.retired = g.lines[0].retired; g.old = g.lines.every(l => l.old); g.age = g.lines[0].age; });
+    const anyEdit = groups.some(g => canEditCell(g.it, "ips"));
+    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table ip-table"><thead><tr><th>IP address</th><th>For</th><th>Device</th><th>Where</th><th>Status</th>${anyEdit ? "<th></th>" : ""}</tr></thead><tbody>${groups.map(g => {
+        const canEdit = canEditCell(g.it, "ips");
+        const status = g.retired ? `Reserved (${esc(g.it.condition)})` : g.old ? `Not checked in ${ageText(g.age)}${canEdit ? ` · <button type="button" class="link-btn" data-ipconfirm="${esc(g.it.id)}">Confirm</button>` : ""}` : "In use";
+        return `<tr class="${g.clash ? "ip-clash-any" : ""} ${g.old || g.retired ? "ip-old" : ""}"><td class="mono ip-addr">${g.lines.map(l => `<div class="${l.clash ? "ip-clash-line" : ""}">${esc(l.ip)}${l.ok ? "" : ` <span class="ip-tag">check format</span>`}${l.clash ? ` <span class="ip-tag">clash</span>` : ""}</div>`).join("")}</td><td>${g.lines.map(l => `<div>${esc(l.why) || "&nbsp;"}</div>`).join("")}</td><td>${esc(assetLabel(g.it))}</td><td>${esc([dv(g.it.itemSpace), dv(g.it.itemLocation)].filter(Boolean).join(" › "))}${dv(g.it.designation) ? ` · ${esc(dv(g.it.designation))}` : ""}</td><td>${status}</td>${anyEdit ? `<td>${canEdit ? pencilBtn(g.it.id, "Edit IP addresses") : ""}</td>` : ""}</tr>`;
     }).join("")}</tbody></table></div></div>`;
 }
 const pencilBtn = (id, tip) => `<button type="button" class="icon-btn ip-pencil" data-ipedit="${esc(id)}" title="${tip}" aria-label="${tip}">✎</button>`;
@@ -277,15 +331,15 @@ function renderSoftware() {
     locSel.value = [...locSel.options].some(o => o.value === want) ? want : "ALL";
     const q = lc($("sw-search").value.trim()), loc = locSel.value, sort = $("sw-sort").value;
     const when = a => a.softwareAt || "";
-    let rows = all.filter(a => (loc === "ALL" || dv(a.itemLocation) === loc) && (!q || lc(`${assetLabel(a)} ${a.brand} ${a.model} ${a.software} ${a.itemLocation} ${a.designation}`).includes(q)));
+    let rows = all.filter(a => (loc === "ALL" || dv(a.itemLocation) === loc) && (!q || lc(`${assetLabel(a)} ${a.brand} ${a.model} ${parseSw(a.software).map(r => r.ver + " " + r.why).join(" ")} ${a.itemLocation} ${a.designation}`).includes(q)));
     rows.sort((a, b) => sort === "NAME" ? assetLabel(a).localeCompare(assetLabel(b))
         : sort === "NEW" ? when(b).localeCompare(when(a)) : (when(a) || "0").localeCompare(when(b) || "0") || assetLabel(a).localeCompare(assetLabel(b)));
     const body = $("sw-body");
     if (!all.length) { body.innerHTML = `<div class="empty-state">No software versions yet. Add one in an asset's Edit window.</div>`; return; }
     if (!rows.length) { body.innerHTML = `<div class="empty-state">Nothing matches.</div>`; return; }
     const anyEdit = rows.some(a => canEditCell(a, "software"));
-    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>Model</th><th>Where</th><th>Software version</th><th>Version updated</th>${anyEdit ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(a => {
+    body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>Model</th><th>Where</th><th>Software version and what it is for</th><th>Version updated</th>${anyEdit ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(a => {
         const age = daysAgo(a.softwareAt), old = age !== null && age > IP_OLD_DAYS;
-        return `<tr class="${old || age === null ? "ip-old" : ""}"><td>${esc(assetLabel(a))}</td><td>${esc(`${dv(a.brand)} ${dv(a.model)}`.trim())}</td><td>${esc([dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › "))}${dv(a.designation) ? ` · ${esc(dv(a.designation))}` : ""}</td><td><b>${esc(a.software)}</b></td><td>${age === null ? "Date not recorded" : esc(sgDate(a.softwareAt)) + (old ? ` · ${ageText(age)} ago` : "")}</td>${anyEdit ? `<td>${canEditCell(a, "software") ? pencilBtn(a.id, "Edit software version") : ""}</td>` : ""}</tr>`;
+        return `<tr class="${old || age === null ? "ip-old" : ""}"><td>${esc(assetLabel(a))}</td><td>${esc(`${dv(a.brand)} ${dv(a.model)}`.trim())}</td><td>${esc([dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › "))}${dv(a.designation) ? ` · ${esc(dv(a.designation))}` : ""}</td><td>${parseSw(a.software).map(r => `<div><b>${esc(r.ver)}</b>${r.why ? ` <span class="muted">· ${esc(r.why)}</span>` : ""}</div>`).join("")}</td><td>${age === null ? "Date not recorded" : esc(sgDate(a.softwareAt)) + (old ? ` · ${ageText(age)} ago` : "")}</td>${anyEdit ? `<td>${canEditCell(a, "software") ? pencilBtn(a.id, "Edit software version") : ""}</td>` : ""}</tr>`;
     }).join("")}</tbody></table></div></div>`;
 }

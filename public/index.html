@@ -165,10 +165,10 @@
                 </div>
                 <div class="nav-group" data-group="admin">
                     <div class="nav-heading">Admin</div>
+                    <a href="#guidesmanage" class="nav-item" data-view="guidesmanage"><span class="ni">✎</span>Manage guides<span class="nav-badge hidden" id="badge-guides"></span></a>
                     <a href="#logs" class="nav-item" data-view="logs"><span class="ni">≡</span>Activity Log</a>
                     <a href="#users" class="nav-item" data-view="users"><span class="ni">⚿</span>People &amp; Access<span class="nav-badge hidden" id="badge-users"></span></a>
                     <a href="#branding" class="nav-item" data-view="branding"><span class="ni">◈</span>Settings</a>
-                    <a href="#guidesmanage" class="nav-item" data-view="guidesmanage"><span class="ni">✎</span>Manage guides<span class="nav-badge hidden" id="badge-guides"></span></a>
                 </div>
             </nav>
 
@@ -201,6 +201,8 @@
                     <div><h1>Asset Catalogue</h1><p class="view-sub">Every asset, grouped by model.</p></div>
                     <div class="toolbar">
                         <button type="button" class="btn importer-only" onclick="openImportModal()">Import</button>
+                        <button type="button" class="btn sheetimport-only" onclick="openSheetImport('detailed')" title="Add assets from your Detailed Google Sheet">⇩ Detailed from Sheet</button>
+                        <button type="button" class="btn sheetimport-only-general" onclick="openSheetImport('general')" title="Add assets from your General Google Sheet">⇩ General from Sheet</button>
                         <button type="button" class="btn exporter-only" onclick="exportDataCSV()">Export</button>
                         <button type="button" class="edit-toggle editor-only" aria-pressed="false" onclick="toggleEditMode()" title="Unlock inline editing of table cells (Condition is always editable)">
                             <span class="switch"><span class="knob"></span></span><span class="edit-toggle-label">Edit: Off</span></button>
@@ -344,6 +346,7 @@
                     <input type="search" id="gd-search" class="filter-input" oninput="renderGuides()" placeholder="Search all guides" aria-label="Search all guides">
                 </div>
                 <div id="gd-status" class="gd-status hidden"></div>
+                <div id="gd-reader-mount"></div>
                 <div id="gd-body"></div>
                 <div id="gd-foot" class="gd-foot hidden">
                     <label class="check-row"><input type="checkbox" id="gd-keep" onchange="gdKeepChanged(this.checked)"> Keep every guide on this device (they open with no signal)</label>
@@ -590,8 +593,10 @@
                         <input type="text" id="form-drawer" data-field="drawer" data-combo="drawer" data-combo-space="form-item-space" data-combo-loc="form-item-location" maxlength="60" autocomplete="off" placeholder="e.g. Drawer 1">
                     </div>
                     <div class="field span2">
-                        <label for="form-software">Software version <span class="hint">optional, current version. A V is added for you</span></label>
-                        <input type="text" id="form-software" data-field="software" data-combo="swver" maxlength="60" autocomplete="off" placeholder="e.g. 2.14.1">
+                        <label>Software versions <span class="hint">optional, one per piece of software. A V is added for you</span></label>
+                        <input type="hidden" id="form-software" data-field="software">
+                        <div id="sw-rows" class="ip-rows"></div>
+                        <button type="button" class="link-btn" id="sw-add" onclick="swAddRow()">+ Add software</button>
                     </div>
                     <div class="field span2">
                         <label>IP addresses <span class="hint">optional, one per network the unit uses</span></label>
@@ -661,6 +666,7 @@
     <script src="js/rack.js"></script>
     <script src="js/net.js"></script>
     <script src="js/guides.js"></script>
+    <script src="js/sheetimport.js"></script>
     <script src="js/maintenance.js"></script>
     <script src="js/loans.js"></script>
     <script src="js/shows.js"></script>

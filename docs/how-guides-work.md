@@ -44,3 +44,8 @@ Set per folder or per guide in Manage guides (found under Admin in the side menu
 
 ## Order
 Folders and guides show A to Z by default. In Manage guides the up and down arrows move a folder or guide among those beside it. The order is saved in the script (no Firestore), and Members see it too. New folders and guides go to the bottom until moved.
+
+## v6 notes
+- A guide opens as a card in the page; **Download** saves the PDF (the copy already on the device) for anyone who can open it.
+- Manage guides is the first item in the Admin group.
+- The Guides script is unchanged from v5.27: do not paste it again.

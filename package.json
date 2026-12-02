@@ -12,6 +12,7 @@
     "test:bundles": "node tests/bundles.test.cjs",
     "test:people": "node tests/people.test.cjs",
     "test:guides": "node tests/guides_script.test.cjs",
+    "test:sheetimport": "node tests/sheet_import_script.test.cjs",
     "test:backup": "node tests/backup_sheet.test.cjs",
     "deploy:rules": "firebase deploy --only firestore:rules,firestore:indexes"
   },

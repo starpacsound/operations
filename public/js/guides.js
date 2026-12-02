@@ -196,7 +196,7 @@ function gdNavRender() {
 document.addEventListener("click", e => {
     const t = e.target.closest && e.target.closest("[data-gdnav], [data-gdopen]");
     if (!t || !gd.list) return;
-    if (t.dataset.gdopen) { const g = gdAllGuides(gd.list).find(x => x.id === t.dataset.gdopen); if (g) { $("app-screen").classList.remove("nav-open"); gdOpenReader(g); } return; }
+    if (t.dataset.gdopen) { const g = gdAllGuides(gd.list).find(x => x.id === t.dataset.gdopen); if (g) { $("app-screen").classList.remove("nav-open"); if (currentView !== "guides") switchView("guides"); gdOpenReader(g); } return; }
     if (!gd.open) gd.open = new Set();
     const id = t.dataset.gdnav;
     if (gd.sel === id && currentView === "guides") gd.open.has(id) ? gd.open.delete(id) : gd.open.add(id);
@@ -296,14 +296,16 @@ function gdReaderEl() {
     el = document.createElement("div");
     el.id = "gd-reader"; el.className = "gd-reader hidden"; el.setAttribute("role", "dialog"); el.setAttribute("aria-modal", "true");
     el.innerHTML = `<div class="gd-bar">
-        <button type="button" class="btn btn-sm" id="gd-close">✕ Close</button>
-        <span class="gd-title" id="gd-rtitle"></span><span class="gd-pg muted" id="gd-pg"></span>
-        <span class="gd-tools"><button type="button" class="btn btn-sm" id="gd-zout" aria-label="Smaller">−</button><button type="button" class="btn btn-sm" id="gd-zin" aria-label="Bigger">+</button><button type="button" class="btn btn-sm" id="gd-full">⤢ Full screen</button></span>
+        <button type="button" class="btn btn-sm" id="gd-close">← Back</button>
+        <span class="gd-title" id="gd-rtitle"></span><span class="gd-metas" id="gd-rmeta"></span>
+        <span class="gd-pg muted" id="gd-pg"></span>
+        <span class="gd-tools"><button type="button" class="btn btn-sm" id="gd-zout" aria-label="Smaller">−</button><button type="button" class="btn btn-sm" id="gd-zin" aria-label="Bigger">+</button><button type="button" class="btn btn-sm" id="gd-dl" title="Save this guide as a PDF">⇩ Download</button><button type="button" class="btn btn-sm" id="gd-full">⤢ Full screen</button></span>
     </div>
     <div class="gd-pages" id="gd-pages"></div>
     <div class="gd-msg hidden" id="gd-msg"></div>
     <button type="button" class="btn btn-sm gd-exit hidden" id="gd-exit">✕ Exit full screen</button>`;
-    document.body.appendChild(el);
+    (document.getElementById("gd-reader-mount") || document.body).appendChild(el);
+    $("gd-dl").onclick = () => gdDownload();
     $("gd-close").onclick = () => gdCloseReader(true);
     $("gd-zin").onclick = () => gdZoom(0.25);
     $("gd-zout").onclick = () => gdZoom(-0.25);
@@ -321,8 +323,13 @@ async function gdOpenReader(g) {
     gdCloseReader();
     gdR = { g, doc: null, pages: [], zoom: 1, obs: null, pushed: false, gen: gd.gen };
     el.classList.remove("hidden", "full"); $("gd-exit").classList.add("hidden");
+    const sec = gd.list && gd.list.sections.find(x => x.guides.some(y => y.id === g.id));
+    if (sec) gd.sel = sec.id;
+    $("view-guides").classList.add("gd-reading");
+    $("gd-close").textContent = "← " + (sec ? sec.name : "Guides");
     $("gd-rtitle").textContent = g.name; $("gd-pg").textContent = ""; $("gd-pages").innerHTML = "";
-    document.documentElement.classList.add("gd-lock");
+    $("gd-rmeta").innerHTML = (gdCanManage() && g.lbl ? gdPill(g.lbl) : "") + `<span class="gd-pill upd">Updated ${esc(sgDate(new Date(g.updated).toISOString()))}</span>`;
+    window.scrollTo(0, 0);
     try { history.pushState({ gd: 1 }, "", location.href); gdR.pushed = true; } catch (e) { /* ignore */ }
     const me = gdR;
     gdMsg(`<div class="gd-spin"></div>Opening “${esc(g.name)}”…`);
@@ -346,6 +353,16 @@ async function gdOpenReader(g) {
         gdMsg(`<p>${esc(lockHit ? `This device has not been online for ${GD_LOCK_DAYS} days, so saved guides are locked. Connect to the internet once.` : (e && e.message) || "Couldn't open this guide.")}</p><button type="button" class="btn btn-sm" id="gd-retry">Try again</button>`);
         const rb = $("gd-retry"); if (rb) rb.onclick = () => gdOpenReader(g);
     }
+}
+// Save the guide as a PDF file (anyone who can open it can keep a copy).
+async function gdDownload() {
+    const me = gdR; if (!me) return;
+    try {
+        const bytes = await gdBytes(me.g);
+        const name = (me.g.name || "guide").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim().replace(/\.pdf$/i, "") + ".pdf";
+        await saveFile(name, new Blob([bytes], { type: "application/pdf" }));
+        toast("Saved " + name);
+    } catch (e) { toast((e && e.message) || "Couldn't save the file", "err"); }
 }
 function gdBaseWidth() { const w = $("gd-pages").clientWidth - 16; return Math.max(240, Math.min(w, 900)); }
 function gdLayout() {
@@ -406,6 +423,7 @@ function gdPageNo() {
 function gdFull(on) {
     const el = $("gd-reader"); if (!el) return;
     el.classList.toggle("full", on); $("gd-exit").classList.toggle("hidden", !on);
+    document.documentElement.classList.toggle("gd-lock", on);
     try { if (on && el.requestFullscreen) el.requestFullscreen().catch(() => {}); else if (!on && document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch (e) { /* not available (e.g. iPhone) */ }
     if (gdR && gdR.doc) setTimeout(gdLayout, 60);
 }
@@ -420,6 +438,7 @@ function gdCloseReader(user) {
     }
     if (el) { el.classList.add("hidden"); el.classList.remove("full"); const p = $("gd-pages"); if (p) p.innerHTML = ""; }
     document.documentElement.classList.remove("gd-lock");
+    const vg = $("view-guides"); if (vg) vg.classList.remove("gd-reading");
     try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch (e) { /* ignore */ }
 }
 

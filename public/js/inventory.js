@@ -499,6 +499,7 @@ function openAddItemModal() {
     $("asset-perm-note").classList.add("hidden");
     showLastEdit(null);
     ipFormLoad("", false, "");
+    swFormLoad("", false);
     assetErr("");
     $("asset-modal").classList.remove("hidden");
     focusSoon($("form-category"), 40);
@@ -522,6 +523,7 @@ function editAsset(id) {
     });
     $("asset-perm-note").classList.toggle("hidden", !locked);
     ipFormLoad(dv(it.ips), $(FORM_IDS.ips).disabled, it.id);
+    swFormLoad(dv(it.software), $(FORM_IDS.software).disabled);
     showLastEdit(it);
     assetErr("");
     $("asset-modal").classList.remove("hidden");
@@ -547,7 +549,7 @@ function closeModal() { Combo.close(); $("asset-modal").classList.add("hidden");
 async function saveAsset(e) {
     e.preventDefault();
     const id = $("asset-id").value;
-    if ($("form-software")) $("form-software").value = swNorm($("form-software").value);
+    swFormSync();
     const read = field => $(FORM_IDS[field]).value.trim();
     try {
         if (!id) {
@@ -712,6 +714,7 @@ function exportDataCSV() {
         if (f === "kind") return csvCell(isGeneral(it) ? "General" : "Detailed");
         if (f === "qty") return csvCell(units(it));
         if (f === "ips") return csvCell(ipsToCsv(it.ips));
+        if (f === "software") return csvCell(swToCsv(it.software));
         return csvCell(f === "condition" ? (it.condition || "Available") : dv(it[f]));
     }).join(","));
     saveFile(`Inventory_Export_${today()}.csv`, csvBlob([head, ...rows].join("\n")));
@@ -760,7 +763,7 @@ function csvRowsToItems(rows) {
             category: rec.category || "Unassigned", brand: rec.brand || (general ? "Generic" : ""), model: rec.model || "Unassigned Model",
             description: rec.description || "", code: rec.code || "", serialNo: rec.serialNo || "", assetNo: rec.assetNo || "",
             internalAssetNo: rec.internalAssetNo || (general ? `${rec.model} · bulk` : ""), itemSpace: rec.itemSpace || "", itemLocation: rec.itemLocation || "",
-            condition: cond, yearOfPurchase: year, remarks: rec.remarks || "-", designation: rec.designation || "", drawer: rec.drawer || "", software: swNorm(rec.software), ips: ipsFromCsv(rec.ips), ...(general ? { qty: qty > 0 ? qty : 1 } : {})
+            condition: cond, yearOfPurchase: year, remarks: rec.remarks || "-", designation: rec.designation || "", drawer: rec.drawer || "", software: swFromCsv(rec.software), ips: ipsFromCsv(rec.ips), ...(general ? { qty: qty > 0 ? qty : 1 } : {})
         });
     });
     return { items, skipped, fixedCondition };

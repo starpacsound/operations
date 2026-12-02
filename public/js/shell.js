@@ -350,6 +350,8 @@ function applyRoleVisibility() {
     show(".editor-only", canEditNonCondition() || canArrange());
     show(".adder-only", can("catalogue", "addDetailed") || can("catalogue", "addGeneral"));
     show(".importer-only", can("catalogue", "import") && can("catalogue", "addDetailed"));
+    show(".sheetimport-only", can("catalogue", "import") && can("catalogue", "addDetailed"));
+    show(".sheetimport-only-general", can("catalogue", "import") && can("catalogue", "addDetailed") && can("catalogue", "addGeneral"));
     show(".exporter-only", can("catalogue", "export"));
     show(".logpdf-only", can("logs", "pdf"));
     show(".rounds-only", can("check", "rounds"));
@@ -551,6 +553,7 @@ function switchView(view, silent) {
     // Big trees are redrawn on entry anyway; don't keep thousands of hidden rows in the page.
     if (currentView !== view) ["rack", "check"].forEach(v => { if (v === currentView && v !== view && $(`${v}-container`)) $(`${v}-container`).innerHTML = ""; });
     if (editMode && currentView !== view) { editMode = false; try { localStorage.setItem("sb_edit_" + authUser.uid, "0"); } catch (e) { /* ignore */ } renderEditToggle(); }
+    if (view !== "guides" && typeof gdCloseReader === "function") gdCloseReader(false);
     currentView = view;
     syncTicks();
     syncToday();
