@@ -962,3 +962,4 @@ html.gd-lock, html.gd-lock body { overflow: hidden; }
 .si-counts { display: flex; gap: 1.4rem; flex-wrap: wrap; margin: .5rem 0 .8rem; }
 .si-counts > div { display: flex; flex-direction: column; gap: .2rem; }
 .si-counts b { font-size: 1.5rem; line-height: 1.1; }
+#import-menu { left: 0; right: auto; }

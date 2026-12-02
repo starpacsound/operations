@@ -200,9 +200,14 @@
                 <div class="view-head stick">
                     <div><h1>Asset Catalogue</h1><p class="view-sub">Every asset, grouped by model.</p></div>
                     <div class="toolbar">
-                        <button type="button" class="btn importer-only" onclick="openImportModal()">Import</button>
-                        <button type="button" class="btn sheetimport-only" onclick="openSheetImport('detailed')" title="Add assets from your Detailed Google Sheet">⇩ Detailed from Sheet</button>
-                        <button type="button" class="btn sheetimport-only-general" onclick="openSheetImport('general')" title="Add assets from your General Google Sheet">⇩ General from Sheet</button>
+                        <div class="menu-wrap importer-only" id="import-wrap">
+                            <button type="button" class="btn" id="import-btn" aria-haspopup="menu" aria-expanded="false" onclick="toggleImportMenu()">Import <span aria-hidden="true">▾</span></button>
+                            <div class="menu hidden" id="import-menu" role="menu">
+                                <button type="button" class="menu-item" data-imp="device" role="menuitem"><b>Import assets from device</b><span>A CSV file saved on this phone or computer</span></button>
+                                <button type="button" class="menu-item sheetimport-only" data-imp="detailed" role="menuitem"><b>Detailed assets from Sheet</b><span>New rows on your Detailed Google Sheet</span></button>
+                                <button type="button" class="menu-item sheetimport-only-general" data-imp="general" role="menuitem"><b>General assets from Sheet</b><span>New rows on your General Google Sheet</span></button>
+                            </div>
+                        </div>
                         <button type="button" class="btn exporter-only" onclick="exportDataCSV()">Export</button>
                         <button type="button" class="edit-toggle editor-only" aria-pressed="false" onclick="toggleEditMode()" title="Unlock inline editing of table cells (Condition is always editable)">
                             <span class="switch"><span class="knob"></span></span><span class="edit-toggle-label">Edit: Off</span></button>

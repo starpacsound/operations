@@ -477,6 +477,21 @@ document.addEventListener("click", e => {
     if (!e.target.closest("#add-asset-wrap")) toggleAddMenu(false);
 });
 
+// ---------- v6.1: Import menu (from device / Detailed Sheet / General Sheet) ----------
+function toggleImportMenu(force) {
+    const m = $("import-menu");
+    const open = force !== undefined ? force : m.classList.contains("hidden");
+    m.classList.toggle("hidden", !open);
+    $("import-btn").setAttribute("aria-expanded", open ? "true" : "false");
+}
+document.addEventListener("click", e => {
+    const m = $("import-menu");
+    if (!m || m.classList.contains("hidden")) return;
+    const pick = e.target.closest("[data-imp]");
+    if (pick) { toggleImportMenu(false); const k = pick.dataset.imp; return k === "device" ? openImportModal() : openSheetImport(k); }
+    if (!e.target.closest("#import-wrap")) toggleImportMenu(false);
+});
+
 // ---------- Detailed add / edit ----------
 const FORM_IDS = {
     category: "form-category", brand: "form-brand", model: "form-model", description: "form-description",

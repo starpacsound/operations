@@ -242,7 +242,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
     .app { flex-direction: column; height: auto; min-height: 100%; }   /* v5.7: a viewport-high .app made frozen bars let go after one screen of scrolling */
     .topbar {
         display: flex; align-items: center; gap: .6rem; padding: .6rem 16px; background: var(--sidebar);
-        border-bottom: 1px solid var(--border-soft); position: sticky; top: env(safe-area-inset-top, 0px); z-index: 30;
+        border-bottom: 1px solid var(--border-soft); position: sticky; top: 0; z-index: 30;
+        padding-top: calc(.6rem + env(safe-area-inset-top, 0px));   /* v6.1: the bar's colour fills the strip under the phone's clock, so nothing shows above the logo */
     }
     .brand-inline { display: flex; align-items: center; gap: .5rem; font-weight: 700; }
     .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 50; transform: translateX(-105%); transition: transform .2s; box-shadow: var(--shadow-lg); }
