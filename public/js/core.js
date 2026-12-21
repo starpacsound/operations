@@ -77,6 +77,11 @@ let availMine = [];       // my availability docs (all months)
 let availGrid = [];
 let reminders = [];       // "please fill in your availability" requests (reminders/{id})       // everyone's docs for the month shown in the team grid
 let settings = { app: null, roles: null, venues: null, conditions: null, availability: null, rosterLists: null };
+// v6.9: the crew role list (SE, ST ...) is edited in Settings and kept in settings/app.crewRoleList (already loaded for everyone: 0 extra reads).
+// crewRoleChoices() is what the pickers and grid columns show: once an Admin has saved a list, only that list (old ticks on deleted roles stay in the data but are not shown).
+// Until an Admin saves one, the list from config.js is used.
+const crewRoles = () => { const l = settings.app && settings.app.crewRoleList; return Array.isArray(l) ? l : ((window.APP_CONFIG && window.APP_CONFIG.crewRoles) || []); };
+const crewRoleChoices = () => (settings.app && Array.isArray(settings.app.crewRoleList)) ? crewRoles() : uniq([...crewRoles(), ...Object.values(crewRoleMap).flat()]);
 
 // ---------- Venue colours: one fixed colour per show venue, used on every page ----------
 // Stored in settings/venues.colors { venue: "#rrggbb" } so it never shifts when venues are added

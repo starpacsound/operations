@@ -7,7 +7,6 @@
 let todayWeekJobs = [], todayWeekUnsub = null, todayWeekFrom = "", todayMidnight = null;
 let todayNextGrid = [], todayGridUnsub = null, todayGridMonth = "";
 
-const mapsUrl = venue => "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(venue);
 const jobSort = (a, b) => (a.date + (a.start || "")).localeCompare(b.date + (b.start || ""));
 // Today's first, then the next ones (shows before maintenance calls on the same day).
 const upcomingJobs = () => myJobs.filter(j => j.date >= today()).sort((a, b) => a.date.localeCompare(b.date) || (a.kind === "show" ? 0 : 1) - (b.kind === "show" ? 0 : 1) || String(a.start).localeCompare(String(b.start)));
@@ -75,7 +74,7 @@ function nextShowHtml() {
         </div>
         <div class="ev-facts">
             <div><span class="u-sub">Call time</span><b>${esc(fmtTime(j.start))}</b><span class="muted small">${esc(fmtRange(j))}</span></div>
-            <div><span class="u-sub">Venue</span><b>${j.venue ? venueTag(j.venue) : "-"}</b>${j.venue ? `<a class="link-btn small" href="${mapsUrl(j.venue)}" target="_blank" rel="noopener">📍 Google Maps</a>` : ""}</div>
+            <div><span class="u-sub">Venue</span><b>${j.venue ? venueTag(j.venue) : "-"}</b></div>
             <div><span class="u-sub">My role</span><b>${esc(crewRoleOf(j, authUser.uid) || "-")}</b></div>
         </div>
         ${j.notes ? `<p class="muted">${esc(j.notes)}</p>` : ""}

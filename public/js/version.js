@@ -4,4 +4,4 @@
 // number clears old saved copies). tests/version.test.cjs fails if package.json, the README header, sw.js or
 // index.html fall out of step, and GitHub will not publish the site while that test fails.
 // =====================================================================
-var APP_VERSION = "6.8.0";
+var APP_VERSION = "6.9.0";

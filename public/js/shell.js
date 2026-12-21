@@ -352,6 +352,11 @@ function showGate(icon, title, text, actions) {
     showScreen("gate");
 }
 
+// v6.9: the sign-in wait shows real steps with a percentage (signed in, account, opening).
+function loadStep(pct, label) {
+    const a = $("loading-pct"), b = $("loading-step"), c = $("loading-fill");
+    if (a) a.textContent = pct + "%"; if (b) b.textContent = label; if (c) c.style.width = pct + "%";
+}
 function onProfile(p) {
     profile = p;
     if (!p) return showGate("⚠️", "No profile found", "Sign out and sign in again. If this keeps happening, contact your Admin.");
@@ -1021,8 +1026,16 @@ function boot() {
         authUser = user;
         if (!user) { currentView = "today"; history.replaceState(null, "", location.pathname + location.search); showScreen("login"); return; }
         showScreen("loading");
-        try { await store.ensureProfile(user); } catch (err) { console.error(err); }
-        profileUnsub = store.watchDoc("users", user.uid, onProfile, err => {
+        loadStep(15, "Signed in");
+        // v6.9: the profile is listened to straight away (the old extra "does it exist" read, and its wait, are gone).
+        // Only when the very first answer says there is none is one created, which the same listener then picks up.
+        let profileMade = false;
+        profileUnsub = store.watchDoc("users", user.uid, p => {
+            if (!p && !profileMade) { profileMade = true; loadStep(40, "Setting up your account"); store.ensureProfile(user).catch(err => console.error(err)); return; }
+            loadStep(70, "Opening the app");
+            onProfile(p);
+            loadStep(100, "Ready");
+        }, err => {
             console.error(err);
             showGate("⚠️", "Couldn't load your profile", "Check your connection, or ask an Admin whether your account exists.");
         });

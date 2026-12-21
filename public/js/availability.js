@@ -38,7 +38,6 @@ const fmtWindow = w => { if (!w) return "All day"; const [a, b] = w.split("-"); 
 
 const canBook = () => can("avail", "book");
 const canSeeAll = () => can("avail", "viewAll") || canBook();
-const crewRoles = () => (window.APP_CONFIG && window.APP_CONFIG.crewRoles) || [];
 const monthsAhead = () => (window.APP_CONFIG && window.APP_CONFIG.availMonthsAhead) || 6;
 
 // The shows script's reply can say some booking emails were not sent. quotaOut counts those it held back
@@ -318,7 +317,7 @@ function teamHtml() {
         return `<th class="av-dh ${sun ? "sun" : ""} ${availDay === day ? "on" : ""}" data-av-dayfilter="${day}" title="Show who is available on ${esc(fmtDay(m, day))}">
             <span>${+day}</span><small>${"SMTWTFS"[d.getDay()]}</small></th>`;
     }).join("");
-    const roleCols = uniq([...crewRoles(), ...Object.values(crewRoleMap).flat()]);
+    const roleCols = crewRoleChoices();
     const body = rows.map(r => `<tr>
         <th class="av-person"><span class="u-name">${esc(r.name || "—")}</span><span class="u-sub mono">${esc(r.casualId || "")}</span></th>
         ${roleCols.map(role => `<td class="av-role ${r.roles.includes(role) ? "on" : ""} ${canBook() ? "tickable" : ""}" ${canBook() ? `data-av-crole="${esc(r.uid)}" data-role="${esc(role)}" tabindex="0"` : ""}
@@ -326,7 +325,7 @@ function teamHtml() {
         ${days.map(day => {
             const st = dayState(r.doc, day), wd = !st && r.doc && (r.doc.withdrawn || []).includes(day);
             const js = ["S", "C"].includes(st) ? jobsOfPerson(r.uid, jobDate(m, day)) : [];
-            const label = wd ? "!" : js.length ? js.map(j => j.title.replace(/[^A-Za-z0-9]/g, "").slice(0, 2).toUpperCase()).join("").slice(0, 3) : st === "S" || st === "C" ? "?" : "";
+            const label = wd ? "!" : ""; // v6.9: colours only, no show letters
             const tw = st ? dayTimes(r.doc, day) : "";
             const tip = wd ? "withdrew from a soft booking" : `${AV_STATE[st]}${tw ? " " + fmtWindow(tw) : ""}${js.length ? " · " + js.map(j => `${j.title} ${fmtRange(j)} as ${crewRoleOf(j, r.uid)}`).join(" + ") : ["S", "C"].includes(st) ? " · needs show details" : ""}`;
             return `<td class="av-gc st-${st || "N"} ${wd ? "wd" : ""} ${tw ? "part" : ""} ${canBook() ? "bookable" : ""}" ${canBook() ? `data-av-book="${esc(r.uid)}" data-day="${day}" tabindex="0"` : ""}
@@ -351,7 +350,7 @@ function teamHtml() {
         <tfoot><tr><th class="av-person"><span class="u-sub"><b>free</b> / booked</span></th>${roleCols.map(role => `<td class="av-count">${rows.filter(r => r.roles.includes(role)).length || ""}</td>`).join("")}${counts}</tr></tfoot></table>
     </div></div>
     ${remindPanelHtml()}
-    <p class="muted small">Cells show the first letters of the show; <b>?</b> = booked but no show attached yet. Role ticks (${roleCols.map(esc).join(" / ")}) are only seen by Admins / Co-Admins${canBook() ? "; click one to tick or untick it" : ""}. ${canBook() ? "Click a day cell to book someone onto a show or maintenance call. " : ""}${Roster.enabled() ? "Bookings also update the Shows Google Sheet." : store.mode === "cloud" ? "Shows Google Sheet not connected (set showsWebAppUrl in config.js)." : "Demo: the Shows Google Sheet isn't connected."}</p>`;
+    <p class="muted small">Colours show each person\'s state (free, soft-booked, confirmed); <b>!</b> = withdrew from a soft booking. Role ticks (${roleCols.map(esc).join(" / ")}) are only seen by Admins / Co-Admins${canBook() ? "; click one to tick or untick it" : ""}. ${canBook() ? "Click a day cell to book someone onto a show or maintenance call. " : ""}${Roster.enabled() ? "Bookings also update the Shows Google Sheet." : store.mode === "cloud" ? "Shows Google Sheet not connected (set showsWebAppUrl in config.js)." : "Demo: the Shows Google Sheet isn't connected."}</p>`;
 }
 
 function availSettingsHtml() {
@@ -367,7 +366,7 @@ function availSettingsHtml() {
 async function toggleCrewRole(uid, role) {
     if (!canBook()) return;
     const cur = crewRoleMap[uid] || [];
-    const order = uniq([...crewRoles(), ...Object.values(crewRoleMap).flat()]);
+    const order = crewRoleChoices();
     const next = (cur.includes(role) ? cur.filter(r => r !== role) : [...cur, role]).sort((a, b) => order.indexOf(a) - order.indexOf(b));
     const person = rosterPeople().find(r => r.uid === uid);
     const name = person ? person.name : uid;

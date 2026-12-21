@@ -107,6 +107,20 @@ function manpowerFill(j) {
         return { role, have: have.length, soft: have.filter(c => crewStatus(j, c.uid) === "S").length, need };
     });
 }
+// v6.9: one break per show, in hours (0 = none). Shown as "1200 - 1500 (1H)" in the Shows Sheet.
+const BREAK_OPTIONS = [0, 0.5, 1, 1.5, 2];
+const fmtBreak = h => h > 0 ? "(" + (+h) + "H)" : "";
+const breakSelectHtml = (id, cur) => `<div class="field"><label for="${id}">Break</label><select id="${id}">${BREAK_OPTIONS.map(h => `<option value="${h}" ${(+cur || 0) === h ? "selected" : ""}>${h ? h + " hour" + (h === 1 ? "" : "s") : "No break"}</option>`).join("")}</select></div>`;
+// v6.9: manpower is compulsory on every show and maintenance call: at least one role from the crew role list, with how many people (pax).
+function manpowerProblem(list) {
+    const rows = (list || []).filter(x => x.role);
+    if (!rows.length) return "Add the manpower needed: pick a role and how many people.";
+    const ok = crewRoleChoices().map(r => r.toUpperCase());
+    const bad = rows.find(x => !ok.includes(String(x.role).toUpperCase()));
+    if (bad) return `"${bad.role}" is not a crew role. Pick one from the list (roles are edited in Settings).`;
+    if (rows.some(x => !(+x.qty >= 1))) return "Every manpower role needs a number of people (1 or more).";
+    return "";
+}
 const fillChips = j => manpowerFill(j).map(f => `<span class="mp-chip ${f.need && f.have < f.need ? "short" : f.need && f.soft ? "soft" : f.need ? "ok" : ""}" title="${f.have} booked${f.soft ? ` (${f.soft} soft)` : ""}${f.need ? ` of ${f.need} needed` : ""}">${esc(f.role)} ${f.have}${f.need ? "/" + f.need : ""}</span>`).join("");
 
 // ---------- type-and-select sources ----------
@@ -126,7 +140,7 @@ Combo.register("jobTime", inp => {
     const list = uniq([...(typed && typed !== "23:59" ? [typed] : []), ...uniq([...grid, ...used]).sort()]);
     return list.map(t => ({ value: fmtTime(t), search: t }));
 });
-Combo.register("crewRole", () => uniq([...crewRoles(), ...rosterList("roles"), ...Object.values(crewRoleMap).flat()]));
+Combo.register("crewRole", () => (settings.app && Array.isArray(settings.app.crewRoleList)) ? crewRoles() : uniq([...crewRoleChoices(), ...rosterList("roles")]));
 
 function listAddOps(add) {
     const cur = settings.rosterLists || {};
@@ -183,8 +197,9 @@ function openDayModal(row, day) {
                     <div class="field span2"><label for="dm-title" id="dm-title-l">Show name</label><input type="text" id="dm-title" autocomplete="off"></div>
                     <div class="field"><label for="dm-start">Start</label><input type="text" id="dm-start" data-combo="jobTime" placeholder="e.g. 1400" autocomplete="off"></div>
                     <div class="field"><label for="dm-end">End</label><input type="text" id="dm-end" data-combo="jobTime" placeholder="e.g. 1700" autocomplete="off"></div>
+                    ${breakSelectHtml("dm-break", 0)}
                     ${venuePickerHtml("dm-venue", "Venue")}
-                    <div class="field span2"><label>Manpower needed <span class="muted small">(optional)</span></label>
+                    <div class="field span2"><label>Manpower needed *</label>
                         <div id="dm-mp"></div><button type="button" class="link-btn" id="dm-mp-add">+ Add role</button></div>
                     <div class="field span2"><label for="dm-notes">Notes <span class="muted small">(optional)</span></label><input type="text" id="dm-notes" maxlength="200"></div>
                 </div>
@@ -215,7 +230,7 @@ function openDayModal(row, day) {
             function fill(j) {
                 $r("#dm-title").value = j ? j.title : ""; $r("#dm-start").value = j ? fmtTime(j.start) : ""; $r("#dm-end").value = j ? fmtTime(j.end) : "";
                 $r("#dm-notes").value = j ? j.notes || "" : "";
-                manpower = j ? (j.manpower || []).map(x => ({ ...x })) : [];
+                manpower = j ? (j.manpower || []).map(x => ({ ...x })) : [{ role: "", qty: 1 }];
                 fields.forEach(s => { $r(s).disabled = !!j; });
                 vpD.set(j ? jobVenueList(j) : []);
                 $r("#dm-mp-add").classList.toggle("hidden", !!j);
@@ -270,7 +285,7 @@ function openDayModal(row, day) {
                 if (same) { pickedJob = same; fill(same); return paintKind(); }
                 const past = allKnownJobs().filter(j => j.kind === "show" && lc(j.title) === lc(e.target.value)).sort((a, b) => b.date.localeCompare(a.date))[0];
                 if (past) {
-                    if (!$r("#dm-start").value) $r("#dm-start").value = fmtTime(past.start);
+                    if (!$r("#dm-start").value) $r("#dm-start").value = fmtTime(past.start); if (past.breakH && $r("#dm-break")) $r("#dm-break").value = String(+past.breakH);
                     if (!$r("#dm-end").value) $r("#dm-end").value = fmtTime(past.end);
                     if (!vpD.get().length) vpD.set(jobVenueList(past));
                     if (!manpower.length) { manpower = (past.manpower || []).map(x => ({ ...x })); $r("#dm-mp").innerHTML = mpHtml(); }
@@ -293,8 +308,9 @@ function openDayModal(row, day) {
                         if (end === null || !end) return err("End time: e.g. 1700 (0000 = midnight).");
                         const venues = vpD.get(), venue = fmtVenues(venues);
                         if (kind === "show" && !venue) return err("Choose the venue.");
+                        const mpErr = manpowerProblem(manpower); if (mpErr) return err(mpErr);
                         const mp = manpower.filter(x => x.role).map(x => ({ role: x.role.toUpperCase(), qty: x.qty }));
-                        draft = { fresh: { kind, title, start, end, venue, venues, notes: $r("#dm-notes").value.trim(), manpower: mp }, role };
+                        draft = { fresh: { kind, title, start, end, venue, venues, notes: $r("#dm-notes").value.trim(), manpower: mp, breakH: +$r("#dm-break").value || 0 }, role };
                     }
                     // K5: "already on a show" is only known once this month's shows have loaded here.
                     if (kind === "show" && !monthJobsReady(m)) return err("Still loading that month's shows. Try again in a moment.");
@@ -420,7 +436,7 @@ async function removeFromJob(j, uid, name) {
 function openJobEditor(j, preset) {
     const isNew = !j;
     const kind0 = j ? j.kind : (preset && preset.kind) || "show";
-    let manpower = j ? (j.manpower || []).map(x => ({ ...x })) : [];
+    let manpower = j ? (j.manpower || []).map(x => ({ ...x })) : [{ role: "", qty: 1 }];
     let crew = j ? (j.crew || []).map(c => ({ ...c })) : [];
     const mpHtml = () => manpower.map((x, i) => `<div class="mp-row">
         <input type="text" data-combo="crewRole" value="${esc(x.role)}" data-mp-role="${i}" placeholder="Role" aria-label="Role">
@@ -439,8 +455,9 @@ function openJobEditor(j, preset) {
                 <div class="field"><label for="je-date">Date *</label><input type="date" id="je-date" value="${esc(j ? j.date : (preset && preset.date) || today())}"></div>
                 <div class="field"><label for="je-start">Start *</label><input type="text" id="je-start" data-combo="jobTime" value="${esc(j ? fmtTime(j.start) : "")}" placeholder="e.g. 1400" autocomplete="off"></div>
                 <div class="field"><label for="je-end">End *</label><input type="text" id="je-end" data-combo="jobTime" value="${esc(j ? fmtTime(j.end) : "")}" placeholder="e.g. 1700" autocomplete="off"></div>
+                ${breakSelectHtml("je-break", j ? j.breakH : 0)}
                 ${venuePickerHtml("je-venue", "Venue", kind0 === "show")}
-                <div class="field span2"><label>Manpower needed <span class="muted small">(optional)</span></label><div id="je-mp">${mpHtml()}</div><button type="button" class="link-btn" id="je-mp-add">+ Add role</button></div>
+                <div class="field span2"><label>Manpower needed *</label><div id="je-mp">${mpHtml()}</div><button type="button" class="link-btn" id="je-mp-add">+ Add role</button></div>
                 <div class="field span2"><label for="je-notes">Notes</label><input type="text" id="je-notes" maxlength="200" value="${esc(j ? j.notes || "" : "")}"></div>
             </div>
             ${isNew ? "" : `<div><h4 class="dm-h">Booked (${crew.length})</h4><div id="je-crew">${crewHtml()}</div></div>`}
@@ -483,7 +500,7 @@ function openJobEditor(j, preset) {
                 if (e.target.id !== "je-title") return;
                 const past = latestJobNamed(kind, e.target.value);
                 if (!past) return;
-                $r("#je-start").value = fmtTime(past.start); $r("#je-end").value = fmtTime(past.end);
+                $r("#je-start").value = fmtTime(past.start); $r("#je-end").value = fmtTime(past.end); if ($r("#je-break")) $r("#je-break").value = String(+past.breakH || 0);
                 if (past.venue) vpE.set(jobVenueList(past));
                 $r("#je-notes").value = past.notes || "";
                 manpower = (past.manpower || []).map(x => ({ ...x })); $r("#je-mp").innerHTML = mpHtml();
@@ -499,8 +516,9 @@ function openJobEditor(j, preset) {
                 if (!end) return err("End time: e.g. 1700 (0000 = midnight).");
                 if (kind === "show" && !venue) return err("Choose the venue.");
                 if (crew.some(c => !c.role)) return err("Every booked person needs a role.");
+                { const mpErr = manpowerProblem(manpower); if (mpErr) return err(mpErr); }
                 if (!isNew && date !== j.date) return err("To move a show to another date, create it on the new date and book people there.");
-                const data = { title, start, end, venue, venues, notes: $r("#je-notes").value.trim(), manpower: manpower.filter(x => x.role).map(x => ({ role: x.role, qty: x.qty })),
+                const data = { title, start, end, venue, venues, breakH: +$r("#je-break").value || 0, notes: $r("#je-notes").value.trim(), manpower: manpower.filter(x => x.role).map(x => ({ role: x.role, qty: x.qty })),
                     updatedBy: myEmail(), updatedAt: nowIso() };
                 const ops = [];
                 if (isNew) ops.push({ op: "set", col: "jobs", id: store.newId("jobs"), data: { ...data, kind, date, month: date.slice(0, 7), crew: [], crewUids: [], createdBy: myEmail(), createdAt: nowIso() } });
@@ -613,7 +631,7 @@ function openRepeatJob(j) {
                 const clash = new Set(existing.filter(x => x.kind === j.kind && lc(x.title) === lc(j.title)).map(x => x.date));
                 const todo = ds.filter(d => !clash.has(d));
                 if (!todo.length) return err(`Every one of those dates already has ${j.title}.`);
-                const base = { kind: j.kind, title: j.title, start: j.start, end: j.end, venue: j.venue || "", venues: jobVenueList(j), notes: j.notes || "", manpower: (j.manpower || []).map(x => ({ role: x.role, qty: x.qty })) };
+                const base = { kind: j.kind, title: j.title, start: j.start, end: j.end, venue: j.venue || "", venues: jobVenueList(j), notes: j.notes || "", breakH: +j.breakH || 0, manpower: (j.manpower || []).map(x => ({ role: x.role, qty: x.qty })) };
                 const ops = todo.map(d => ({ op: "set", col: "jobs", id: store.newId("jobs"), data: { ...base, date: d, month: d.slice(0, 7), crew: [], crewUids: [],
                     createdBy: myEmail(), createdAt: nowIso(), updatedBy: myEmail(), updatedAt: nowIso() } }));
                 ops.push(makeLog(j.kind === "show" ? "Show repeated" : "Maintenance call repeated", { label: j.title }, [], `${plural(todo.length, "copy")}: ${todo.join(", ")}`));

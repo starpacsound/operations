@@ -112,7 +112,6 @@ function openEventModal(j) {
             ${j.notes ? `<p class="muted">${esc(j.notes)}</p>` : ""}
             <div><h4 class="dm-h">Crew (${crew.length})</h4>
                 ${crew.length ? `<ul class="ev-crew">${crew.map(c => `<li><b>${esc(c.name)}</b> <span class="role-pill">${esc(c.role)}</span>${canSeeAll() ? ` <span class="chip cs-${crewStatus(j, c.uid)}">${CREW_STATUS[crewStatus(j, c.uid)]}</span>` : c.uid === authUser.uid ? ` <span class="muted small">(you)</span>` : ""}</li>`).join("")}</ul>` : `<p class="muted small">Nobody booked yet.</p>`}</div>
-            ${j.venue ? `<a class="link-btn" href="${mapsUrl(j.venue)}" target="_blank" rel="noopener">📍 Open ${esc(j.venue)} in Google Maps</a>` : ""}
             ${gearSummaryHtml(j)}
             <div class="form-actions">
                 ${canBook() ? `<button type="button" class="btn" data-ev-edit="${esc(j.id)}">Edit details</button>` : ""}

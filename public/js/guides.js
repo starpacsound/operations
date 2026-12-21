@@ -534,7 +534,7 @@ function gdVisEditor(kind, id) {
     const isSec = kind === "s";
     const obj = isSec ? l.sections.find(x => x.id === id) : gdAllGuides(l).find(x => x.id === id);
     if (!obj) return;
-    const roles = (window.APP_CONFIG && window.APP_CONFIG.crewRoles) || ["SE", "ST", "CRS", "NEW"];
+    const roles = crewRoleChoices();
     const cur = obj.vis || null, mode = cur ? cur.mode : "";
     const hasParent = isSec ? !!obj.parent : true;
     const people = gdPeople();

@@ -520,6 +520,7 @@ function renderBranding() {
             <div class="preview-login">${mark("lg")}<b>${esc(brandDraft.appName || "Untitled")}</b><span class="muted small">Gear, Shows &amp; Crew</span></div>
         </div></div>
         ${idlePanelHtml()}
+        ${crewRolesPanelHtml()}
         ${venuesPanelHtml()}
         ${conditionsPanelHtml()}
         ${bundlesPanelHtml()}
@@ -527,6 +528,7 @@ function renderBranding() {
         ${appVersionHtml()}`;
     bindVenuesPanel();
     bindConditionsPanel();
+    bindCrewRolesPanel();
     $("br-idle").addEventListener("change", async e => {
         const m = +e.target.value;
         try {
@@ -640,6 +642,34 @@ function idlePanelHtml() {
         <div class="field"><label for="br-idle">Sign out after</label>
             <select id="br-idle">${IDLE_OPTIONS.map(m => `<option value="${m}" ${m === cur ? "selected" : ""}>${m ? m + " minutes idle" : "Never (off)"}</option>`).join("")}</select></div>
     </div>`;
+}
+// v6.9: the crew roles (SE, ST ...) are an Admin-edited list in settings/app.crewRoleList; saved only when Save is pressed.
+function crewRolesPanelHtml() {
+    return `<h2 class="section-title">Crew roles</h2>
+    <div class="panel form-stack">
+        <p class="muted small">The roles you tick under Availability &gt; Team, pick when booking, and set per Guide. One role per line, for example SE. Removing a role hides it from these lists; shows already booked keep the role they were saved with.</p>
+        <div class="field"><label for="cr-list">Roles (one per line)</label><textarea id="cr-list" rows="6" maxlength="400" spellcheck="false">${esc(crewRoles().join("\n"))}</textarea></div>
+        <p id="cr-error" class="error-msg hidden"></p>
+        <div class="form-actions"><button type="button" class="btn btn-primary" id="cr-save">Save roles</button></div>
+    </div>`;
+}
+function bindCrewRolesPanel() {
+    $("cr-save").addEventListener("click", async () => {
+        const raw = $("cr-list").value.split("\n").map(x => x.trim().replace(/\s+/g, " ")).filter(Boolean);
+        const list = uniq(raw);
+        const bad = $("cr-error"), fail = m => { bad.textContent = m; bad.classList.remove("hidden"); };
+        bad.classList.add("hidden");
+        if (list.some(x => x.length > 12)) return fail("Keep each role to 12 characters or fewer.");
+        if (list.length > 20) return fail("20 roles at most.");
+        if (list.join("|") === crewRoles().join("|")) return toast("Nothing changed");
+        try {
+            await commitOps([
+                { op: "merge", col: "settings", id: "app", data: { crewRoleList: list, updatedBy: myEmail(), updatedAt: nowIso() } },
+                makeLog("Crew roles list changed", null, [{ field: "crewRoleList", from: crewRoles().join(" "), to: list.join(" ") }], "")
+            ]);
+            toast("Crew roles saved");
+        } catch (er) { toast(friendlyError(er), "err"); }
+    });
 }
 function venuesPanelHtml() {
     const list = savedVenues();

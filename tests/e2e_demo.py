@@ -558,7 +558,7 @@ with sync_playwright() as p:
           and g["manpower"] == [{"role": "ST", "qty": 2}, {"role": "CRS", "qty": 1}])
     check("person booked on it with their role + confirmed", g and g["crew"][0]["uid"] == "u-member" and g["crew"][0]["role"] == "ST" and bday in rec("u-member")["conf"])
     check("new show name remembered for type-and-select", "Gala Dinner" in ev(page, "settings.rosterLists.titles"))
-    check("grid cell shows the show", page.locator(f".av-gc[data-av-book='u-member'][data-day='{bday}']").inner_text().strip() == "GA")
+    check("grid cell is colour only (no show letters)", page.locator(f".av-gc[data-av-book='u-member'][data-day='{bday}']").inner_text().strip() == "")   # v6.9: colours only, no letters
     # 2) book Priya onto the same show by picking it
     page.locator(f".av-gc[data-av-book='u-crew'][data-day='{bday}']").click(); page.wait_for_selector("#dm-form")
     check("shows already on that date are offered", page.locator("#dm-sameday [data-dm-pick]", has_text="Gala Dinner").count() == 1)
@@ -574,7 +574,7 @@ with sync_playwright() as p:
     page.locator(f".av-gc[data-av-book='u-member'][data-day='{bday}']").click(); page.wait_for_selector("#dm-form")
     check("only one show per person per day", page.locator("[data-dm-kind='show']").is_disabled() and page.is_visible("#dm-one-show"))
     check("their current show is listed", page.locator(".job-card", has_text="Gala Dinner").count() == 1)
-    page.fill("#dm-title", "Maintenance call"); page.fill("#dm-start", "10am"); page.fill("#dm-end", "12pm"); page.fill("#dm-role", "ST")
+    page.fill("#dm-title", "Maintenance call"); page.fill("#dm-start", "10am"); page.fill("#dm-end", "12pm"); page.fill("#dm-role", "ST"); page.fill("[data-mp-role='0']", "ST")
     page.click("#dm-form button[type=submit]"); page.wait_for_timeout(200)
     check("maintenance call added on the same day", ev(page, f"jobsOfPerson('u-member', '{bdate}').map(j => j.kind).sort().join()") == "maint,show")
     # 4) compiled list
@@ -1046,7 +1046,7 @@ with sync_playwright() as p:
           and "CREW" in navtxt.upper() and not any(x in navtxt.upper() for x in ["MAINTENANCE", "EVENTS", "\nAVAILABILITY", "\nCALENDAR"]))
     check("v5.3: tagline + tab title", page.locator(".sidebar .brand-sub").inner_text() == "Gear, Shows & Crew" and "Gear, Shows & Crew" in page.title())
     check("v5.3: next show card shows the next booking", page.locator(".today-show").inner_text() == "Jazz Night"
-          and "The%20Arc" in (page.locator(".today-card a[href*='google.com/maps']").first.get_attribute("href") or "")
+          and page.locator(".today-card a[href*='google.com/maps']").count() == 0   # v6.9: no Maps link
           and "Marcus" in page.locator(".today-crew").inner_text())
     check("v5.3: install how-to is offered", page.locator("#today-install").count() == 1)
     page.click("[data-today-gear='job-2']"); page.wait_for_selector("#sh-form")
@@ -1215,7 +1215,7 @@ with sync_playwright() as p:
     check("v5.4: picking a past show fills its times, venue and manpower", "LT1" in page.inner_text("#je-venue-chips") and page.input_value("#je-start") != ""
           and page.locator("#je-mp [data-mp-role]").count() == 3)
     page.fill("#je-date", (datetime.date.today() + datetime.timedelta(days=21)).isoformat()); page.fill("#je-start", "0900"); page.fill("#je-notes", "Changed note")
-    page.click("#je-venue-chips [data-vp-rm='0']"); page.fill("#je-venue", "Studio 4"); page.press("#je-venue", "Tab"); page.fill("#je-title", "Welcome Concert 2026 (Day 2)")
+    page.click("#je-venue-chips [data-vp-rm='0']"); page.fill("#je-venue", "Studio 4"); page.press("#je-venue", "Tab"); page.fill("#je-title", "Welcome Concert 2026 (Day 2)"); page.fill("[data-mp-role='0']", "SE")
     check("v5.4: everything recalled can be changed", "Studio 4" in page.inner_text("#je-venue-chips") and "LT1" not in page.inner_text("#je-venue-chips")
           and page.input_value("#je-notes") == "Changed note" and page.locator("#je-mp [data-mp-role]").first.is_enabled())
     page.click("#dyn-modal [data-close]"); page.wait_for_timeout(100)
@@ -1224,7 +1224,7 @@ with sync_playwright() as p:
           == "Studio 1, 2, 5|Studio 1-3|Studio 1-3, 5|Studio 1, 2, Gallery 3|Main Hall, Studio 1")
     check("v5.4: combined venue keeps the first studio's colour", ev(page, "venueColor('Studio 1-3, 5') === venueColor('Studio 1') && venueColor('Studio 1, 2, 5') === venueColor('Studio 1')"))
     ev(page, f"openJobEditor(null, {{ kind: 'show', date: '{(datetime.date.today() + datetime.timedelta(days=22)).isoformat()}' }})"); page.wait_for_selector("#je-form")
-    page.fill("#je-title", "Studio Workshop"); page.fill("#je-start", "1000"); page.fill("#je-end", "1200")
+    page.fill("#je-title", "Studio Workshop"); page.fill("#je-start", "1000"); page.fill("#je-end", "1200"); page.fill("[data-mp-role='0']", "SE")
     for v in ["Studio 1", "Studio 2", "Studio 5"]:
         page.fill("#je-venue", v); page.press("#je-venue", "Tab"); page.wait_for_timeout(60)
     check("v5.4: three venue chips and the combined text", page.locator("#je-venue-chips .cat-box").count() == 3 and "Studio 1, 2, 5" in page.inner_text("#je-venue-chips"))
@@ -2000,7 +2000,7 @@ with sync_playwright() as p:
           and ev(pg, f"store.getDoc('avail', 'u-crew_{fm}').then(a => !a.soft.includes('17'))"))
     if pg.is_visible("#dm-form"): ev(pg, "closeDynModal()")
     # K2: a role change in the show editor after the show was deleted is refused too
-    ev(pg, "store.commitPlain([{ op: 'set', col: 'jobs', id: 'v65-4', data: { kind: 'maint', title: 'V65 Call', date: '" + fm + "-16', month: '" + fm + "', start: '10:00', end: '12:00', venue: '', venues: [], notes: '', manpower: [], crew: [{ uid: 'u-crew', name: 'Priya', casualId: '', role: 'CRS' }], crewUids: ['u-crew'] } }])")
+    ev(pg, "store.commitPlain([{ op: 'set', col: 'jobs', id: 'v65-4', data: { kind: 'maint', title: 'V65 Call', date: '" + fm + "-16', month: '" + fm + "', start: '10:00', end: '12:00', venue: '', venues: [], notes: '', manpower: [{ role: 'SE', qty: 1 }], crew: [{ uid: 'u-crew', name: 'Priya', casualId: '', role: 'CRS' }], crewUids: ['u-crew'] } }])")
     pg.wait_for_timeout(200)
     ev(pg, "openJobEditor(monthJobs.find(j => j.id === 'v65-4'))"); pg.wait_for_selector("#je-form")
     ev(pg, "store.commitPlain([{ op: 'delete', col: 'jobs', id: 'v65-4' }])"); pg.wait_for_timeout(200)
@@ -2010,7 +2010,7 @@ with sync_playwright() as p:
     ev(pg, "closeDynModal()"); pg.wait_for_timeout(100)
     # K5: Marcus is booked onto a new show on the 18th while another booker books him for that day: the second is refused
     ev(pg, "openDayModal(rosterPeople().find(r => r.uid === 'u-member'), '18')"); pg.wait_for_selector("#dm-form")
-    pg.fill("#dm-title", "V65 Late"); pg.fill("#dm-start", "1900"); pg.fill("#dm-end", "2200")
+    pg.fill("#dm-title", "V65 Late"); pg.fill("#dm-start", "1900"); pg.fill("#dm-end", "2200"); pg.fill("[data-mp-role='0']", "SE")
     combo_pick(pg, "#dm-venue", "lt2", "LT2"); pg.fill("#dm-role", "ST")
     ev(pg, f"store.getDoc('avail', 'u-member_{fm}').then(a => store.commitPlain([{{ op: 'update', col: 'avail', id: 'u-member_{fm}', data: {{ soft: [...a.soft, '18'] }} }}]))")
     pg.wait_for_timeout(150)
@@ -2039,7 +2039,7 @@ with sync_playwright() as p:
     pg.click("[data-av-tab=team]"); pg.wait_for_timeout(100)
     ev(pg, f"availMonth = '{fm2}'; renderAvailability()"); pg.wait_for_timeout(200)
     ev(pg, "openDayModal(rosterPeople().find(r => r.uid === 'u-member'), '20')"); pg.wait_for_selector("#dm-form")
-    pg.fill("#dm-title", "V65 Early"); pg.fill("#dm-start", "1000"); pg.fill("#dm-end", "1200")
+    pg.fill("#dm-title", "V65 Early"); pg.fill("#dm-start", "1000"); pg.fill("#dm-end", "1200"); pg.fill("[data-mp-role='0']", "SE")
     combo_pick(pg, "#dm-venue", "lt2", "LT2"); pg.fill("#dm-role", "ST")
     pg.click("#dm-form button[type=submit]"); pg.wait_for_timeout(250)
     check("v6.5 K5: booking onto a show before that month's shows have loaded waits", "Still loading that month's shows" in ev(pg, "(document.getElementById('dm-error') || {}).textContent || ''")

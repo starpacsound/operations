@@ -177,7 +177,7 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
       if (j.start) lines.push([hhmm(j.start) + ' - ' + hhmm(j.end), vc.color, '#000000', false]);
     } else {
       lines.push([j.title, vc.color, '#000000', true]);
-      lines.push([hhmm(j.start) + ' - ' + hhmm(j.end) + (j.notes && /^\(?\d+(\.\d+)?h\)?$/i.test(j.notes) ? ' (' + j.notes.replace(/[()]/g, '') + ')' : ''), vc.color, '#000000', false]);
+      lines.push([hhmm(j.start) + ' - ' + hhmm(j.end) + (+j.breakH > 0 ? ' (' + (+j.breakH) + 'H)' : (j.notes && /^\(?\d+(\.\d+)?h\)?$/i.test(j.notes) ? ' (' + j.notes.replace(/[()]/g, '').toUpperCase() + ')' : '')), vc.color, '#000000', false]);
       if ((j.manpower || []).length) lines.push([j.manpower.map(function (x) { return x.qty + x.role; }).join(', '), vc.color, '#000000', false]);
     }
     // "Name ROLE" - cyan when confirmed, yellow when soft booked.
