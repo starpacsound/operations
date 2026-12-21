@@ -2,6 +2,50 @@
 // Shell: sign-in flow, routing, live data subscriptions, branding, badges, boot.
 // Loaded last, after every module has defined its render functions.
 // =====================================================================
+
+// =====================================================================
+// v6.8 (H11c, Y4): START-UP THAT FAILS. Right after an upload a file can be missing or still the old one. If start-up
+// fails (one of the app's files is missing, or an error from the app's own files before a usable screen is up), say
+// "The app is updating" with a Reload button instead of "Loading" for ever. Set up first, so an error further down this
+// file is caught too. Once the sign-in screen is up, errors are left as they are (a stray error must not hide it); a
+// sign-in that has never drawn a page watches again, so a mix-up that only shows after signing in is still caught. A lost
+// connection is not a mix-up. It never reloads by itself.
+// =====================================================================
+const StartWatch = (() => {
+    let started = false, everStarted = false, shown = false;
+    const ours = s => !!s && String(s).indexOf(location.origin) >= 0 && /\/(js|vendor)\//.test(String(s));
+    const bad = e => !!e && (e instanceof ReferenceError || e instanceof TypeError || e instanceof SyntaxError)
+        && !/failed to fetch|load failed|networkerror|network/i.test(String(e.message || ""));
+    function show() {
+        if (started || shown) return;
+        const el = document.getElementById("loading-screen");
+        if (!el) return;
+        shown = true;
+        ["login", "gate", "pwchange", "app"].forEach(n => { const x = document.getElementById(n + "-screen"); if (x) x.classList.add("hidden"); });
+        el.classList.remove("hidden");
+        el.innerHTML = `<div class="auth-card gate-card" id="update-card"><h2>The app is updating</h2><p class="muted">A new version was just uploaded. Reload to finish.</p>
+            <button type="button" class="btn btn-primary btn-block" id="update-reload">Reload</button></div>`;
+        document.getElementById("update-reload").addEventListener("click", () => location.reload());
+    }
+    window.addEventListener("error", e => { if (bad(e.error) && (ours(e.filename) || ours(e.error.stack))) show(); });
+    window.addEventListener("unhandledrejection", e => { if (bad(e.reason) && ours(e.reason.stack)) show(); });
+    // One long-standing name from each of the app's files (not the PDF tools or config): one missing = that file did not load.
+    const NEEDED = { "version.js": () => typeof APP_VERSION, "perms.js": () => typeof effectivePerm, "bundles.js": () => typeof Bundles,
+        "people.js": () => typeof People, "store.js": () => typeof createStore, "backup.js": () => typeof Backup, "combo.js": () => typeof Combo,
+        "core.js": () => typeof can, "inventory.js": () => typeof renderCatalogue, "rack.js": () => typeof renderRack, "net.js": () => typeof renderIp,
+        "guides.js": () => typeof renderGuides, "sheetimport.js": () => typeof openSheetImport, "maintenance.js": () => typeof renderMaintenance,
+        "loans.js": () => typeof renderLoans, "shows.js": () => typeof renderShows, "availability.js": () => typeof renderAvailability,
+        "jobs.js": () => typeof jobDay, "events.js": () => typeof renderEvents, "today.js": () => typeof renderToday, "logs.js": () => typeof renderLogs,
+        "admin.js": () => typeof renderUsers };
+    const missing = () => Object.keys(NEEDED).filter(f => { try { return NEEDED[f]() === "undefined"; } catch (e) { return true; } });
+    if (missing().length) show();
+    return {
+        started(full) { started = true; if (full) everStarted = true; },     // a usable screen is up (full: a page was drawn)
+        starting() { if (!everStarted && !shown) started = false; },        // a sign-in on a tab that never drew a page
+        missing, show, shown: () => shown
+    };
+})();
+
 let dataUnsubs = [];
 let profileUnsub = null;
 let appRunning = false;
@@ -36,7 +80,11 @@ const firstView = () => Object.keys(VIEWS).find(v => !VIEWS[v].placeholder && ca
 // AUTH
 // =====================================================================
 function showScreen(name) {
+    if (StartWatch.shown()) return;     // v6.8 (H11c): the "app is updating" notice stays until Reload
     ["login", "gate", "pwchange", "loading", "app"].forEach(s => $(`${s}-screen`).classList.toggle("hidden", s !== name));
+    // v6.8 (H11c): a screen someone can use is up; the loading screen of a sign-in watches start-up again
+    if (["login", "gate", "pwchange"].includes(name)) StartWatch.started();
+    if (name === "loading") StartWatch.starting();
 }
 
 function setAuthTab(tab) {
@@ -120,7 +168,13 @@ async function handleForgot(e) {
     catch (err) { authMsg(friendlyError(err)); }
 }
 
-function doSignOut() { idleForget(); gdWipe(); store.signOut(); }
+// v6.6: a booking saved a moment ago may still be waiting to go to the Shows Sheet (with its email). It is sent before
+// signing out, waiting at most 2.5 s for the answer. What is still on its way then finishes by itself, and what could
+// not be sent stays in this person's copy on the device for their next sign-in here (Roster in availability.js).
+async function doSignOut() {
+    try { await Promise.race([Roster.flush(true), new Promise(r => setTimeout(r, 2500))]); } catch (e) { /* kept on the device */ }
+    idleForget(); gdWipe(); store.signOut();
+}
 
 // ---------- auto sign-out when idle (v5.4) ----------
 // Last activity sits in localStorage, so every open tab shares it (busy in one tab = active in all).
@@ -182,6 +236,9 @@ function teardown() {
     if (profileUnsub) { profileUnsub(); profileUnsub = null; }
     profile = null; inventory = []; tickets = []; loans = []; liveLoans = []; oldLoans = []; oldLoansAt = 0; shows = []; showsOld = []; showsOldAt = 0; availMine = []; reminders = []; askToastShown = false; availMonth = ""; availTab = "mine"; crewRoleMap = {}; myJobs = []; showOpen.clear(); stopAvailGrid(); stopMonthJobs(); settings.rosterLists = null; settings.availability = null; checks = {}; audits = []; discrepancies = []; logs = []; users = [];
     settings.roles = null; settings.venues = null; settings.conditions = null; netReset(); gdReset(); applyConditions(null); selectedRound = null;
+    auditsLive = []; resetRoundHistory();   // R3 (rack.js): the finished rounds loaded for History are this person's
+    Roster.reset();   // H4: the Shows Sheet queue in memory is this person's; their copy on the device waits for their next sign-in
+    unfinishedSaves.clear();   // B6 (v5.26 H4): the rest of a stopped save is this person's; it never carries over to the next sign-in
     Object.keys(viewScroll).forEach(k => delete viewScroll[k]);
     appRunning = false; permKey = ""; invLoaded = false; editMode = false; brandDraft = null;
     openDrawers.clear();
@@ -338,6 +395,8 @@ function startApp() {
     applyRoleVisibility();
     startData();
     gdBoot();
+    Roster.resume();  // R1: send any Shows Sheet redraw or booking email still waiting from this person's last visit
+    Backup.flush();   // v6.7: send what this person still has waiting from an earlier visit (their own list)
     store.commit([{ op: "update", col: "users", id: authUser.uid, data: { lastSeen: nowIso() } }]).catch(() => {});
     const want = (location.hash || "").replace("#", "");
     switchView(canOpenView(want) ? want : firstView(), true);
@@ -383,74 +442,242 @@ function startData() {
     const onErr = what => err => { console.error(what, err); toast(`Couldn't load ${what}: ${friendlyError(err)}`, "err"); };
     const sub = (col, q, cb, what) => dataUnsubs.push(store.watchCol(col, q, cb, onErr(what)));
     const uid = authUser.uid;
+    // R2: most lists below are only declared here (lazy), under the same conditions as before, so a list is never
+    // started for someone the rules refuse. Its listener starts the first time a page that shows it (VIEW_LISTS) or the
+    // menu badges need it, and then stays on until sign-out. A page waits with "Loading…" for its lists' first answer.
+    const lazy = (name, start) => { listStart[name] = start; };
+    // oldQ (R4): the query used before the list was bounded, kept as the fallback while its new index is missing.
+    const live = (name, col, q, cb, what, oldQ, onOld) => {
+        const done = listPart(name);
+        // H13: an empty answer from this device's own memory (offline, never loaded here) keeps "Loading…"; one with rows,
+        // a server answer or an error ends it.
+        dataUnsubs.push(watchBounded(col, q, oldQ, (rows, fromCache) => { cb(rows); if (!fromCache || rows.length) done(); }, err => { onErr(what)(err); done(); }, onOld));
+    };
+    const doc = (name, id, cb) => {
+        const done = listPart(name);
+        dataUnsubs.push(store.watchDoc("settings", id, d => { cb(d); done(); }, () => done()));
+    };
+    const people = (all, what) => () => {
+        const done = listPart("users");
+        dataUnsubs.push(People.watch(store, { all, pending: all && isAdmin() }, rows => { users = rows; dataChanged("users"); done(); }, err => { onErr(what)(err); done(); }));   // H12
+    };
 
     // Row-level visibility: restricted users only subscribe to their categories (the rules require it).
     const cats = pList("viewCats");
     // Inventory comes from the bundles + this browser's saved copy (bundles.js); restricted people only get their categories.
+    // It starts at once: pick lists, pop-ups and the backup read it from every page.
     Bundles.setTrusted(() => isAdmin());
     const projectKey = (window.APP_CONFIG && APP_CONFIG.firebase && APP_CONFIG.firebase.projectId) || "";
+    // H9: stock is a waited list too: pages that show it say "Loading…" until its first answer (or error), never an empty page.
+    const invDone = listPart("inventory");
     dataUnsubs.push(Bundles.watchInventory(store, { uid, cats: isAdmin() ? [] : cats, projectKey }, (rows, info) => {
         inventory = rows; invLoaded = true; invError = false; bundlesLegacy = !!(info && info.legacy);
+        if (!(info && info.fromCache && !rows.length)) invDone();   // H13, as for the lists below
         if (bundlesLegacy && isAdmin() && !bundleTipShown) { bundleTipShown = true; toast("Inventory bundles aren't built yet. Build them in Settings › Inventory bundles to keep reads low."); }
         if (store.mode === "cloud") setSync("ok");
         refreshDynamicDropdowns();
-        requestRender();
-    }, err => { invError = true; setSync("error"); onErr("inventory")(err); requestRender(true); }));
+        if (viewUses(currentView, "inventory")) requestRender();   // F1: pages that show no stock are left alone
+    }, err => { invError = true; invDone(); setSync("error"); onErr("inventory")(err); requestRender(true); }));
 
-    dataUnsubs.push(store.watchDoc("settings", "roles", d => { settings.roles = d; if (currentView === "users") renderUsers(); }, () => {}));
-    dataUnsubs.push(store.watchDoc("settings", "venues", d => { settings.venues = d; if (currentView === "branding") renderBranding(); }, () => {}));
+    lazy("settings.roles", () => doc("settings.roles", "roles", d => { settings.roles = d; if (currentView === "users") requestRender(); }));
+    lazy("settings.venues", () => doc("settings.venues", "venues", d => { settings.venues = d; if (currentView === "branding") requestRender(); }));
     // Asset conditions: built-ins + the Admins' own (1 read).
-    dataUnsubs.push(store.watchDoc("settings", "conditions", d => { settings.conditions = d; applyConditions(d); fillConditionSelects(); requestRender(); }, () => {}));
-    // Maintenance: people who only submit see their own tickets (the rules enforce this).
+    lazy("settings.conditions", () => doc("settings.conditions", "conditions", d => { settings.conditions = d; applyConditions(d); fillConditionSelects(); requestRender(); }));
+    // Maintenance: people who only submit see their own open tickets (the rules enforce this; R4: closed ones aren't fetched).
     const OPEN_STAGES = ["request", "confirmed", "repairing"];
     const allMaint = can("maintenance", "viewAll") || can("maintenance", "viewWork") || can("maintenance", "verify") || can("maintenance", "repair");
     if (tabOn("maintenance") || can("maintenance", "submit"))
-        sub("maintenance", allMaint ? { where: [["stage", "in", OPEN_STAGES]] } : { where: [["requestedByUid", "==", uid]] },
-            rows => { tickets = rows.filter(t => OPEN_STAGES.includes(t.stage)); dataChanged(); }, "maintenance");
+        lazy("tickets", () => live("tickets", "maintenance", allMaint ? { where: [["stage", "in", OPEN_STAGES]] } : { where: [["requestedByUid", "==", uid], ["stage", "in", OPEN_STAGES]] },
+            rows => { tickets = rows.filter(t => OPEN_STAGES.includes(t.stage)); dataChanged("tickets"); }, "maintenance", allMaint ? null : { where: [["requestedByUid", "==", uid]] }));
     if (tabOn("check")) {
-        // Rounds: open ones for everyone with the tab, finished ones (history) only with permission.
-        sub("audits", can("check", "history") ? {} : { where: [["status", "==", "open"]] }, rows => { audits = rows; syncTicks(); dataChanged(); }, "check rounds");
-        sub("discrepancies", can("check", "review") ? { where: [["status", "==", "pending"]] } : { where: [["byUid", "==", uid]] }, rows => { discrepancies = rows; dataChanged(); }, "discrepancy reports");
+        // Rounds: only open ones stay live (R3). Finished ones (history) load when the History tab opens (rack.js › loadRoundHistory).
+        sub("audits", { where: [["status", "==", "open"]] }, rows => { auditsLive = rows; keepJustFinished(rows); mergeAudits(); syncTicks(); dataChanged(); }, "check rounds");
+        // Reporters keep their own reports of the last 90 days live (R4): pending ones mark the asset, the newest show under "My reports".
+        lazy("discrepancies", () => can("check", "review")
+            ? live("discrepancies", "discrepancies", { where: [["status", "==", "pending"]] }, rows => { discrepancies = rows; dataChanged("discrepancies"); }, "discrepancy reports")
+            : live("discrepancies", "discrepancies", { where: [["byUid", "==", uid], ["at", ">=", addDays(-MY_REPORTS_DAYS)]] }, rows => { discrepancies = rows; dataChanged("discrepancies"); }, "discrepancy reports",
+                { where: [["byUid", "==", uid]] }));
     }
     const allLoans = can("loans", "manage") || can("loans", "viewAll");
-    // Loan managers: only open loans stay live. Finished ones (returned / rejected / cancelled) are fetched when asked for and
+    // Only open loans stay live. Finished ones (returned / rejected / cancelled) are fetched when asked for and
     // kept in this browser for 3 hours (loans.js › loadFinishedLoans); one that closes while the app is open is added on the spot.
-    if (allLoans) sub("loans", { where: [["status", "in", LOAN_OPEN_STATUSES]] }, rows => { liveLoans = rows; keepJustClosed(rows); mergeLoans(); }, "loans");
-    else if (tabOn("loans")) sub("loans", { where: [["requestedByUid", "==", uid]] }, rows => { loans = rows; dataChanged(); }, "loans");
+    // Borrowers work the same way since R4, for their own loans.
+    const liveLoan = rows => { liveLoans = rows; keepJustClosed(rows); mergeLoans(); };
+    prevLiveLoanIds = new Set();   // the last person's open loans on this device are not "just closed" for the next one
+    if (allLoans) lazy("loans", () => live("loans", "loans", { where: [["status", "in", LOAN_OPEN_STATUSES]] }, liveLoan, "loans"));
+    else if (tabOn("loans")) lazy("loans", () => live("loans", "loans", { where: [["requestedByUid", "==", uid], ["status", "in", LOAN_OPEN_STATUSES]] }, liveLoan, "loans",
+        { where: [["requestedByUid", "==", uid]] }));
     // Shows: own sign-outs (or all, for full-timers), plus the shared lists of jobs I'm booked on (last 60 days on).
     // Full-timers see the last 60 days plus anything still signed out; older lists load on request (shows.js › loadOlderShows, kept 3 hours).
     let showsOwn = [], showsCrew = [], showsOut = [];
-    mergeShows = () => { const m = new Map(); [...showsOwn, ...showsOut, ...showsCrew, ...showsOld].forEach(s => m.set(s.id, s)); shows = [...m.values()]; dataChanged(); };
-    if (can("shows", "viewAll")) {
-        sub("shows", { where: [["showDate", ">=", addDays(-SHOWS_LIVE_DAYS)]] }, rows => { showsOwn = rows; mergeShows(); }, "shows");
-        sub("shows", { where: [["status", "==", "out"]] }, rows => { showsOut = rows; mergeShows(); }, "shows signed out");
-    } else if (tabOn("shows")) sub("shows", { where: [["createdByUid", "==", uid]] }, rows => { showsOwn = rows; mergeShows(); }, "shows");
-    if (!can("shows", "viewAll")) sub("shows", { where: [["crewUids", "array-contains", uid], ["showDate", ">=", addDays(-60)]] }, rows => { showsCrew = rows; mergeShows(); }, "your shows' gear lists");
+    // H8: the live lists win over the older-shows copy (up to 3 hours old), like mergeLoans.
+    mergeShows = () => { const m = new Map(); [...showsOld, ...showsOwn, ...showsOut, ...showsCrew].forEach(s => m.set(s.id, s)); shows = [...m.values()]; dataChanged("shows"); };
+    lazy("shows", () => {
+        if (can("shows", "viewAll")) {
+            live("shows", "shows", { where: [["showDate", ">=", addDays(-SHOWS_LIVE_DAYS)]] }, rows => { showsOwn = rows; mergeShows(); }, "shows");
+            live("shows", "shows", { where: [["status", "==", "out"]] }, rows => { showsOut = rows; mergeShows(); }, "shows signed out");
+        } else if (tabOn("shows")) {
+            // R4: own sign-outs of the last 60 days, plus own ones still signed out (that one starts with the first answer, so
+            // while the index is missing the old query, which holds them all, runs alone); older ones load on request.
+            let outOn = false;
+            const outList = () => { if (outOn) return; outOn = true; live("shows", "shows", { where: [["createdByUid", "==", uid], ["status", "==", "out"]] }, rows => { showsOut = rows; mergeShows(); }, "shows signed out"); };
+            live("shows", "shows", { where: [["createdByUid", "==", uid], ["showDate", ">=", addDays(-SHOWS_LIVE_DAYS)]] }, rows => { outList(); showsOwn = rows; mergeShows(); }, "shows",
+                { where: [["createdByUid", "==", uid]] }, () => { outOn = true; });
+        }
+        if (!can("shows", "viewAll")) live("shows", "shows", { where: [["crewUids", "array-contains", uid], ["showDate", ">=", addDays(-60)]] }, rows => { showsCrew = rows; mergeShows(); }, "your shows' gear lists");
+    });
     if (tabOn("avail")) {
-        dataUnsubs.push(store.watchDoc("settings", "availability", d => { settings.availability = d; if (currentView === "availability") renderAvailability(); }, () => {}));
-        if (can("avail", "edit")) sub("avail", { where: [["uid", "==", uid]] }, rows => { availMine = rows; dataChanged(); maybeAskToast(); }, "your availability");
+        lazy("settings.availability", () => doc("settings.availability", "availability", d => { settings.availability = d; if (currentView === "availability") requestRender(); }));
+        if (can("avail", "edit")) lazy("availMine", () => live("availMine", "avail", { where: [["uid", "==", uid]] }, rows => { availMine = rows; availMineSeen = rows; dataChanged("availMine"); maybeAskToast(); }, "your availability"));
         // Availability reminders: bookers see all (to track who was reminded); members only their own.
-        if (canBook()) sub("reminders", { orderBy: ["at", "desc"], limit: 500 }, rows => { reminders = rows; dataChanged(); maybeAskToast(); }, "reminders");
-        else if (can("avail", "edit")) sub("reminders", { where: [["uids", "array-contains", uid]] }, rows => { reminders = rows; dataChanged(); maybeAskToast(); }, "reminders");
+        if (canBook()) lazy("reminders", () => live("reminders", "reminders", { orderBy: ["at", "desc"], limit: 500 }, rows => { reminders = rows; dataChanged("reminders"); maybeAskToast(); }, "reminders"));
+        // R4: members only need this month's and later ones (pendingAsks).
+        else if (can("avail", "edit")) lazy("reminders", () => live("reminders", "reminders", { where: [["uids", "array-contains", uid], ["month", ">=", thisMonth()]] }, rows => { reminders = rows; dataChanged("reminders"); maybeAskToast(); }, "reminders",
+            { where: [["uids", "array-contains", uid]] }));
         // Bookers who aren't Admin need the active people list to see who hasn't filled in yet.
-        if (canBook() && !isAdmin()) dataUnsubs.push(People.watch(store, { all: false }, rows => { users = rows; dataChanged(); }, onErr("people")));
+        if (canBook() && !isAdmin()) lazy("users", people(false, "people"));
     }
     // Shows / maintenance calls I'm booked on (with teammates): Availability, Calendar and the Today card.
-    sub("jobs", { where: [["crewUids", "array-contains", uid]] }, rows => { myJobs = rows; if (["availability", "events", "today"].includes(currentView)) requestRender(true); }, "your shows");
+    lazy("myJobs", () => live("myJobs", "jobs", { where: [["crewUids", "array-contains", uid]] }, rows => { myJobs = rows; if (["availability", "events", "today", "shows"].includes(currentView)) requestRender(true); }, "your shows"));
     // Crew role ticks: Admins / Co-Admins only (the rules refuse everyone else).
-    if (canBook()) dataUnsubs.push(store.watchDoc("settings", "rosterLists", d => { settings.rosterLists = d; }, () => {}));
+    if (canBook()) lazy("settings.rosterLists", () => doc("settings.rosterLists", "rosterLists", d => { settings.rosterLists = d; }));
     if (canSeeAll()) {
         // All crew role ticks are one record (1 read per open, 1 per change).
-        dataUnsubs.push(store.watchDoc("crewRoles", "all", d => { crewRoleMap = (d && d.roles) || {}; if (["availability", "users"].includes(currentView)) requestRender(); }, onErr("crew roles")));
+        lazy("crewRoleMap", () => {
+            const done = listPart("crewRoleMap");
+            dataUnsubs.push(store.watchDoc("crewRoles", "all", d => { crewRoleMap = (d && d.roles) || {}; if (["availability", "users"].includes(currentView)) requestRender(); done(); }, err => { onErr("crew roles")(err); done(); }));
+        });
     }
     // Log History loads the first time its page is opened (logs.js › startLogs), newest 50 only.
     resetLogPages();
     logWatch = () => sub("logs", { orderBy: ["at", "desc"], limit: LOG_PAGE }, rows => { onLiveLogs(rows); if (currentView === "logs") renderLogs(); }, "log history");
     // People: one saved copy + only the profiles changed since (people.js).
     People.setCanFix(() => isAdmin());
-    if (isAdmin()) dataUnsubs.push(People.watch(store, { all: true }, rows => { users = rows; dataChanged(); }, onErr("users")));
+    if (isAdmin()) lazy("users", people(true, "users"));
     // Co-Admins who may reset passwords need the active people list (unless booking already loads it).
-    else if (coTool("resetPw") && !(tabOn("avail") && canBook())) dataUnsubs.push(People.watch(store, { all: false }, rows => { users = rows; dataChanged(); }, onErr("people")));
+    else if (coTool("resetPw") && !(tabOn("avail") && canBook())) lazy("users", people(false, "people"));
+
+    // What every page and the menu badges need starts now; the rest when its page first opens (switchView).
+    needLists("app");
+    needLists("nav");
+}
+
+// ---------- R2: which page shows which lists ----------
+// The one table of who reads what. A list is named after the variable it fills (tickets, loans, settings.venues …).
+// A page lists everything it draws from, including what its pop-ups read (open tickets, loans and reports mark asset
+// rows everywhere; Today and the Calendar open a show's gear list). "app" = every page; "nav" = the menu badges.
+// Stock ("inventory") always starts at opening; listing it here says the page shows stock (R5, H9). When unsure, list it.
+const STOCK_LISTS = ["inventory", "tickets", "loans", "discrepancies", "users"];
+const VIEW_LISTS = {
+    app: ["settings.conditions", "settings.venues"],
+    nav: ["tickets", "loans", "discrepancies", "shows", "availMine", "reminders", "users"],
+    today: ["inventory", "myJobs", "availMine", "shows", "loans", "tickets", "users", "crewRoleMap"],
+    catalogue: STOCK_LISTS,
+    rack: STOCK_LISTS,
+    check: STOCK_LISTS,
+    ip: STOCK_LISTS,
+    sw: STOCK_LISTS,
+    guides: ["users"],
+    guidesmanage: ["users"],
+    maintenance: STOCK_LISTS,
+    loans: STOCK_LISTS,
+    shows: [...STOCK_LISTS, "shows", "myJobs"],
+    availability: ["availMine", "reminders", "myJobs", "shows", "users", "crewRoleMap", "settings.rosterLists", "settings.availability"],
+    events: ["inventory", "myJobs", "availMine", "shows", "crewRoleMap", "settings.rosterLists", "users"],
+    logs: [],
+    users: ["inventory", "users", "settings.roles", "crewRoleMap"],
+    branding: ["inventory", "loans", "shows"]
+};
+// A few uses depend on what the viewer may do (the badges and Today list fault reports only for verifiers, for example).
+const VIEW_LIST_IF = {
+    "nav:tickets": () => can("maintenance", "verify"),
+    "nav:discrepancies": () => can("check", "review"),
+    "nav:availMine": () => can("avail", "edit"),
+    "nav:reminders": () => can("avail", "edit") && !isAdmin() && !!profile && profile.role !== "Co-Admin",   // = pendingAsks()
+    "nav:users": () => isAdmin(),
+    "today:tickets": () => can("maintenance", "verify"),
+    "today:users": () => canBook()
+};
+// Does this view (or "app" / "nav") use this list?
+const viewUses = (view, list) => (VIEW_LISTS.app.includes(list) && view !== "nav") || ((VIEW_LISTS[view] || []).includes(list) && (!VIEW_LIST_IF[view + ":" + list] || VIEW_LIST_IF[view + ":" + list]()));
+const viewLists = view => uniq([...VIEW_LISTS.app, ...(VIEW_LISTS[view] || [])]).filter(n => viewUses(view, n));
+
+let listStart = {};            // list name -> start(), only for lists this person may read
+const listOn = new Set();      // lists started this session
+let listWaiting = {};          // list name -> listeners still waiting for their first answer
+let listGen = 0;               // bumped at sign-out, so a late answer from the last session is ignored
+function listPart(name) {
+    listWaiting[name] = (listWaiting[name] || 0) + 1;
+    const gen = listGen;
+    let done = false;
+    return () => {
+        if (done || gen !== listGen) return;
+        done = true;
+        const was = viewWaiting(currentView);
+        listWaiting[name]--;
+        if (was && !viewWaiting(currentView)) requestRender();
+    };
+}
+function needLists(view) {
+    viewLists(view).forEach(n => { if (listStart[n] && !listOn.has(n)) { listOn.add(n); listStart[n](); } });
+}
+// R5: other people's stock edits are fetched only while a page that shows stock is open (bundles.js holds the latest
+// change notice otherwise). Opening such a page fetches them first and the page says "Loading…" until that is done,
+// so it never draws an asset as it was. When unsure a page counts as showing stock (VIEW_LISTS lists "inventory").
+function followStock(view) {
+    if (typeof Bundles.setInterest !== "function") return;
+    const caught = Bundles.setInterest(viewUses(view, "inventory"));
+    if (caught) { const done = listPart("inventory"); caught.then(done, done); }
+}
+// (stock is not started through listStart but always at opening: H9)
+const viewWaiting = view => viewLists(view).some(n => (listOn.has(n) || n === "inventory") && listWaiting[n] > 0);
+function resetLists() { listStart = {}; listOn.clear(); listWaiting = {}; listGen++; }
+// A page waiting for its lists shows a short "Loading…" and hides its content, rather than drawing as if they were empty
+// (which also keeps the last person's page out of sight right after a sign-in on a shared device).
+function showListsWait(view, on) {
+    const sec = $(`view-${view}`);
+    if (!sec) return;
+    sec.classList.toggle("lists-wait", on);
+    let note = sec.querySelector(":scope > .lists-wait-note");
+    if (on && !note) { note = document.createElement("div"); note.className = "lists-wait-note empty-state"; note.textContent = "Loading…"; sec.appendChild(note); }
+    if (!on && note) note.remove();
+}
+Object.entries(VIEWS).forEach(([v, d]) => {
+    const draw = d.render;
+    d.render = () => { const wait = viewWaiting(v); showListsWait(v, wait); if (!wait) draw(); };
+});
+
+// ---------- R4: bounded queries ----------
+// A person's own lists are bounded to recent and open records. A bounded query that needs a new composite index
+// (firestore.indexes.json) falls back to the old, unbounded one while that index is missing or still building
+// (Firestore answers failed-precondition): once per query shape, for the rest of this page's life, so an upload made
+// before the owner creates the indexes costs what v6.7 cost and never loops or shows staff a raw error.
+const MY_REPORTS_DAYS = 90;
+const indexMissing = new Set();
+const boundKey = (col, q) => col + JSON.stringify(((q && q.where) || []).map(w => [w[0], w[1]]));
+const missingIndex = (col, q, err) => {
+    if (!err || err.code !== "failed-precondition") return false;
+    const key = boundKey(col, q);
+    if (!indexMissing.has(key)) { indexMissing.add(key); console.warn(`Index for ${col} not ready yet; using the older, larger query.`); }
+    return true;
+};
+// onOld: called when the old query is used instead.
+function watchBounded(col, q, oldQ, cb, onErr, onOld) {
+    let unsub = null, stopped = false;
+    const start = (query, last) => {
+        unsub = store.watchCol(col, query, cb, err => {
+            if (!last && !stopped && missingIndex(col, query, err)) { try { unsub(); } catch (e) { /* already ended */ } if (onOld) onOld(); return start(oldQ, true); }
+            if (onErr) onErr(err);
+        });
+    };
+    if (oldQ && indexMissing.has(boundKey(col, q))) { if (onOld) onOld(); start(oldQ, true); }
+    else start(q, !oldQ);
+    return () => { stopped = true; if (unsub) unsub(); };
+}
+async function getBounded(col, q, oldQ) {
+    if (oldQ && indexMissing.has(boundKey(col, q))) return store.getAll(col, oldQ);
+    try { return await store.getAll(col, q); }
+    catch (err) { if (oldQ && missingIndex(col, q, err)) return store.getAll(col, oldQ); throw err; }
 }
 
 // Ticks load only while Inventory Check is open (switchView starts / stops them), and only for open rounds.
@@ -482,20 +709,59 @@ function stopTicks() {
 function stopData() {
     dataUnsubs.forEach(u => { try { u(); } catch (e) { /* ignore */ } });
     dataUnsubs = [];
+    resetLists();
     stopTicks();
     stopToday();
     stopAvailGrid();
     stopMonthJobs();
 }
 
-// Any collection changed: refresh badges and the visible view (asset tables wait while someone types).
-function dataChanged() { if (typeof resetSearchCache === "function") resetSearchCache(); renderNavBadges(); requestRender(); }
+// A list changed (named as in VIEW_LISTS): refresh the menu badges and the page on screen only if they show that list (F1).
+// No name = both, as before (any list not yet named, and when unsure).
+function dataChanged(list) {
+    if (typeof resetSearchCache === "function") resetSearchCache();
+    if (!list || viewUses("nav", list)) renderNavBadges();
+    if (!list || viewUses(currentView, list)) requestRender();
+}
+
+// F1: the page is not rebuilt (which would replace its boxes and buttons) while a pop-up or the Import dialog is open, while
+// an import runs, or under someone using a box the page drew: a catalogue edit cell or a box with something typed in it
+// wait until left (as the catalogue cells did before); any other box holds the page for 5 s after its last use (8 s for a
+// drop-down) so the page still catches up when someone leaves the cursor in it. The page is drawn as soon as that ends.
+const pageFields = "input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=file]):not([type=hidden]):not([readonly]), textarea:not([readonly]), select:not([disabled])";
+const fixedFields = new WeakSet(document.querySelectorAll("input, select, textarea"));   // index.html's own boxes are never redrawn
+const FIELD_BUSY_MS = 5000, SELECT_BUSY_MS = 8000;
+let fieldUsed = null, fieldUsedAt = 0;
+["keydown", "input", "pointerdown", "focusin", "change"].forEach(t => document.addEventListener(t, e => { if (e.target && e.target.matches && e.target.matches(pageFields)) { fieldUsed = e.target; fieldUsedAt = Date.now(); } }, true));
+const typedIn = a => a.tagName === "SELECT" ? [...a.options].some(o => o.selected !== o.defaultSelected) : a.value !== a.defaultValue;
+function renderBlocked() {
+    if (document.querySelector(".modal-backdrop:not(.hidden)")) return true;
+    if (typeof importRunning !== "undefined" && importRunning) return true;
+    const a = document.activeElement;
+    if (!(a && a.matches && a.matches(pageFields) && !fixedFields.has(a) && a.closest && (a.closest(`#view-${currentView}`) || a.closest(".asset-zone")))) return false;
+    if (a.closest(".asset-zone") || typedIn(a)) return true;
+    return a === fieldUsed && Date.now() - fieldUsedAt < (a.tagName === "SELECT" ? SELECT_BUSY_MS : FIELD_BUSY_MS);
+}
+let blockedTimer = 0;
+function renderWhenFree() {
+    if (blockedTimer) return;
+    blockedTimer = setInterval(() => {
+        if (!pendingRender || !profile || !appRunning) { clearInterval(blockedTimer); blockedTimer = 0; return; }
+        if (!renderBlocked()) { clearInterval(blockedTimer); blockedTimer = 0; requestRender(); }
+    }, 300);
+}
+// Catch up the moment the box is left or the pop-up closes (the timer above is the fallback).
+const renderIfFree = () => { if (pendingRender && !renderBlocked()) requestRender(); };
+document.addEventListener("focusout", () => setTimeout(renderIfFree, 0));
+if (window.MutationObserver) {
+    const mo = new MutationObserver(renderIfFree);
+    ["modal-host", "dialog-host"].forEach(id => { const el = $(id); if (el) mo.observe(el, { childList: true }); });
+    ["asset-modal", "import-modal"].forEach(id => { const el = $(id); if (el) mo.observe(el, { attributes: true, attributeFilter: ["class"] }); });
+}
 
 function requestRender(force) {
     if (!profile || !appRunning) return;
-    const a = document.activeElement;
-    const typingInZone = a && a.matches && a.matches(".asset-zone input:not([readonly]):not([type=checkbox]), .asset-zone select.year-select:not([disabled])");
-    if (!force && typingInZone) { pendingRender = true; if (currentView === "catalogue") renderOpsStrip(); return; }
+    if (!force && renderBlocked()) { pendingRender = true; renderWhenFree(); if (currentView === "catalogue") renderOpsStrip(); return; }
     pendingRender = false;
     if (force) { cancelAnimationFrame(renderFrame); renderFrame = 0; renderView(currentView); return; }
     // Several updates often arrive together (a save, its bundle, the change log): draw once per frame.
@@ -555,6 +821,8 @@ function switchView(view, silent) {
     if (editMode && currentView !== view) { editMode = false; try { localStorage.setItem("sb_edit_" + authUser.uid, "0"); } catch (e) { /* ignore */ } renderEditToggle(); }
     if (view !== "guides" && typeof gdCloseReader === "function") gdCloseReader(false);
     currentView = view;
+    followStock(view);
+    needLists(view);
     syncTicks();
     syncToday();
     const d = VIEWS[view];
@@ -573,6 +841,7 @@ function switchView(view, silent) {
         // lists draw in over the next frames; put the page back once they have their height
         if (y) { requestAnimationFrame(() => { if (currentView === view) { setScrollY(y); syncStick(); requestAnimationFrame(() => { if (currentView === view) setScrollY(y); }); } }); }
     }
+    if (appRunning) StartWatch.started(true);   // v6.8 (H11c): the first page is drawn, so start-up went through
 }
 
 function setBadge(id, n, info) {
@@ -630,18 +899,34 @@ function renderBackupBadge(s) {
     const set = (text, cls, title) => { el.textContent = text; el.className = "status-dot " + cls; el.title = title; };
     if (s.demo) return set("Backup: demo", "off", "Sheets backup is off in demo mode");
     if (!s.enabled) return set("Backup: off", "off", "Set sheetsWebAppUrl in js/config.js to turn on the Google Sheets backup");
-    if (s.error) return set(`Backup: retrying (${s.pending})`, "err", `Last error: ${s.error}. Changes are queued in this browser and will be retried.`);
+    if (s.error) return set(`Backup: retrying (${s.pending})`, "err", `Last error: ${s.error}. Your changes are queued on this device and will be retried.`);
     if (s.pending || s.busy) return set(`Backup: sending ${s.pending}`, "warn", "Sending changes to Google Sheets");
-    set("Backup: OK", "ok", s.lastOk ? `Last backup ${new Date(s.lastOk).toLocaleTimeString()}` : "Google Sheets backup is on");
+    if (s.parked) return set(`Backup: ${s.parked} set aside`, "warn", `The backup Sheet refused ${s.parked === 1 ? "1 change" : `${s.parked} changes`} ${Backup.MAX_TRIES} times, so ${s.parked === 1 ? "it was" : "they were"} set aside to let the rest through. Nothing is lost in the app: ${s.parked === 1 ? "it is" : "they are"} tried again each time you open it. If this stays, tell an Admin.`);
+    set("Backup: OK", "ok", s.lastOk ? `Last backup ${sgtClock(s.lastOk)}` : "Google Sheets backup is on");
 }
+const sgtClock = iso => new Date(iso).toLocaleTimeString("en-SG", { timeZone: "Asia/Singapore", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) + " SGT";
 
 async function backupNow() {
     if (!isAdmin()) return;
     if (!Backup.enabled()) return toast("Sheets backup is not configured");
     if (!(await uiConfirm({ title: "Full backup to Google Sheets?", confirmText: "Back up now",
         message: `Rewrites the Inventory tab of the backup Sheet with all ${inventory.length} current assets.` }))) return;
-    Backup.snapshot(inventory.map(a => ({ ...a })));
+    Backup.snapshot();   // only the request: the script reads the whole inventory from the database itself
     toast("Full inventory snapshot queued for Google Sheets");
+}
+
+// What a "Backup now" came to, from the script's answer (an older script gives no count, so none is made up).
+// Also kept on the button's tooltip, since the answer can come after the message has gone. A full backup that was
+// given up, or that found assets stored twice, stays on screen until closed: the Admin has something to do.
+function reportSnapshot(r) {
+    const why = String(r.error || "the backup Sheet refused it");
+    const twice = r.ok && r.twice ? ` ${r.twice === 1 ? "1 asset is" : `${r.twice} assets are`} stored twice in the stock bundles (the newer copy was kept): run Rebuild bundles in Settings.` : "";
+    const gaveUp = () => { const w = why.replace(/\s*It will try again in a minute\.?\s*$/, ""); return `Full backup stopped after ${Backup.SNAP_TRIES} tries: ${w}${/press Full backup again/i.test(w) ? "" : " Press Full backup again later."}`; };
+    const msg = !r.ok ? (r.gaveUp ? gaveUp() : `Full backup did not run: ${why}`)
+        : r.count !== undefined ? `Full backup done: ${Number(r.count).toLocaleString("en-SG")} assets at ${sgtClock(r.at || new Date().toISOString())}.${twice}`
+        : "Full backup sent to the backup Sheet";
+    toast(msg, r.ok ? "" : "err", r.gaveUp || twice ? Infinity : r.ok ? undefined : 8000);
+    if ($("backup-now")) $("backup-now").title = msg;
 }
 
 // =====================================================================
@@ -745,14 +1030,43 @@ function boot() {
 
     if ($("auth-fulltime")) $("auth-fulltime").addEventListener("change", syncFullTimeTick);
     setAuthTab("signin");
-    Backup.init(store, cacheLookup, renderBackupBadge);
+    Backup.init(store, cacheLookup, renderBackupBadge, reportSnapshot);
     window.addEventListener("online", () => Backup.flush());
     setTimeout(() => Backup.flush(), 3000);
 }
 
 boot();
 
+// =====================================================================
+// v6.8 (H11d): A NEW VERSION WAS UPLOADED while the app is open. When the tab comes back into view (at most every 30
+// minutes) js/version.js, the one place the version is written, is fetched fresh: one small file from the site, no
+// database read. A different number offers a Reload. Never by itself and never in the way: someone may be typing or
+// importing. Only on the live site (store.mode "cloud"); the checks call checkNewVersion(true). Offline: asked next time.
+// =====================================================================
+const VERSION_CHECK_MS = 30 * 60 * 1000;
+let versionCheckedAt = Date.now();
+async function checkNewVersion(force) {
+    if (!force && (store.mode !== "cloud" || document.hidden || Date.now() - versionCheckedAt < VERSION_CHECK_MS)) return false;
+    versionCheckedAt = Date.now();
+    try {
+        const r = await fetch("js/version.js", { cache: "no-store" });
+        const m = r.ok && (await r.text()).match(/APP_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/);
+        if (m && m[1] !== APP_VERSION) { showUpdateBar(); return true; }
+    } catch (e) { /* offline: asked again next time */ }
+    return false;
+}
+function showUpdateBar() {
+    if ($("update-bar")) return;
+    const el = document.createElement("div");
+    el.id = "update-bar"; el.className = "idle-warn"; el.setAttribute("role", "status");
+    el.style.cssText = "bottom:auto;top:1.2rem;border-color:var(--accent)";      // above the sign-out warning when both show
+    el.innerHTML = `<span>A new version of the app is ready.</span><button type="button" class="btn btn-primary btn-sm" id="update-bar-reload">Reload</button>`;
+    document.body.appendChild(el);
+    $("update-bar-reload").addEventListener("click", () => location.reload());
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkNewVersion(); });
+
 // Phone app (PWA, v5.3): sw.js keeps a copy of the app's files so it opens fast and can be installed.
 // Only on the live https site (or with ?sw for testing), so local demo runs never get a stale copy.
 if ("serviceWorker" in navigator && (location.protocol === "https:" || /[?&]sw\b/.test(location.search)))
-    window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(err => console.warn("Service worker not registered:", err)));
+    window.addEventListener("load", () => navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(err => console.warn("Service worker not registered:", err)));

@@ -20,6 +20,65 @@
 // =====================================================================
 const FORCE_DEMO = new URLSearchParams(location.search).has("demo");
 const clone = o => JSON.parse(JSON.stringify(o));
+// H11b: this store works out Bundles.Fv changes and read steps (bundles.js only makes changes when this and core.js say so).
+var STORE_KNOWS_FV = true;
+
+// ---------------------------------------------------------------------
+// v6.5: saves that change a stored record without touching inventory (bookings).
+// Besides set / merge / update / delete, an op may be a read step { op: "read", reads: [[col, id], ...], build }:
+// build(docs) gets each record as stored at the moment of saving ({ id, ...data } or null), returns ordinary ops
+// (no inventory, no further read step), must give the same answer when run again, and may throw to refuse the save.
+// Field values may be Bundles.Fv changes (union / remove / add). Both work only in saves with no inventory op.
+// ---------------------------------------------------------------------
+const PLAIN_TX_MAX = 450;
+// Tolerant of an older bundles.js from the browser's cache (no Fv there, so no change can have been made).
+const fvIn = data => !!(Bundles.hasFv && Bundles.hasFv(data));
+const fvToFs = (data, ns) => Bundles.toFs ? Bundles.toFs(data, ns) : data;
+function checkStoreOps(ops) {
+    if (ops.some(o => o.col === "inventory") && ops.some(o => o.op === "read" || fvIn(o.data)))
+        throw new Error("Developer error: a save with inventory changes can't also carry a read step or a list change (Fv). Nothing was saved.");
+}
+function checkBuilt(built) {
+    if (built.some(o => !o || o.op === "read" || o.col === "inventory" || !o.col || !o.id))
+        throw new Error("Developer error: a read step may only build plain writes (no inventory, no read step). Nothing was saved.");
+    return built;
+}
+// One Firestore transaction: read every listed record (each once), build, then write the plain ops and the built ones.
+// Returns { built } (the ops the read steps built, as written) for the Sheets backup.
+async function commitReadTx(db, ns, ops) {
+    let built = [];
+    await db.runTransaction(async t => {
+        built = [];
+        const seen = new Map();
+        const get = async (col, id) => {
+            const key = col + "/" + id;
+            if (!seen.has(key)) {
+                const s = await t.get(db.collection(col).doc(id));
+                ReadStats.add(col, 1); if (ReadStats.rule) ReadStats.rule();
+                seen.set(key, s.exists ? { id: s.id, ...s.data() } : null);
+            }
+            const d = seen.get(key);
+            return d ? clone(d) : null;   // each build gets its own copy
+        };
+        for (const o of ops.filter(x => x.op === "read")) {
+            const docs = [];
+            for (const [col, id] of o.reads) docs.push(await get(col, id));
+            built.push(...checkBuilt(o.build(docs) || []));
+        }
+        const writes = [...ops.filter(o => o.op !== "read"), ...built];
+        if (writes.length > PLAIN_TX_MAX) throw new Error(`Too many changes for one save (${writes.length}). Nothing was saved.`);
+        writes.forEach(o => {
+            const ref = db.collection(o.col).doc(o.id);
+            const data = fvToFs(o.data, ns);
+            if (o.op === "set") t.set(ref, data);
+            else if (o.op === "merge") t.set(ref, data, { merge: true });
+            else if (o.op === "update") t.update(ref, data);
+            else if (o.op === "delete") t.delete(ref);
+        });
+    });
+    if (ReadStats.rule) ReadStats.rule();   // R9: the rules' look-up for the save itself
+    return { built };
+}
 
 // ---------------------------------------------------------------------
 // Firebase
@@ -81,49 +140,77 @@ function createFirebaseStore() {
         async ensureProfile(user) {
             const ref = db.collection("users").doc(user.uid);
             const snap = await ref.get();
+            ReadStats.add("users", 1);
             if (!snap.exists) await ref.set(newPendingProfile(user.email, ""));
         },
-        watchDoc: (col, id, cb, onErr) =>
-            db.collection(col).doc(id).onSnapshot(s => { if (!s.metadata.fromCache && !s.metadata.hasPendingWrites) ReadStats.add(col, 1); cb(s.exists ? { id: s.id, ...s.data() } : null); }, onErr),
+        // Y1: with opts.cacheFlag the second argument is true while the answer comes only from what this browser holds:
+        // offline, "doesn't exist" can just mean "not held here". Firestore gives the server's word on that only with
+        // metadata changes on, so those are passed on only to confirm such an answer; other metadata-only changes are
+        // dropped, as before. Without opts.cacheFlag this is exactly v6.7's listener.
+        watchDoc: (col, id, cb, onErr, opts) => {
+            // R9: the rules look up the caller's profile once per listener (not for their own profile)
+            if (ReadStats.rule && !(col === "users" && auth.currentUser && id === auth.currentUser.uid)) ReadStats.rule();
+            if (!(opts && opts.cacheFlag))
+                return db.collection(col).doc(id).onSnapshot(s => { if (!s.metadata.fromCache && !s.metadata.hasPendingWrites) ReadStats.add(col, 1); cb(s.exists ? { id: s.id, ...s.data() } : null); }, onErr);
+            let last = null, unconfirmed = false;
+            return db.collection(col).doc(id).onSnapshot({ includeMetadataChanges: true }, s => {
+                const fromCache = s.metadata.fromCache, now = s.exists ? JSON.stringify(s.data()) : "";
+                if (now === last && !(unconfirmed && !fromCache)) return;
+                last = now; unconfirmed = fromCache && !s.exists;
+                if (!fromCache && !s.metadata.hasPendingWrites) ReadStats.add(col, 1);
+                cb(s.exists ? { id: s.id, ...s.data() } : null, fromCache);
+            }, onErr);
+        },
         // Second argument: true while the answer comes only from what this browser already holds (not yet confirmed by the server).
         watchCol: (col, q, cb, onErr) => {
             let served = false;
+            if (ReadStats.rule) ReadStats.rule();
             return query(col, q).onSnapshot(s => {
                 if (!s.metadata.fromCache) { ReadStats.add(col, served ? s.docChanges().filter(c => !c.doc.metadata.hasPendingWrites).length : s.size || 1); served = true; }
                 cb(rows(s), s.metadata.fromCache);
             }, onErr);
         },
-        getAll: async (col, q) => { const r = rows(await query(col, q).get()); ReadStats.add(col, r.length || 1); return r; },
+        getAll: async (col, q) => { const r = rows(await query(col, q).get()); ReadStats.add(col, r.length || 1); if (ReadStats.rule) ReadStats.rule(); return r; },
         // How many docs match (1 read per 1,000 counted). Null where this SDK build can't count.
         async count(col, q) {
             const ref = query(col, q);
             if (typeof ref.count !== "function") return null;
+            if (ReadStats.rule) ReadStats.rule();
             return (await ref.count().get()).data().count;
         },
-        async getDoc(col, id) { const s = await db.collection(col).doc(id).get(); ReadStats.add(col, 1); return s.exists ? { id: s.id, ...s.data() } : null; },
+        async getDoc(col, id) { const s = await db.collection(col).doc(id).get(); ReadStats.add(col, 1); if (ReadStats.rule) ReadStats.rule(); return s.exists ? { id: s.id, ...s.data() } : null; },
         newId: col => db.collection(col).doc().id,
         // ops: [{ op: "set" | "merge" | "update" | "delete", col, id, data }]
         // Atomic up to 450 ops (Firestore caps a batch at 500); bigger jobs (imports) are chunked.
         // Saves that touch inventory also update the asset's bundle and invMeta/changes, in one transaction.
         // Saves to users/{uid} also stamp updatedAt and keep the people copies right (people.js).
+        // v6.5: a save with no inventory op may hold read steps and Fv changes (see commitReadTx); returns { built }.
         async commit(ops, opts) {
+            checkStoreOps(ops);
             ops = People.stamp(ops);
+            let res;
             if (ops.some(o => o.col === "inventory")) await commitWithBundles(ops, opts && opts.onProgress);
-            else await store.commitPlain(ops);
+            else res = await store.commitPlain(ops);
             if (ops.some(o => o.col === "users")) await People.afterCommit(store, ops);
+            return res || { built: [] };
         },
         async commitPlain(ops) {
+            // A read step: everything in one transaction, so the writes are built from the records as stored now.
+            if (ops.some(o => o.op === "read")) return commitReadTx(db, firebase.firestore, ops);
             for (let i = 0; i < ops.length; i += 450) {
                 const batch = db.batch();
                 ops.slice(i, i + 450).forEach(o => {
                     const ref = db.collection(o.col).doc(o.id);
-                    if (o.op === "set") batch.set(ref, o.data);
-                    else if (o.op === "merge") batch.set(ref, o.data, { merge: true });
-                    else if (o.op === "update") batch.update(ref, o.data);
+                    const data = fvToFs(o.data, firebase.firestore);
+                    if (o.op === "set") batch.set(ref, data);
+                    else if (o.op === "merge") batch.set(ref, data, { merge: true });
+                    else if (o.op === "update") batch.update(ref, data);
                     else if (o.op === "delete") batch.delete(ref);
                 });
                 await batch.commit();
+                if (ReadStats.rule) ReadStats.rule();
             }
+            return { built: [] };
         },
         async deleteAll(col) {
             const all = await store.getAll(col);
@@ -469,15 +556,22 @@ function createDemoStore() {
         async getDoc(col, id) { const d = (data[col] || {})[id]; return d ? { id, ...clone(d) } : null; },
         newId: col => `${col.slice(0, 3)}-${Date.now().toString(36)}-${(++seq).toString(36)}`,
         async commit(ops, opts) {
+            checkStoreOps(ops);
             ops = People.stamp(ops);
             const onProgress = opts && opts.onProgress, total = ops.filter(o => o.col === "inventory").length;
             let done = 0;
             if (!ops.some(o => o.col === "inventory")) {
-                await store.commitPlain(ops);
+                const res = await store.commitPlain(ops);
                 if (ops.some(o => o.col === "users")) await People.afterCommit(store, ops);
-                return;
+                return res;
             }
-            for (const part of Bundles.chunkOps(ops, 400)) {
+            // B6: in parts, as the real store does; a part that fails after the first says how far the save got.
+            // store._failPart(p, part) (walk-through only) makes part p fail, as a lost connection would.
+            const parts = Bundles.chunkOps(ops, 400);
+            for (let p = 0; p < parts.length; p++) {
+                const part = parts[p];
+                const stop = err => { if (p === 0 || !Bundles.partialError) throw err; throw Bundles.partialError(err, parts.slice(0, p).flat(), parts.slice(p).flat(), done, total); };
+                if (store._failPart && store._failPart(p, part)) stop(new Error("Connection lost (demo)."));
                 const meta = data.invMeta && data.invMeta.changes;
                 const extra = [];
                 if (meta) {
@@ -493,26 +587,35 @@ function createDemoStore() {
                     });
                     extra.push({ op: "set", col: "invMeta", id: "changes", data: nextMeta });
                 }
-                await store.commitPlain([...part, ...extra]);
+                try { await store.commitPlain([...part, ...extra]); } catch (err) { stop(err); }
                 done += part.filter(o => o.col === "inventory").length;
-                if (onProgress) { onProgress(done, total); await new Promise(r => setTimeout(r, 0)); }
+                if (onProgress) { onProgress(done, total, p + 1, parts.length); await new Promise(r => setTimeout(r, 0)); }
             }
         },
         async commitPlain(ops) {
             const touched = new Set();
             const next = clone(data); // apply to a copy, so a failing op leaves nothing half-done
-            for (const o of ops) {
+            // v6.5 read steps: built from the records as they are now, before any write of this save (as the real transaction does)
+            const built = [];
+            const rec = (col, id) => (next[col] && next[col][id]) ? { id, ...clone(next[col][id]) } : null;
+            ops.filter(o => o.op === "read").forEach(o => built.push(...checkBuilt(o.build(o.reads.map(([c, id]) => rec(c, id))) || [])));
+            const writes = [...ops.filter(o => o.op !== "read"), ...built];
+            if (built.length && writes.length > PLAIN_TX_MAX) throw new Error(`Too many changes for one save (${writes.length}). Nothing was saved.`);
+            for (const o of writes) {
                 const c = next[o.col] || (next[o.col] = {});
-                if (o.op === "set") c[o.id] = clone(o.data);
-                else if (o.op === "merge") c[o.id] = deepMerge(c[o.id] || {}, clone(o.data)); // like set(..., {merge:true})
+                // Fv changes are worked out against the record as it is in this save (set: against nothing)
+                const d = o.data === undefined ? undefined : clone(fvIn(o.data) ? Bundles.resolve(o.data, o.op === "set" ? {} : c[o.id]) : o.data);
+                if (o.op === "set") c[o.id] = d;
+                else if (o.op === "merge") c[o.id] = deepMerge(c[o.id] || {}, d); // like set(..., {merge:true})
                 else if (o.op === "update") {
                     if (!c[o.id]) throw new Error(`No document to update: ${o.col}/${o.id}`);
-                    Object.entries(clone(o.data)).forEach(([k, v]) => setPath(c[o.id], k, v));
+                    Object.entries(d).forEach(([k, v]) => setPath(c[o.id], k, v));
                 } else if (o.op === "delete") delete c[o.id];
                 touched.add(o.col);
             }
             Object.keys(next).forEach(k => { data[k] = next[k]; });
             store._notify(touched);
+            return { built };
         },
         async deleteAll(col) { const n = Object.keys(data[col] || {}).length; data[col] = {}; store._notify([col]); return n; },
         _notify(cols) { const s = new Set(cols); watchers.forEach(w => s.has(w.col) && fire(w)); }

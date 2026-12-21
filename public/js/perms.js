@@ -89,7 +89,7 @@ const PERM_MODULES = [
     ] },
     { key: "avail", label: "My Availability", features: [
         { key: "view", label: "See the tab" },
-        { key: "edit", label: "Mark own available days", srv: true, hint: "People with this are listed in the roster sheet" },
+        { key: "edit", label: "Mark own available days", srv: true, hint: "People with this are listed in the Team roster" },
         { key: "viewAll", label: "See everyone's availability", srv: true },
         { key: "book", label: "Book people (soft / confirmed)", srv: true, hint: "Also lets them see everyone" }
     ] },
@@ -185,7 +185,28 @@ function withGuidesDefault(stored) {
     if (!stored || stored.guides || !Object.keys(stored).length) return stored;
     return { ...stored, guides: { view: true, manage: false } };
 }
-const effectivePerm = u => applyLocks(u.role, mergePerm(permAll(false), withGuidesDefault(withNetDefault(withEventsDefault(u.perm), u.role)) || ((u.tabs || u.can) ? permFromV3(u) : {})));
+// v6.8 (B1): what firestore.rules does with a tick the profile has no value for (older profiles lack ticks added
+// later): can() reads it as off, except "Arrange assets in racks", which the rules treat as on for Co-Admins (v5.18).
+const rulesDefault = (role, mod, feat) => mod === "rack" && feat === "arrange" && role === "Co-Admin";
+// Ticks the rules read that are not marked srv (they only open a read): "See Confirmed & Repairing lists".
+const rulesRead = (mod, feat) => mod === "maintenance" && feat === "viewWork";
+// Ticks the rules enforce (srv, and rulesRead) follow the rules exactly: the profile's own perm value if it has one (only true
+// counts, like `== true` in the rules), otherwise rulesDefault. The v3 translation and the Calendar / Networks /
+// Guides fill-ins only fill the rest (screen-only ticks), so the screen never offers more than the rules allow.
+// The filled-in srv values kept: events.viewAll (equals avail viewAll / book, which already lets the rules show
+// every show) and net.manage (always false, like the rules).
+function effectivePerm(u) {
+    const filled = withGuidesDefault(withNetDefault(withEventsDefault(u.perm), u.role));
+    const p = mergePerm(permAll(false), filled || ((u.tabs || u.can) ? permFromV3(u) : {}));
+    const own = u.perm && typeof u.perm === "object" ? u.perm : null;
+    PERM_MODULES.forEach(m => m.features.forEach(f => {
+        if (!f.srv && !rulesRead(m.key, f.key)) return;
+        let v = own && own[m.key] && typeof own[m.key] === "object" ? own[m.key][f.key] : undefined;
+        if (v === undefined && filled && filled[m.key] && filled[m.key] !== (own && own[m.key])) v = filled[m.key][f.key];
+        p[m.key][f.key] = v === undefined ? rulesDefault(u.role, m.key, f.key) : v === true;
+    }));
+    return applyLocks(u.role, p);
+}
 
 // True when a user's permissions differ from their role template.
 function differsFromTemplate(u, tpl) {

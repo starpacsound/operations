@@ -16,7 +16,16 @@ const Combo = (() => {
     const escH = s => String(s === undefined || s === null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
     const usable = el => el && el.matches && el.matches("input[data-combo]") && !el.readOnly && !el.disabled;
 
-    function register(name, fn) { sources[name] = fn; }
+    // v6.8 (F4): opts.stamp(input) -> a short text that changes whenever the source's answer could (see Combo.ver).
+    // A source with a stamp is built the first time its list is opened and reused until the stamp moves. A source
+    // without one, or a stamp that fails, works as before (built on each opening).
+    const stampOf = {}, built = {}, stats = { builds: {} };
+    function register(name, fn, opts) { sources[name] = fn; stampOf[name] = opts && opts.stamp; delete built[name]; }
+    // A number per list object: the app replaces its lists (stock, loans, profile), never changes them in place, when
+    // new data arrives, so a new number = new data. Sign-out replaces them too, so nothing built for the last person is reused.
+    const vers = new WeakMap();
+    let verN = 0;
+    const ver = o => { if (!o || typeof o !== "object") return 0; if (!vers.has(o)) vers.set(o, ++verN); return vers.get(o); };
 
     function ensurePop() {
         if (pop) return;
@@ -39,15 +48,20 @@ const Combo = (() => {
     const cacheOf = new WeakMap();
     const collator = new Intl.Collator(undefined, { numeric: true });
     function options(inp, fresh) {
-        const fn = sources[inp.dataset.combo];
+        const name = inp.dataset.combo, fn = sources[name];
         if (!fn) return [];
+        let s = null;
+        try { s = stampOf[name] ? String(stampOf[name](inp)) : null; } catch (e) { s = null; }
+        if (s !== null && built[name] && built[name].s === s) return built[name].res;
         const c = cacheOf.get(inp);
-        if (!fresh && c && Date.now() - c.at < KEEP_MS) return c.res;
+        if (s === null && !fresh && c && Date.now() - c.at < KEEP_MS) return c.res;
         const seen = new Set();
         const res = (fn(inp) || []).map(o => typeof o === "string" ? { value: o } : o)
             .filter(o => o && String(o.value || "").trim())
             .filter(o => { const k = String(o.value).toLowerCase() + "|" + (o.group || ""); if (seen.has(k)) return false; seen.add(k); return true; });
-        if (res.length > BIG) cacheOf.set(inp, { at: Date.now(), res }); else cacheOf.delete(inp);
+        stats.builds[name] = (stats.builds[name] || 0) + 1;
+        if (s !== null) built[name] = { s, res };
+        else if (res.length > BIG) cacheOf.set(inp, { at: Date.now(), res }); else cacheOf.delete(inp);
         return res;
     }
 
@@ -163,5 +177,5 @@ const Combo = (() => {
         document.addEventListener("scroll", place, true);
     }
 
-    return { register, init, close, refresh: () => input && render() };
+    return { register, init, close, ver, stats, list: inp => options(inp, true), refresh: () => input && render() };
 })();

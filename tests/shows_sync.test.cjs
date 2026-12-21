@@ -56,11 +56,13 @@ const UrlFetchApp = { fetch(url, opt = {}) {
   if ((opt.method || "get") !== "get") throw new Error("the shows script must never write to Firestore");
   reads++; const d = (db[col] || {})[id]; return d ? resp(200, docOut(col, id, d)) : resp(404, {});
 } };
-const mails = [];
+const mails = [], scriptCache = new Map();
 const ctx = { SpreadsheetApp: { openById: () => SHOWS, getActiveSpreadsheet: () => SHOWS, BorderStyle: {} },
   UrlFetchApp, LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) }, ScriptApp: { getOAuthToken: () => "t" },
   Session: { getScriptTimeZone: () => "Asia/Singapore" }, Utilities: { formatDate: (d) => d.toDateString() },
   MailApp: { getRemainingDailyQuota: () => 100, sendEmail: m => mails.push(m) },
+  CacheService: { getScriptCache: () => ({ getAll: ks => Object.fromEntries(ks.filter(k => scriptCache.has(k)).map(k => [k, scriptCache.get(k)])),
+    putAll: o => { Object.entries(o).forEach(([k, v]) => { if (k.length > 250) throw new Error("Key too long"); scriptCache.set(k, v); }); } }) },
   ContentService: { createTextOutput: t => ({ setMimeType: () => JSON.parse(t) }), MimeType: {} }, console };
 const load = () => new Function(...Object.keys(ctx), src + "\nreturn { doPost };")(...Object.values(ctx));
 const post = (token, months, notices) => load().doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: token, months, notices }) } });
@@ -156,5 +158,109 @@ db.avail[`p7_${M}`] = { ...db.avail[`p7_${M}`], conf: ["06"], avail: ["01", "06"
 db.jobs.j1.crew.push({ uid: "p7", name: "P7", role: "ST" }); db.jobs.j1.crewUids.push("p7");
 post("tMember", [M]);
 ok("changes after the copy was saved are still picked up", !!findDay(ss2, "P7 ST"));
+
+// ===== v6.6 (change 3): Shows Sheet delivery (B14, M11, P4 from v5.26) =====
+// Each real booking save stamps updatedAt on the person's availability record (jobs.js dayStateOp); a re-send does not.
+const E = x => (x && x.emails) || {};          // the reply's email report ({} from a script without one)
+let stamp = 0; const resave = () => { db.avail[`m1_${M}`].updatedAt = `2026-10-22T00:00:${String(stamp++).padStart(2, "0")}Z`; };
+resave();
+// ---------- B14: the reply says what was and was not emailed ----------
+const mailsBefore = mails.length;
+resave(); let r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+ok("B14: the reply says how many booking emails were sent", r.ok && !!r.emails && E(r).sent === 1 && E(r).unsent === 0 && mails.length === mailsBefore + 1);
+r = post("tMember", [M]);
+ok("B14: no booking emails due -> the reply is as before (no emails field)", r.ok && !("emails" in r));
+db.settings.availability = { emailOnBooking: false };
+r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+ok("B14: emails switched off -> no emails field either", r.ok && !("emails" in r));
+db.settings.availability = { emailOnBooking: true };
+ctx.MailApp.getRemainingDailyQuota = () => 0;
+resave(); r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+ok("B14: daily email limit used up -> the reply counts the email not sent, says it was the limit, and names the person", r.ok && !!r.emails && E(r).sent === 0
+  && E(r).unsent === 1 && E(r).quotaOut === 1 && E(r).unsentNames.join() === "Marcus" && mails.length === mailsBefore + 1);
+ctx.MailApp.getRemainingDailyQuota = () => 100;
+// the allowance runs out part-way through one request: the first person is emailed, the second is named as not emailed
+db.users.m2 = { email: "m2@x.com", displayName: "Nadia", casualId: "SC0040", role: "Member", status: "active", perm: editPerm };
+db.avail[`m2_${M}`] = { uid: "m2", month: M, name: "Nadia", casualId: "SC0040", avail: ["05"], soft: [], conf: ["05"], withdrawn: [], updatedAt: "2026-10-22T00:00:00Z" };
+let quota = 1; const realSend = ctx.MailApp.sendEmail;
+ctx.MailApp.getRemainingDailyQuota = () => quota;
+ctx.MailApp.sendEmail = m => { quota--; mails.push(m); };
+resave(); let n0 = mails.length;
+r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C", t: 1764000000100 }, { uid: "m2", month: M, day: 5, now: "C", t: 1764000000101 }]);
+ok("B14: the email limit running out part-way -> one sent, the other counted and named (Nadia)", r.ok && !!r.emails && E(r).sent === 1 && E(r).unsent === 1
+  && E(r).quotaOut === 1 && E(r).unsentNames.join() === "Nadia" && mails.length === n0 + 1 && mails[mails.length - 1].to === "m1@x.com");
+ctx.MailApp.getRemainingDailyQuota = () => 100; ctx.MailApp.sendEmail = realSend;
+delete db.users.m2; delete db.avail[`m2_${M}`];
+ctx.MailApp.sendEmail = () => { throw new Error("Service invoked too many times for one day: email."); };
+resave(); r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+ok("B14: Google refusing an email is counted, and the update still succeeds (so the app doesn't resend)", r.ok && !!r.emails && E(r).unsent === 1 && E(r).sent === 0 && E(r).quotaOut === 0);
+ctx.MailApp.sendEmail = realSend;
+
+// ---------- M11: typed text is escaped in the email ----------
+const saved = { title: db.jobs.j4.title, venue: db.jobs.j4.venue, name: db.users.m1.displayName };
+db.jobs.j4.title = '<img src=x onerror="alert(1)">Gig & Co'; db.jobs.j4.venue = "<b>LOFT</b>"; db.users.m1.displayName = "<script>x</script>Marcus";
+db.jobs.j4.crew[0].role = "S<E>";
+resave(); post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+const html = mails[mails.length - 1].htmlBody;
+ok("M11: typed names, show titles, venues and roles are escaped in the email (< and & too)", !/<img|<script|<b>LOFT|S<E>/.test(html)
+  && html.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;Gig &amp; Co") && html.includes("@ &lt;b&gt;LOFT&lt;/b&gt;") && html.includes("Hi &lt;script&gt;x&lt;/script&gt;Marcus,")
+  && html.includes("(you: S&lt;E&gt;)"));
+ok("M11: ...and the email keeps its layout (list item, bold date, link text)", /<p>Hi .*,<\/p><p>Your bookings changed:<\/p><ul><li><b>[^<]+<\/b> - Confirmed: /.test(html)
+  && /<p style="color:#888">Sent automatically by Showbase.<\/p>$/.test(html) && mails[mails.length - 1].subject === "Your bookings were updated (1)");
+db.jobs.j4.title = saved.title; db.jobs.j4.venue = saved.venue; db.users.m1.displayName = saved.name; db.jobs.j4.crew[0].role = "SE";
+
+// ---------- no repeat emails (B14 follow-up, P4) ----------
+// a reply lost on the way back: the app sends the same notices again; the script doesn't email twice
+resave(); n0 = mails.length;
+r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+let r2 = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+ok("B14: the same notice sent again (lost reply) is not emailed twice, and the reply says it was a repeat", E(r).sent === 1 && r2.ok && E(r2).sent === 0
+  && E(r2).unsent === 0 && E(r2).repeat === 1 && mails.length === n0 + 1);
+resave(); r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+ok("B14: ...but the same day booked again later (a new save) is emailed", E(r).sent === 1 && mails.length === n0 + 2);
+resave(); r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }, { uid: "m1", month: M, day: 5, now: "C" }]);
+ok("B14: ...the same notice twice in one request is one line", E(r).sent === 1 && (mails[mails.length - 1].htmlBody.match(/<li>/g) || []).length === 1);
+resave(); ctx.MailApp.getRemainingDailyQuota = () => 0; n0 = mails.length;
+post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+ctx.MailApp.getRemainingDailyQuota = () => 100;
+r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+ok("B14: ...a notice that could not be sent is not remembered, so a later retry still emails it", E(r).sent === 1 && mails.length === n0 + 1);
+const realCache = ctx.CacheService.getScriptCache;
+ctx.CacheService.getScriptCache = () => { throw new Error("Cache down"); };
+resave(); r = post("tBoss", [M], [{ uid: "m1", month: M, day: 5, now: "C" }]);
+ok("B14: ...if the script cache is unavailable, emails still go out", r.ok && E(r).sent === 1);
+ctx.CacheService.getScriptCache = realCache;
+
+// P4: the app stamps each notice when it makes it (t). A re-send after a lost reply carries the same t even when the person's
+// month was saved again in between; the same day booked, cancelled and booked again is three notices, three emails.
+const avail0 = JSON.parse(JSON.stringify(db.avail[`m1_${M}`]));
+const setDay = (day, st) => { const d = db.avail[`m1_${M}`], k = String(day).padStart(2, "0");
+  ["avail", "soft", "conf"].forEach(f => { d[f] = (d[f] || []).filter(x => x !== k); });
+  if (st) { d.avail.push(k); if (st !== "A") d[st === "C" ? "conf" : "soft"].push(k); } };
+const lines = m => (m.htmlBody.match(/<li>.*?<\/li>/g) || []);
+setDay(7, "C"); resave(); n0 = mails.length;
+r = post("tBoss", [M], [{ uid: "m1", month: M, day: 7, now: "C", t: 1764000000001 }]);
+setDay(8, "C"); resave();                        // the booker saves the same person's month again before the retry
+r2 = post("tBoss", [M], [{ uid: "m1", month: M, day: 7, now: "C", t: 1764000000001 }, { uid: "m1", month: M, day: 8, now: "C", t: 1764000000002 }]);
+ok("P4: a re-sent notice is not emailed again even when the person's month was saved again in between",
+  E(r).sent === 1 && E(r2).sent === 1 && E(r2).repeat === 1 && mails.length === n0 + 2 && lines(mails[mails.length - 1]).length === 1
+  && /Confirmed/.test(lines(mails[mails.length - 1])[0]) && !lines(mails[mails.length - 1])[0].includes(" 7 "));
+n0 = mails.length;
+setDay(9, "C"); r = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "C", t: 1764000000010 }]);
+setDay(9, "");  r2 = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "-", t: 1764000000020 }]);
+setDay(9, "C"); const r3 = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "C", t: 1764000000030 }]);
+ok("P4: book, cancel and book the same day again within 6 hours: three emails", E(r).sent === 1 && E(r2).sent === 1 && E(r3).sent === 1
+  && mails.length === n0 + 3 && /Booking cancelled/.test(mails[mails.length - 2].htmlBody));
+r = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "C", t: 1764000000030 }]);
+ok("P4: ...and the last one sent again is a repeat", E(r).sent === 0 && E(r).repeat === 1 && mails.length === n0 + 3);
+// the old app (v6.2, still open on phones) sends notices without t: they are still emailed, and a re-send with no save
+// in between is still caught (keyed on the saved record's updatedAt instead), so it is no worse than before
+resave(); n0 = mails.length;
+r = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "C" }]);
+r2 = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "C", t: "soon" }]);
+ok("old app: a notice with no t (or t not a number) is still emailed, and its re-send is a repeat", r.ok && E(r).sent === 1 && r2.ok && E(r2).repeat === 1 && mails.length === n0 + 1);
+resave(); r = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "C" }]);
+ok("old app: ...the same day saved again later is emailed again", E(r).sent === 1 && mails.length === n0 + 2);
+db.avail[`m1_${M}`] = avail0;
 
 console.log(`\n${pass}/${pass + fail} shows Sheet checks passed`); process.exit(fail ? 1 : 0);

@@ -963,3 +963,9 @@ html.gd-lock, html.gd-lock body { overflow: hidden; }
 .si-counts > div { display: flex; flex-direction: column; gap: .2rem; }
 .si-counts b { font-size: 1.5rem; line-height: 1.1; }
 #import-menu { left: 0; right: auto; }
+
+/* v6.3: the app version at the foot of Settings */
+.app-version { margin: 1rem 0 1.5rem; }
+
+/* R2: a page waiting for the first answer of its lists shows "Loading…" instead of an empty-looking page */
+.view.lists-wait > :not(.view-head):not(.view-top):not(.lists-wait-note) { display: none !important; }

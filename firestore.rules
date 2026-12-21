@@ -459,6 +459,26 @@ service cloud.firestore {
       allow delete: if can('check', 'deleteHistory');
     }
 
+    // ---------- B5 (v6.8): a big finished round's item lines, in parts beside it: auditLines/{roundId}_{n} ----------
+    // { roundId, part, items: [...] }. Written only in the batch that finishes the round: the round is open before
+    // that batch and closed after it, and says how many parts it has. Never changed afterwards.
+    match /auditLines/{lineDoc} {
+      function okPart() {
+        let d = request.resource.data;
+        let rid = d.roundId;
+        return d.keys().hasOnly(['roundId', 'part', 'items'])
+          && rid is string && d.part is int && d.items is list
+          && lineDoc == rid + '_' + string(d.part)
+          && get(/databases/$(db)/documents/audits/$(rid)).data.status == 'open'
+          && getAfter(/databases/$(db)/documents/audits/$(rid)).data.status == 'closed'
+          && d.part >= 0 && d.part < getAfter(/databases/$(db)/documents/audits/$(rid)).data.summary.parts;
+      }
+      allow read: if can('check', 'history');
+      allow create: if can('check', 'rounds') && okPart();
+      allow update: if false;
+      allow delete: if can('check', 'deleteHistory');
+    }
+
     // ---------- ticks: checkTicks/{roundId}_{shard}, only while the round is open ----------
     // A round's ticks live in a few shared records ({ roundId, shard, ticks: { assetId: tick }, last }),
     // so opening Inventory Check costs one read per record. Each save (a merge) may change only

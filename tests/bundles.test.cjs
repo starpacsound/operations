@@ -13,6 +13,8 @@ const B = ctx.Bundles;
 let pass = 0, fail = 0;
 const check = (name, ok) => { ok ? pass++ : fail++; console.log((ok ? "PASS " : "FAIL ") + name); };
 const tick = () => new Promise(r => setTimeout(r, 20));
+// v6.8 B11: the change list starts with a "complete from" marker ({ b: "" }); these checks look at the entries after it.
+const entries = m => m.recent.filter(e => e.b !== "");
 const asset = (id, cat, extra) => ({ id, category: cat, brand: "Shure", model: "SM58", remarks: "-", ...(extra || {}) });
 
 // ---------------------------------------------------------------- build
@@ -39,7 +41,7 @@ const asset = (id, cat, extra) => ({ id, category: cat, brand: "Shure", model: "
     check("expand: an edit writes one bundle entry with the full merged asset",
         r.bundleOps.length === 1 && r.bundleOps[0].bid === "cables-1" && r.bundleOps[0].sets.x1.remarks === "frayed" && r.bundleOps[0].sets.x1.model === "XLR");
     check("expand: ...and bumps seq and the bundle version, with one recent entry", r.meta.seq === 2 && r.meta.bundles["cables-1"].v === 2
-        && r.meta.recent.length === 1 && r.meta.recent[0].id === "x1" && r.bundleOps[0].last.join() === "x1");
+        && entries(r.meta).length === 1 && entries(r.meta)[0].id === "x1" && r.bundleOps[0].last.join() === "x1");
     r = B.expand([{ op: "update", col: "inventory", id: "x1", data: { category: "Wired Mics" } }], meta, cur);
     const ops = Object.fromEntries(r.bundleOps.map(b => [b.bid, b]));
     check("expand: a category change removes from the old bundle and adds to the new one",
@@ -53,10 +55,11 @@ const asset = (id, cat, extra) => ({ id, category: cat, brand: "Shure", model: "
     check("expand: a delete removes the bundle entry", r.bundleOps[0].dels.join() === "m1" && Object.keys(r.bundleOps[0].sets).length === 0);
     const many = Array.from({ length: 50 }, (_, i) => ({ op: "set", col: "inventory", id: "k" + i, data: { category: "Cables" } }));
     r = B.expand(many, meta, new Map());
-    check("expand: a bulk save adds one 're-download' marker instead of 50 entries", r.meta.recent.length === 1 && r.meta.recent[0].id === "*");
+    check("expand: a bulk save adds one 're-download' marker instead of 50 entries", entries(r.meta).length === 1 && entries(r.meta)[0].id === "*");
     const long = JSON.parse(JSON.stringify(meta)); long.recent = Array.from({ length: 300 }, (_, i) => ({ s: 1, b: "cables-1", id: "z" + i }));
     r = B.expand([{ op: "update", col: "inventory", id: "x1", data: { remarks: "a" } }], long, cur);
-    check("expand: the recent list is capped at 300", r.meta.recent.length === 300 && r.meta.recent[299].id === "x1");
+    // v6.8 B11: trimmed by whole saves (the 300 entries of save 1 go together), never past 300 with the marker
+    check("expand: the recent list is capped at 300", r.meta.recent.length <= 300 && entries(r.meta).length === 1 && entries(r.meta)[0].id === "x1" && r.meta.recent[0].b === "");
 }
 
 // ---------------------------------------------------------------- chunk (rules check 5 assets per bundle for non-Admins)
@@ -64,7 +67,8 @@ const asset = (id, cat, extra) => ({ id, category: cat, brand: "Shure", model: "
     const ops = Array.from({ length: 23 }, (_, i) => ({ op: "set", col: "inventory", id: "c" + i, data: {} })).concat([{ op: "set", col: "logs", id: "l", data: {} }]);
     B.setTrusted(() => false);
     const parts = B.chunk(ops, 400);
-    check("chunk: a non-Admin bulk save is split into saves of 10 assets", parts.length === 3 && parts[0].length === 10 && parts[2].length === 4 && parts[2].some(o => o.col === "logs"));
+    // v6.8 B6/H15: 8 assets per non-Admin save (was 10), the shared log line in the last one
+    check("chunk: a non-Admin bulk save is split into saves of 8 assets", parts.length === 3 && parts[0].length === 8 && parts[2].length === 8 && parts[2].some(o => o.col === "logs"));
     B.setTrusted(() => true);
     check("chunk: an Admin save stays in one piece", B.chunk(ops, 400).length === 1);
 }

@@ -25,10 +25,20 @@
 // =====================================================================
 // Rough count of the documents this browser has read from the database since the app was opened, by collection
 // (Settings shows it). Estimate: the first answer from the server counts every document, later ones the changed ones.
+// est (R9): reads Firebase also bills that never reach this browser, as rough estimates:
+//   rules  - the security rules look up the caller's profile (me() in firestore.rules) about once per listener
+//            started, per one-off read and per save
+//   guides / sheetImport - what the Guides and Sheet import scripts read to check who is asking (about 1 per call)
+//   backup / shows - what the backup and Shows Sheet scripts read for the changes this device sends them (counted
+//            where those calls are made, when they count; otherwise not shown)
 const ReadStats = {
     by: {},
+    est: { rules: 0, guides: 0, sheetImport: 0, backup: 0, shows: 0 },
     add(col, n) { if (n > 0) this.by[col] = (this.by[col] || 0) + n; },
-    total() { return Object.values(this.by).reduce((a, b) => a + b, 0); }
+    rule(n = 1) { if (n > 0) this.est.rules += n; },
+    script(which, n) { if (n > 0) this.est[which] = (this.est[which] || 0) + n; },
+    total() { return Object.values(this.by).reduce((a, b) => a + b, 0); },
+    estTotal() { return Object.values(this.est).reduce((a, b) => a + b, 0); }
 };
 
 const Bundles = (() => {
@@ -36,10 +46,15 @@ const Bundles = (() => {
     // counts about 2 entries unless `items` is exempt from indexing (firestore.indexes.json), so stay well under.
     const MAX_ASSETS = 800;
     const MAX_BYTES = 900000;         // leave headroom under the 1 MiB limit
-    const RECENT_KEEP = 300;          // edits kept in invMeta/changes
+    const RECENT_KEEP = 300;          // edits kept in invMeta/changes (the rules allow at most 300 entries)
     const BULK_PER_BUNDLE = 40;       // more edits than this to one bundle in one save = "re-download it"
     const PATCH_LIMIT = 40;           // patching more assets than this costs more than re-downloading
-    const UNTRUSTED_PER_BUNDLE = 10;  // the rules check up to 10 assets per save for non-Admins
+    // B6: for non-Admins the bundle rule looks up every asset it is given, plus the profile look-up every rule makes.
+    // Firestore allows 10 look-ups per write and 20 per transaction. H15: keep one look-up of margin per write and two per
+    // transaction (in case Firestore counts exists() and get() of the profile apart), so 8 assets per save: 9 and 18 at most.
+    const UNTRUSTED_PER_BUNDLE = 8;
+    const CALLS_PER_SAVE = 18;
+    const ASK_ASSETS = 10;            // B11: an Admin save reads at most this many assets to find their bundles (see locate)
 
     const clone = o => JSON.parse(JSON.stringify(o));
     const bytes = o => { try { return JSON.stringify(o).length; } catch (e) { return 0; } };
@@ -49,7 +64,23 @@ const Bundles = (() => {
     // ---------------------------------------------------------------- index (which bundle holds which asset)
     // Filled by the inventory watcher; the save path uses it to find an asset's current bundle.
     const index = new Map();
+    let interest = true, resume = null;   // R5 (change 6): see watchInventory / setInterest
     let trusted = () => false;        // the app sets this to isAdmin()
+    // What the index above stands for: the change number it is up to date with, the bundles it holds, and whether those
+    // are all the bundles this person can see. The save path uses it to know when the index can be trusted (B11).
+    const synced = { seq: -1, bids: new Set(), complete: false };
+
+    // B11: every change after save number `since` is listed in invMeta/changes.recent. This app trims the list by whole
+    // saves only and puts a marker first, { s: since + 1, b: "", id: "" } ("complete from save s on"; an older app reading
+    // it sees an ordinary first entry and draws the same, now true, conclusion). A list without the marker was written by
+    // an older app, which cut it at exactly 300 entries and so could cut a save in half: then only the saves after its
+    // first entry's are known complete. A shorter list without the marker has never been cut since the bundles were built.
+    function sinceOf(m) {
+        const r = (m && m.recent) || [];
+        if (!r.length) return (m && m.seq) || 0;
+        if (r[0].b === "") return r[0].s - 1;
+        return r.length < RECENT_KEEP ? r[0].s - 1 : r[0].s;
+    }
 
     function setPath(obj, path, value) {
         const parts = path.split(".");
@@ -91,8 +122,9 @@ const Bundles = (() => {
     //   ops      the commit's ops (only col "inventory" ones are looked at)
     //   meta     current invMeta/changes data
     //   current  Map assetId -> current stored asset data (for update / delete ops), or null if missing
+    //   where    optional Map assetId -> bundle that holds it now (null = none), from locate(); else this browser's index
     // Returns { bundleOps: [{ bid, isNew, cat, v, sets: {id: data}, dels: [ids], last }], meta }
-    function expand(ops, meta, current) {
+    function expand(ops, meta, current, where) {
         const seq = (meta.seq || 0) + 1;
         const info = clone(meta.bundles || {});
         const state = new Map();                 // id -> final data (null = deleted)
@@ -124,7 +156,7 @@ const Bundles = (() => {
 
         state.forEach((data, id) => {
             const old = current.get(id) || null;
-            const oldBid = index.get(id) || (old ? findBundle(info, old.category) : null);
+            const oldBid = where && where.has(id) ? where.get(id) : (index.get(id) || (old ? findBundle(info, old.category) : null));
             const oldSz = old ? bytes(old) + id.length + 8 : 0;
             if (data === null) {
                 if (oldBid && info[oldBid]) { t(oldBid).dels.push(id); info[oldBid].n = Math.max(0, (info[oldBid].n || 1) - 1); info[oldBid].sz = Math.max(0, (info[oldBid].sz || 0) - oldSz); }
@@ -144,97 +176,308 @@ const Bundles = (() => {
             info[bid].sz = (info[bid].sz || 0) + sz;
         });
 
-        const recent = (meta.recent || []).slice();
+        const added = [];
         const bundleOps = Object.entries(touched).map(([bid, ch]) => {
             const ids = [...Object.keys(ch.sets), ...ch.dels];
             const isNew = !!info[bid].isNew;
             delete info[bid].isNew;
             info[bid].v = seq;
-            if (ids.length > BULK_PER_BUNDLE) recent.push({ s: seq, b: bid, id: "*" });
-            else ids.forEach(id => recent.push({ s: seq, b: bid, id }));
+            if (ids.length > BULK_PER_BUNDLE) added.push({ s: seq, b: bid, id: "*" });
+            else ids.forEach(id => added.push({ s: seq, b: bid, id }));
             return { bid, isNew, cat: info[bid].cat, v: seq, sets: ch.sets, dels: ch.dels, last: ids };
         });
         // Empty bundles stay (keeping their id avoids clashes); they cost one tiny read on a new device.
-        return { bundleOps, meta: { seq, bundles: info, recent: recent.slice(-RECENT_KEEP), updatedAt: new Date().toISOString() } };
+        return { bundleOps, meta: { seq, bundles: info, recent: trimRecent(meta, added, seq), updatedAt: new Date().toISOString() } };
+    }
+    // B11: drop whole saves from the front, never part of one, so a reader can tell exactly which saves it can catch up
+    // on from the list; see sinceOf(). One save too big for the list on its own is listed as "re-download" per bundle.
+    function trimRecent(meta, added, seq) {
+        let since = sinceOf(meta);
+        if (added.length > RECENT_KEEP - 1) added = [...new Set(added.map(e => e.b))].map(b => ({ s: seq, b, id: "*" }));
+        let list = (meta.recent || []).filter(e => e.b !== "").concat(added);
+        while (list.length > RECENT_KEEP - 1) {
+            const s0 = list[0].s;
+            let i = 0;
+            while (i < list.length && list[i].s === s0) i++;
+            since = Math.max(since, s0);
+            list = list.slice(i);
+        }
+        return [{ s: since + 1, b: "", id: "" }, ...list];
     }
     function findBundle(info, cat) {
         const hits = Object.keys(info).filter(b => info[b].cat === (cat || "General"));
         return hits.length === 1 ? hits[0] : null;
     }
 
-    // Split a commit so a non-Admin save never changes more than 10 assets (the rules check each one). Non-inventory ops ride along with the last chunk.
+    // B6: split a save into transactions that each pass the rules on their own.
+    // Every asset travels with its own paperwork: a new ticket that only it points at (wfRef), and its log lines.
+    // A new record that several assets point at goes in the FIRST part, so the later parts can point at it.
+    // Everything else that is shared (the loan's new status, a settings list, a summary log line) goes in the LAST part:
+    // until that is saved the job still looks unfinished, so pressing the same button again finishes it.
+    // Each part stays under Firestore's look-up limits (see CALLS_PER_SAVE); Admin saves skip the per-asset look-ups.
+    // (A save with assets never holds a read step in this version, see store.js; one would go in the last part.)
     function chunk(ops, size) {
+        size = size || 400;
+        const trust = trusted();
         const inv = ops.filter(o => o.col === "inventory");
-        const rest = ops.filter(o => o.col !== "inventory");
-        const per = trusted() ? size : UNTRUSTED_PER_BUNDLE;
-        const ids = [...new Set(inv.map(o => o.id))];
-        if (ids.length <= per) return [ops];
-        const out = [];
-        for (let i = 0; i < ids.length; i += per) {
-            const group = new Set(ids.slice(i, i + per));
-            out.push(inv.filter(o => group.has(o.id)));
-        }
-        out[out.length - 1] = [...out[out.length - 1], ...rest];
-        return out;
+        if (!inv.length) return [ops];
+        const refOf = o => { const d = o.data || {}; return d.wfCol && d.wfRef ? d.wfCol + "/" + d.wfRef : ""; };
+        const refBy = new Map();                  // "col/id" -> asset ids that point at it
+        inv.forEach(o => { const r = refOf(o); if (r) { if (!refBy.has(r)) refBy.set(r, new Set()); refBy.get(r).add(o.id); } });
+        const unitOf = new Map(), units = new Map();   // op -> asset id | "head" | "tail"; asset id -> op count
+        inv.forEach(o => units.set(o.id, 0));
+        ops.forEach(o => {
+            let u = "tail";
+            const by = o.op === "read" ? null : refBy.get(o.col + "/" + o.id);
+            if (o.col === "inventory") u = o.id;
+            else if (by && by.size === 1) u = [...by][0];
+            else if (by && (o.op === "set" || o.op === "merge")) u = "head";
+            else if (o.col === "logs" && o.data && units.has(o.data.assetId) && !by) u = o.data.assetId;
+            unitOf.set(o, u);
+            if (units.has(u)) units.set(u, units.get(u) + 1);
+        });
+        // Look-ups the rules make for one transaction holding a group of assets: 1 (profile) + one per record pointed at,
+        // + for non-Admins one per asset and one more per category move. Counted as the group grows (an import of 20,000
+        // assets must not be re-counted for every asset added).
+        const refsOf = new Map(), movesOf = new Map();
+        inv.forEach(o => {
+            const r = refOf(o);
+            if (!refsOf.has(o.id)) { refsOf.set(o.id, new Set()); movesOf.set(o.id, 0); }
+            if (r) refsOf.get(o.id).add(r);
+            if (o.op !== "set" && o.data && "category" in o.data) movesOf.set(o.id, movesOf.get(o.id) + 1);
+        });
+        const group = () => ({ ids: new Set(), refs: new Set(), moves: 0, n: 0 });
+        const costWith = (g, id) => {
+            let refs = g.refs.size;
+            refsOf.get(id).forEach(r => { if (!g.refs.has(r)) refs++; });
+            return 1 + refs + (trust ? 0 : g.ids.size + 1 + g.moves + movesOf.get(id));
+        };
+        const fitsWith = (g, id, k) => costWith(g, id) <= CALLS_PER_SAVE && (trust || g.ids.size + 1 <= UNTRUSTED_PER_BUNDLE) && g.n + k <= size;
+        const addTo = (g, id, k) => { g.ids.add(id); refsOf.get(id).forEach(r => g.refs.add(r)); g.moves += movesOf.get(id); g.n += k; };
+        const whole = group();
+        units.forEach((k, id) => addTo(whole, id, k));
+        if (1 + whole.refs.size + (trust ? 0 : whole.ids.size + whole.moves) <= CALLS_PER_SAVE && (trust || whole.ids.size <= UNTRUSTED_PER_BUNDLE) && ops.length <= size) return [ops];
+        const groups = [];
+        let cur = group();
+        cur.n = ops.filter(o => unitOf.get(o) === "head").length;
+        units.forEach((k, id) => {
+            if (cur.ids.size && !fitsWith(cur, id, k)) { groups.push(cur.ids); cur = group(); }
+            addTo(cur, id, k);
+        });
+        if (cur.ids.size) groups.push(cur.ids);
+        const at = new Map();
+        groups.forEach((g, i) => g.forEach(id => at.set(id, i)));
+        const parts = groups.map(() => []);
+        ops.forEach(o => { const u = unitOf.get(o); parts[u === "head" ? 0 : u === "tail" ? groups.length - 1 : at.get(u)].push(o); });
+        return parts;
     }
 
-    // Split a save into transactions: max `size` ops each, and (for non-Admins) max 10 assets per save.
-    function chunkOps(ops, size) {
-        const out = [];
-        for (let i = 0; i < ops.length; i += size) out.push(...chunk(ops.slice(i, i + size), size));
-        return out;
+    // Kept for callers that split by size first (the demo store); chunk() already caps each part at `size` ops.
+    function chunkOps(ops, size) { return chunk(ops, size); }
+
+    // B6: a save stopped part-way: the error says how far it got, and carries the ops still to save (pressing again sends those).
+    function partialError(err, saved, rest, done, total) {
+        const e = err instanceof Error ? err : new Error(String(err));
+        e.partial = { saved, rest, done, total };
+        return e;
     }
 
     // This browser's own saved changes (seq + the full assets written). When invMeta/changes reports them, the app applies
     // them from here instead of reading the same assets back from the database.
     const ownTx = [];
+    // Y2: which assets each of those saves put in which bundle (ids only, no data), kept for as long as the change list can
+    // still mention the save (it holds at most RECENT_KEEP entries), so a long import's later parts still know its first
+    // parts as this browser's own and don't read every new asset back.
+    const ownIds = new Map();
+    function noteOwn(applied) {
+        ownTx.push(applied);
+        if (ownTx.length > 30) ownTx.shift();
+        ownIds.set(applied.seq, applied.ops.map(b => ({ bid: b.bid, sets: Object.fromEntries(Object.keys(b.sets).map(id => [id, 1])), dels: b.dels })));
+        if (ownIds.size > RECENT_KEEP) ownIds.delete(ownIds.keys().next().value);
+    }
+
+    // B11: which bundle holds each asset a save touches, worked out inside the transaction from what the database says
+    // now (invMeta/changes, the stored asset and, only if that still leaves a doubt, that category's bundles) rather than
+    // from this browser's index alone, which can be behind or simply not have the asset (it then landed in a second
+    // bundle and showed twice). Returns Map assetId -> bundle id (null = in no bundle yet). Costs no extra read when
+    // the change list shows this browser's copy is current for the asset, which is the usual case.
+    // `current` is the commit's Map of stored assets; assets read here are added to it.
+    async function locate(t, db, part, m, current) {
+        const info = m.bundles || {}, where = new Map();
+        const recent = (m.recent || []).filter(e => e.b !== "");
+        const upToDate = synced.seq >= 0 && synced.seq <= m.seq && (synced.seq === m.seq || synced.seq >= sinceOf(m));
+        const later = upToDate ? recent.filter(e => e.s > synced.seq) : null;
+        // This browser's own saves are known asset by asset, bulk ones ("*") included (an import's next part, say).
+        const own = new Map([...[...ownIds].map(([s, ops]) => [s, { ops }]), ...ownTx.map(x => [x.seq, x])]);
+        const ownOp = (s, id) => own.has(s) ? own.get(s).ops.find(b => id in b.sets) || own.get(s).ops.find(b => b.dels.includes(id)) : null;
+        const otherBulk = later ? later.filter(e => e.id === "*" && !own.has(e.s)) : [];
+        const sameCat = (stored, bid) => !stored || (stored.category || "General") === info[bid].cat;
+        const ask = [];
+        [...new Set(part.filter(o => o.col === "inventory").map(o => o.id))].forEach(id => {
+            const stored = current.get(id), local = index.get(id);
+            if (later) {
+                const hits = later.filter(e => e.id === id || (e.id === "*" && ownOp(e.s, id)));
+                const last = hits[hits.length - 1];
+                if (!last) {
+                    // Nothing listed for this asset since this browser's copy, so the copy is right about it (unless someone
+                    // else's bulk save, listed as "*", touched the bundle).
+                    if (local && info[local] && !otherBulk.some(e => e.b === local) && sameCat(stored, local)) { where.set(id, local); return; }
+                    if (!local && !stored && synced.complete && !otherBulk.length) { where.set(id, null); return; }
+                } else if (own.has(last.s) && !otherBulk.some(e => e.s > last.s)) {
+                    // This browser's own save was the last to touch it: that save says where it put it.
+                    const op = ownOp(last.s, id), bid = op && id in op.sets ? op.bid : null;
+                    if (!bid || (info[bid] && sameCat(stored, bid))) { where.set(id, bid); return; }
+                }
+            }
+            ask.push(id);
+        });
+        const bundleDocs = new Map();
+        const partsOf = cat => Object.keys(info).filter(b => info[b].cat === (cat || "General"));
+        // Admins read the stored asset when only a few are in doubt (exact, 1 read each). Others may not read a record that
+        // doesn't exist yet (the rules can't see its category), and a big save (an import while this browser's stock is
+        // not caught up) must not cost a read per asset, so then a new or overwritten asset is looked for in the bundles it
+        // could be in instead (one read per bundle).
+        const readAssets = trusted() && ask.filter(id => !current.has(id)).length <= ASK_ASSETS;
+        for (const id of ask) {
+            if (!current.has(id) && readAssets) {
+                const s = await t.get(db.collection("inventory").doc(id));
+                ReadStats.add("inventory", 1); ReadStats.rule();
+                current.set(id, s.exists ? s.data() : null);
+            }
+            let cands;
+            if (current.has(id)) {
+                const stored = current.get(id);
+                if (!stored) { where.set(id, index.get(id) || null); continue; }
+                cands = partsOf(stored.category);
+                if (cands.length <= 1) { where.set(id, cands[0] || null); continue; }
+            } else {
+                const op = part.filter(o => o.col === "inventory" && o.id === id).pop();
+                cands = [...new Set([index.get(id), ...partsOf(op.data && op.data.category)])].filter(b => b && info[b]);
+            }
+            // A category split in parts: assets only change part at a rebuild (which empties the list), so the latest
+            // listed entry for the asset names its part, unless a bulk save to one of the parts came after it.
+            const mine = recent.filter(e => e.id === id && cands.includes(e.b));
+            const last = mine[mine.length - 1];
+            if (last && !recent.some(e => e.id === "*" && e.s > last.s && cands.includes(e.b))) { where.set(id, last.b); continue; }
+            // Still unsure (rare): look in the parts themselves, one read each.
+            let found = null;
+            for (const b of cands) {
+                if (!bundleDocs.has(b)) {
+                    const s = await t.get(db.collection("invBundles").doc(b));
+                    ReadStats.add("invBundles", 1); ReadStats.rule();
+                    bundleDocs.set(b, s.exists ? (s.data().items || {}) : {});
+                }
+                if (bundleDocs.get(b)[id]) { found = b; break; }
+            }
+            where.set(id, found);
+        }
+        return where;
+    }
 
     // Firestore save of ops that touch inventory: the ops + bundle entries + invMeta/changes in one
-    // transaction per chunk. ns = firebase.firestore (for FieldPath / FieldValue).
-    // onProgress(doneAssets, totalAssets) runs after each transaction (imports show it).
+    // transaction per part (chunk). ns = firebase.firestore (for FieldPath / FieldValue).
+    // onProgress(doneAssets, totalAssets, part, parts) runs after each transaction (imports show it).
+    // B6: if a later transaction fails, the error carries .partial (see partialError): the earlier ones stay saved, whole.
     async function commitTx(db, ns, ops, onProgress) {
         const FP = (...p) => new ns.FieldPath(...p);
         const metaRef = db.collection("invMeta").doc("changes");
         const total = ops.filter(o => o.col === "inventory").length;
+        const parts = chunk(ops, 400);
         let done = 0;
-        for (const part of chunkOps(ops, 400)) {
+        for (let p = 0; p < parts.length; p++) {
+            const part = parts[p];
             let applied = null;
-            await db.runTransaction(async t => {
-                applied = null;
-                const metaSnap = await t.get(metaRef);
-                const current = new Map();
-                if (metaSnap.exists) {
-                    // Updates need the stored asset; deletes only when we don't already know its bundle.
-                    const ids = [...new Set(part.filter(o => o.col === "inventory" && (o.op === "update" || o.op === "merge" || (o.op === "delete" && !index.has(o.id)))).map(o => o.id))];
-                    for (const id of ids) {
-                        const s = await t.get(db.collection("inventory").doc(id));
-                        current.set(id, s.exists ? s.data() : null);
+            try {
+                await db.runTransaction(async t => {
+                    applied = null;
+                    const metaSnap = await t.get(metaRef);
+                    ReadStats.add("invMeta", 1); ReadStats.rule(2);      // R9: this read, and the save at the end
+                    const current = new Map();
+                    if (metaSnap.exists) {
+                        // Updates need the stored asset; deletes only when we don't already know its bundle.
+                        const ids = [...new Set(part.filter(o => o.col === "inventory" && (o.op === "update" || o.op === "merge" || (o.op === "delete" && !index.has(o.id)))).map(o => o.id))];
+                        for (const id of ids) {
+                            const s = await t.get(db.collection("inventory").doc(id));
+                            ReadStats.add("inventory", 1); ReadStats.rule();
+                            current.set(id, s.exists ? s.data() : null);
+                        }
                     }
-                }
-                part.forEach(o => {
-                    const ref = db.collection(o.col).doc(o.id);
-                    if (o.op === "set") t.set(ref, o.data);
-                    else if (o.op === "merge") t.set(ref, o.data, { merge: true });
-                    else if (o.op === "update") t.update(ref, o.data);
-                    else if (o.op === "delete") t.delete(ref);
+                    // B11 (reads only, so before any write below): each asset's bundle as the database has it.
+                    const where = metaSnap.exists ? await locate(t, db, part, metaSnap.data(), current) : null;
+                    part.forEach(o => {
+                        const ref = db.collection(o.col).doc(o.id);
+                        if (o.op === "set") t.set(ref, o.data);
+                        else if (o.op === "merge") t.set(ref, o.data, { merge: true });
+                        else if (o.op === "update") t.update(ref, o.data);
+                        else if (o.op === "delete") t.delete(ref);
+                    });
+                    if (!metaSnap.exists) return;                    // bundles not built yet: plain save
+                    const { bundleOps, meta } = expand(part, metaSnap.data(), current, where);
+                    applied = { seq: meta.seq, ops: bundleOps.map(b => ({ bid: b.bid, cat: b.cat, isNew: b.isNew, sets: b.sets, dels: b.dels })) };
+                    bundleOps.forEach(b => {
+                        const ref = db.collection("invBundles").doc(b.bid);
+                        if (b.isNew) { t.set(ref, { cat: b.cat, v: b.v, items: b.sets, last: b.last }); return; }
+                        const args = [FP("v"), b.v, FP("last"), b.last];
+                        Object.entries(b.sets).forEach(([id, d]) => args.push(FP("items", id), d));
+                        b.dels.forEach(id => args.push(FP("items", id), ns.FieldValue.delete()));
+                        t.update(ref, ...args);
+                    });
+                    t.set(metaRef, meta);
                 });
-                if (!metaSnap.exists) return;                    // bundles not built yet: plain save
-                const { bundleOps, meta } = expand(part, metaSnap.data(), current);
-                applied = { seq: meta.seq, ops: bundleOps.map(b => ({ bid: b.bid, sets: b.sets, dels: b.dels })) };
-                bundleOps.forEach(b => {
-                    const ref = db.collection("invBundles").doc(b.bid);
-                    if (b.isNew) { t.set(ref, { cat: b.cat, v: b.v, items: b.sets, last: b.last }); return; }
-                    const args = [FP("v"), b.v, FP("last"), b.last];
-                    Object.entries(b.sets).forEach(([id, d]) => args.push(FP("items", id), d));
-                    b.dels.forEach(id => args.push(FP("items", id), ns.FieldValue.delete()));
-                    t.update(ref, ...args);
-                });
-                t.set(metaRef, meta);
-            });
-            if (applied) { ownTx.push(applied); if (ownTx.length > 30) ownTx.shift(); }
+            } catch (err) {
+                if (p === 0) throw err;                          // nothing saved: the plain error, as before
+                throw partialError(err, parts.slice(0, p).flat(), parts.slice(p).flat(), done, total);
+            }
+            if (applied) noteOwn(applied);                       // per saved part, so a save that stops half way still shows what was saved
             done += part.filter(o => o.col === "inventory").length;
-            if (onProgress) onProgress(done, total);
+            if (onProgress) onProgress(done, total, p + 1, parts.length);
         }
+    }
+
+    // ---------------------------------------------------------------- field changes (v6.5, from v5.26 B7)
+    // A value the database works out from what is stored at the moment of saving, so two people saving at once
+    // don't undo each other: union(...) / remove(...) list entries, add(n) a count. store.js turns them into Firestore
+    // field transforms (arrayUnion / arrayRemove / increment) for saves that don't touch inventory; the demo works
+    // them out against its own records (resolve). The inventory save path (commitTx) does not take them in this version.
+    // H11b: in a page, a change is only made when this load's store.js and core.js say they understand it (each sets a
+    // flag). A mix of new and old files right after an upload would otherwise write the raw change object into the record.
+    const UPDATING_MSG = "The app is updating on this device. Reload the page and try again.";
+    const fvReady = () => typeof window === "undefined" || (window.STORE_KNOWS_FV === true && window.CORE_KNOWS_FV === true);
+    const fvOk = () => { if (!fvReady()) throw new Error(UPDATING_MSG); };
+    const Fv = {
+        add: (n, min) => (fvOk(), min === undefined ? { __fv: "add", n: +n || 0 } : { __fv: "add", n: +n || 0, min }),
+        union: (...v) => (fvOk(), { __fv: "union", v }),
+        remove: (...v) => (fvOk(), { __fv: "remove", v }),
+        ready: fvReady,
+        is: x => !!x && typeof x === "object" && !Array.isArray(x) && typeof x.__fv === "string",
+        UPDATING_MSG
+    };
+    const canon = v => JSON.stringify(v, (k, x) => x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(y => [y, x[y]])) : x);
+    const getPath = (o, path) => path.split(".").reduce((x, p) => (x && typeof x === "object" ? x[p] : undefined), o);
+    function fvValue(cur, x) {
+        if (x.__fv === "add") { const v = (parseInt(cur, 10) || 0) + x.n; return x.min === undefined ? v : Math.max(x.min, v); }
+        const arr = Array.isArray(cur) ? cur.slice() : [];
+        if (x.__fv === "union") { x.v.forEach(e => { if (!arr.some(y => canon(y) === canon(e))) arr.push(e); }); return arr; }
+        return arr.filter(y => !x.v.some(e => canon(y) === canon(e)));
+    }
+    // plain maps only (not a Firestore value or any other class instance)
+    const isMap = v => { if (!v || typeof v !== "object" || Array.isArray(v) || Fv.is(v)) return false; const p = Object.getPrototypeOf(v); return !p || !p.constructor || p.constructor.name === "Object"; };
+    const hasFv = data => isMap(data) && Object.values(data).some(v => Fv.is(v) || hasFv(v));
+    // data with every field change worked out against the stored record cur (keys may be dotted paths; maps may nest).
+    function resolve(data, cur) {
+        if (!hasFv(data)) return data;
+        return Object.fromEntries(Object.entries(data).map(([k, v]) => {
+            const c = getPath(cur || {}, k);
+            return [k, Fv.is(v) ? fvValue(c, v) : hasFv(v) ? resolve(v, isMap(c) ? c : {}) : v];
+        }));
+    }
+    // The same for a Firestore write: field changes become FieldValue transforms (add's min is not applied there).
+    function toFs(data, ns) {
+        if (!hasFv(data)) return data;
+        const F = ns.FieldValue;
+        return Object.fromEntries(Object.entries(data).map(([k, v]) => [k, Fv.is(v)
+            ? (v.__fv === "add" ? F.increment(v.n) : v.__fv === "union" ? F.arrayUnion(...v.v) : F.arrayRemove(...v.v))
+            : hasFv(v) ? toFs(v, ns) : v]));
     }
 
     // ---------------------------------------------------------------- browser copy
@@ -282,68 +525,119 @@ const Bundles = (() => {
         cache.put(key, { at, rows });
         return { rows, at, fromCopy: false };
     }
+    // H8 (change 6): put back a list kept by cachedList after this browser changed one of its rows, keeping its time.
+    async function putCachedList(store, key, at, rows) {
+        if (!cache) cache = makeCache(store.mode === "cloud");
+        await cache.put(key, { at, rows });
+    }
     const stats = { reads: 0, bundleDownloads: 0, assetReads: 0, fromCache: 0, legacy: false, built: false, seq: 0, bundles: 0 };
+    // F7: runs fn over list in groups of GROUP at once (results in list order): side by side, but never a flood on a slow phone.
+    const GROUP = 6;
+    async function inGroups(list, fn) {
+        const out = [];
+        for (let i = 0; i < list.length; i += GROUP) out.push(...await Promise.all(list.slice(i, i + GROUP).map(fn)));
+        return out;
+    }
 
     // ---------------------------------------------------------------- read path
+    // Which fields of an asset differ between a row handed out earlier and the stored data.
+    const same = (a, b) => a === b || (typeof a === "object" && typeof b === "object" && a !== null && b !== null && JSON.stringify(a) === JSON.stringify(b));
+    const differs = (row, d) => Object.keys(d).some(k => !same(row[k], d[k])) || Object.keys(row).some(k => k !== "id" && !(k in d));
+
     // opts: { uid, cats ([] = all), projectKey }. cb(rows, info). Returns an unsubscribe function.
     // If the bundles haven't been built yet, falls back to listening to the whole inventory collection.
+    // F2: cb gets a new array each time, but only the rows of changed assets are new objects (the others are the same ones
+    // as before), and a notice that changes nothing this person can see is not passed on (unless an error came between).
     function watchInventory(store, opts, cb, onErr) {
         if (!cache) cache = makeCache(store.mode === "cloud");
         const cats = opts.cats || [];
         const visible = cat => !cats.length || cats.includes(cat || "General");
         const key = `inv:${opts.projectKey || "demo"}:${opts.uid}:${cats.slice().sort().join("|")}`;
         let st = null;                    // { seq, bundles: { bid: { v, cat, items } } }
-        let legacyUnsub = null, stopped = false, queue = Promise.resolve(), saveTimer = null;
+        let legacyUnsub = null, stopped = false, queue = Promise.resolve(), saveTimer = null, isLegacy = false, complete = false;
+        let rows = null, posOf = new Map(), all = true, failed = false;   // rows handed out last, and where each id sits in them
+        const touched = new Set();        // ids whose row may need redrawing
+        const fail = err => { failed = true; if (onErr) onErr(err); };
 
         const emit = () => {
-            index.clear();
-            const rows = [], seen = new Set();
-            Object.entries(st.bundles).forEach(([bid, b]) => Object.entries(b.items).forEach(([id, d]) => {
-                if (seen.has(id) || !visible(d.category)) return;
-                seen.add(id); index.set(id, bid); rows.push({ id, ...d });
-            }));
+            const holder = id => { for (const bid in st.bundles) { const d = st.bundles[bid].items[id]; if (d && visible(d.category)) return [bid, d]; } return null; };
+            let changed = false;
+            if (all || !rows) {
+                index.clear(); rows = []; posOf = new Map();
+                Object.entries(st.bundles).forEach(([bid, b]) => Object.entries(b.items).forEach(([id, d]) => {
+                    if (posOf.has(id) || !visible(d.category)) return;
+                    posOf.set(id, rows.length); index.set(id, bid); rows.push({ id, ...d });
+                }));
+                changed = true;
+            } else if (touched.size) {
+                const next = rows.slice();
+                let cut = false;
+                touched.forEach(id => {
+                    const hit = holder(id), p = posOf.get(id);
+                    if (!hit) {
+                        index.delete(id);
+                        if (p !== undefined) { next[p] = null; posOf.delete(id); cut = true; changed = true; }
+                        return;
+                    }
+                    const [bid, d] = hit;
+                    index.set(id, bid);
+                    if (p === undefined) { posOf.set(id, next.length); next.push({ id, ...d }); changed = true; return; }
+                    if (differs(next[p], d)) { next[p] = { id, ...d }; changed = true; }
+                });
+                if (cut) { rows = next.filter(Boolean); posOf = new Map(rows.map((r, i) => [r.id, i])); }
+                else if (changed) rows = next;
+            }
+            touched.clear(); all = false;
+            synced.seq = st.seq; synced.bids = new Set(Object.keys(st.bundles)); synced.complete = complete;
             stats.bundles = Object.keys(st.bundles).length;
-            cb(rows, { legacy: false });
+            if (changed || failed) { failed = false; cb(rows, { legacy: false }); }
         };
         const save = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => cache.put(key, st), 800); };
         const stopLegacy = () => { if (legacyUnsub) { try { legacyUnsub(); } catch (e) { /* ignore */ } legacyUnsub = null; } };
+        const touchBundle = bid => { if (st.bundles[bid]) Object.keys(st.bundles[bid].items).forEach(id => touched.add(id)); };
 
         async function apply(meta) {
             if (stopped) return;
             if (!meta) {                      // not built yet: old behaviour
-                stats.legacy = true; stats.built = false;
+                stats.legacy = true; stats.built = false; isLegacy = true;
+                synced.seq = -1;
                 if (!legacyUnsub) legacyUnsub = store.watchCol("inventory", cats.length ? { where: [["category", "in", cats.slice(0, 30)]] } : {},
-                    rows => { index.clear(); cb(rows, { legacy: true }); }, onErr);
+                    (rows, fromCache) => { index.clear(); cb(rows, { legacy: true, fromCache: !!fromCache }); }, fail);   // fromCache: change 6 (H13)
                 return;
             }
             stopLegacy();
+            if (isLegacy) { isLegacy = false; all = true; }
             stats.legacy = false; stats.built = true; stats.seq = meta.seq;
             stats.reads++;                    // the invMeta/changes read itself
-            if (!st) st = (await cache.get(key)) || { seq: -1, bundles: {} };
-            if (st.seq > meta.seq) st = { seq: -1, bundles: {} };          // database was reset
-            const recent = meta.recent || [];
-            const covered = st.seq >= 0 && (meta.seq === st.seq || (recent.length > 0 && recent[0].s <= st.seq + 1));
+            if (!st) { st = (await cache.get(key)) || { seq: -1, bundles: {} }; all = true; }
+            if (stopped) return;
+            if (st.seq > meta.seq) { st = { seq: -1, bundles: {} }; all = true; }          // database was reset
+            const recent = (meta.recent || []).filter(e => e.b !== "");   // (without the B11 marker)
+            const covered = st.seq >= 0 && (meta.seq === st.seq || st.seq >= sinceOf(meta));
             const want = Object.entries(meta.bundles || {}).filter(([, b]) => visible(b.cat));
+            const wanted = new Set(want.map(([bid]) => bid));
             const newer = covered ? recent.filter(e => e.s > st.seq) : [];
-            // Changes this browser saved itself are applied from memory; only other people's changes are read back.
+            // Changes this browser saved itself are applied from memory (bulk ones, and a bundle one of them created, too: Y2);
+            // only other people's changes are read back.
             const own = new Map(ownTx.map(x => [x.seq, x]));
-            const isOwn = e => e.id !== "*" && own.has(e.s);
+            const isOwn = e => own.has(e.s);
             const foreign = newer.filter(e => !isOwn(e));
+            [...new Set(newer.filter(isOwn).map(e => e.s))].sort((a, b) => a - b).forEach(s => own.get(s).ops.forEach(b => {
+                let tgt = st.bundles[b.bid];
+                if (!tgt && b.isNew && wanted.has(b.bid)) tgt = st.bundles[b.bid] = { v: -1, cat: b.cat, items: {} };
+                if (!tgt) return;
+                Object.entries(b.sets).forEach(([id, d]) => { tgt.items[id] = d; touched.add(id); });
+                b.dels.forEach(id => { delete tgt.items[id]; touched.add(id); });
+            }));
 
             const download = [], patchable = [];
             want.forEach(([bid, b]) => {
                 const have = st.bundles[bid];
                 if (have && have.v === b.v) { stats.fromCache++; return; }
                 const here = newer.filter(e => e.b === bid), mine = foreign.filter(e => e.b === bid);
-                if (!have || !covered || !here.length || here.some(e => e.id === "*") || mine.length > PATCH_LIMIT) download.push(bid);
+                if (!have || !covered || !here.length || mine.some(e => e.id === "*") || mine.length > PATCH_LIMIT) download.push(bid);
                 else patchable.push(bid);
             });
-            [...new Set(newer.filter(isOwn).map(e => e.s))].sort((a, b) => a - b).forEach(s => own.get(s).ops.forEach(b => {
-                const tgt = st.bundles[b.bid];
-                if (!tgt || download.includes(b.bid)) return;
-                Object.entries(b.sets).forEach(([id, d]) => { tgt.items[id] = d; });
-                b.dels.forEach(id => { delete tgt.items[id]; });
-            }));
             // Assets to re-read, each with the bundle of its latest entry (an asset can move between bundles).
             const patchIds = new Map();
             foreign.forEach(e => { if (e.id !== "*" && (patchable.includes(e.b) || download.includes(e.b))) patchIds.set(e.id, e.b); });
@@ -351,30 +645,61 @@ const Bundles = (() => {
             if (toRead.length > PATCH_LIMIT) { patchable.forEach(bid => download.push(bid)); patchable.length = 0; }
             patchable.forEach(bid => { st.bundles[bid].v = meta.bundles[bid].v; });
 
-            for (const bid of download) {
-                const doc = await store.getDoc("invBundles", bid).catch(() => null);
+            download.forEach(touchBundle);
+            // F7: downloads and catch-up reads go out a few at a time side by side, not one after another.
+            const bundleDocs = await inGroups(download, bid => store.getDoc("invBundles", bid).catch(() => null));
+            download.forEach((bid, i) => {
+                const doc = bundleDocs[i];
                 stats.reads++; stats.bundleDownloads++;
-                if (doc) st.bundles[bid] = { v: doc.v, cat: doc.cat, items: doc.items || {} };
+                // W2: keep the version the change record lists, not the record's own v (anyone signed in can write junk
+                // there; a record one save newer than the change record is simply patched again on the next notice).
+                const mv = meta.bundles[bid] && meta.bundles[bid].v;
+                if (doc) st.bundles[bid] = { v: mv !== undefined ? mv : doc.v, cat: doc.cat, items: doc.items || {} };
                 else delete st.bundles[bid];
-            }
+                touchBundle(bid);
+            });
+            const reread = [];
             for (const [id, bid] of patchIds) {
+                touched.add(id);
                 // Drop the asset from every other bundle; the bundle it now lives in gets the fresh copy.
                 Object.entries(st.bundles).forEach(([b, x]) => { if (b !== bid) delete x.items[id]; });
-                if (download.includes(bid)) continue;          // already fresh from the download
-                const doc = await store.getDoc("inventory", id).catch(() => null);
+                if (!download.includes(bid)) reread.push([id, bid]);   // a downloaded bundle is already fresh
+            }
+            const assetDocs = await inGroups(reread, ([id]) => store.getDoc("inventory", id).catch(() => null));
+            reread.forEach(([id, bid], i) => {
+                const doc = assetDocs[i];
                 stats.reads++; stats.assetReads++;
                 if (st.bundles[bid]) delete st.bundles[bid].items[id];
                 if (doc && visible(doc.category) && st.bundles[bid]) { const { id: _, ...data } = doc; st.bundles[bid].items[id] = data; }
-            }
-            Object.keys(st.bundles).forEach(bid => { if (!want.some(([w]) => w === bid)) delete st.bundles[bid]; });
+            });
+            if (stopped) return;
+            Object.keys(st.bundles).forEach(bid => { if (!wanted.has(bid)) { touchBundle(bid); delete st.bundles[bid]; } });
             st.seq = meta.seq;
-            if (!stopped) { emit(); save(); }
+            complete = want.every(([bid]) => st.bundles[bid]);
+            emit(); save();
         }
 
-        const unsub = store.watchDoc("invMeta", "changes", meta => {
-            queue = queue.then(() => apply(meta)).catch(err => { console.error("bundles", err); onErr && onErr(err); });
-        }, onErr);
-        return () => { stopped = true; stopLegacy(); try { unsub(); } catch (e) { /* ignore */ } clearTimeout(saveTimer); if (st) cache.put(key, st); };
+        const run = meta => { queue = queue.then(() => apply(meta)).catch(err => { console.error("bundles", err); fail(err); }); return queue; };
+        // R5 (change 6): while no page that shows stock is open, a change notice is only kept (the latest one): the edits it
+        // lists are fetched in one go when such a page opens (setInterest), which waits for that before drawing. The first
+        // notice is always applied, and the old way of reading stock (bundles not built) is never held.
+        let held = null;
+        interest = true;
+        // Y1: "doesn't exist" from this browser's memory only (offline) says nothing about the database: keep what is shown
+        // and wait for the server, never start the whole-inventory listener on it. (An older store.js passes no fromCache:
+        // then this is v6.7's behaviour.)
+        const unsub = store.watchDoc("invMeta", "changes", (meta, fromCache) => {
+            if (!meta && fromCache === true) return;
+            if (!interest && meta && st && !legacyUnsub) { held = meta; return; }
+            held = null; run(meta);
+        }, fail, { cacheFlag: true });
+        const mine = () => { if (stopped || !held) return null; const m = held; held = null; return run(m); };
+        resume = mine;
+        return () => {
+            stopped = true; held = null; if (resume === mine) resume = null; stopLegacy(); try { unsub(); } catch (e) { /* ignore */ } clearTimeout(saveTimer); if (st) cache.put(key, st);
+            // The next person to sign in on this tab starts from the browser copy, not from this session's memory.
+            synced.seq = -1; synced.bids = new Set(); synced.complete = false; ownTx.length = 0; ownIds.clear();
+        };
     }
 
     // ---------------------------------------------------------------- availability month bundles
@@ -413,7 +738,8 @@ const Bundles = (() => {
             // Save only what the server confirmed: a first answer from this browser's own memory can hold just a few profiles.
             inner = store.watchCol(spec.liveCol, where.length ? { where } : {}, (rows, fromCache) => { cb(rows); if (!fromCache) saveCopy(rows); }, onErr);
         };
-        const outer = store.watchDoc(spec.copyCol, spec.copyId, copy => {
+        const outer = store.watchDoc(spec.copyCol, spec.copyId, (copy, fromCache) => {
+            if (!copy && fromCache === true) return;       // Y1: not held in memory (offline) is not "no copy": wait for the server
             if (stopped || fullMode) return;
             const fresh = copy && copy.builtAt && (Date.now() - Date.parse(copy.builtAt) < MAX_AGE_MS) && (!spec.validFrom || copy.builtAt >= spec.validFrom);
             if (!fresh) return full();
@@ -422,14 +748,15 @@ const Bundles = (() => {
             if (since === innerSince && inner) return cb(merged());
             stopInner(); innerSince = since; changed = [];
             let first = true;
-            inner = store.watchCol(spec.liveCol, { where: [...where, ["updatedAt", ">", since]] }, rows => {
+            inner = store.watchCol(spec.liveCol, { where: [...where, ["updatedAt", ">", since]] }, (rows, fromCache) => {
                 changed = rows;
                 const all = merged();
                 cb(all);
+                if (fromCache) return;            // Y1: save a fresh copy only from what the server confirmed
                 if (first && rows.length > REFRESH_AFTER) saveCopy(all);
                 first = false;
             }, onErr);
-        }, () => { if (!stopped) full(); });
+        }, () => { if (!stopped) full(); }, { cacheFlag: true });
         return () => { stopped = true; stopInner(); try { outer(); } catch (e) { /* ignore */ } };
     }
 
@@ -440,8 +767,12 @@ const Bundles = (() => {
     }
 
     return {
-        MAX_ASSETS, OLD_KEEP_MS, ownTx, cachedList, build, expand, chunk, chunkOps, commitTx, index, stats, watchInventory, watchAvailMonth, watchCopy,
+        MAX_ASSETS, OLD_KEEP_MS, ownTx, cachedList, putCachedList, build, expand, chunk, chunkOps, commitTx, partialError, noteOwn, sinceOf, synced, index, stats, watchInventory, watchAvailMonth, watchCopy,
+        Fv, hasFv, resolve, toFs,
         setTrusted(fn) { trusted = fn; },
+        // R5 (change 6): is a page that shows stock open? Turning it on returns a promise of the held edits being applied
+        // (null when nothing was held), so the page can wait for it.
+        setInterest(on) { interest = !!on; return interest && resume ? resume() : null; },
         resetCache() { cache = null; }
     };
 })();

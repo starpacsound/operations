@@ -4,7 +4,7 @@
 // data the app already loads, plus two small reads while this page is open, for bookers only:
 // this week's jobs (to spot shows short of crew) and next month's availability copy (who hasn't filled it).
 // =====================================================================
-let todayWeekJobs = [], todayWeekUnsub = null;
+let todayWeekJobs = [], todayWeekUnsub = null, todayWeekFrom = "", todayMidnight = null;
 let todayNextGrid = [], todayGridUnsub = null, todayGridMonth = "";
 
 const mapsUrl = venue => "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(venue);
@@ -19,10 +19,19 @@ const shortRoles = j => (j.manpower || []).map(x => ({ role: x.role, need: +x.qt
 // between pages costs nothing; a live list only pays for what changes.
 function syncToday() {
     const on = currentView === "today" && !!profile;
+    // v6.8 (K7): the week follows the date: after midnight the next look at Today starts the new week's list
+    // (one read per show that week, once a day, and only for someone who looks at Today).
+    if (on && todayWeekUnsub && todayWeekFrom !== today()) stopTodayWeek();
     if (on && canSeeAll() && !todayWeekUnsub) {
+        todayWeekFrom = today();
         todayWeekUnsub = store.watchCol("jobs", { where: [["date", ">=", today()], ["date", "<=", addDays(6)]] },
             rows => { todayWeekJobs = rows; if (currentView === "today") requestRender(true); },
             err => { console.error(err); todayWeekJobs = []; });
+    }
+    // ...and a Today page left open is drawn again just after midnight (device time, like today()).
+    if (on && !todayMidnight) {
+        const t = new Date(); t.setHours(24, 0, 1, 0);
+        todayMidnight = setTimeout(() => { todayMidnight = null; if (currentView === "today") requestRender(true); }, Math.max(1000, t - Date.now()));
     }
     const next = addMonths(thisMonth(), 1);
     if (on && canBook() && (!todayGridUnsub || todayGridMonth !== next)) {
@@ -37,9 +46,13 @@ function stopTodayGrid() {
     if (todayGridUnsub) { try { todayGridUnsub(); } catch (e) { /* ignore */ } }
     todayGridUnsub = null; todayGridMonth = ""; todayNextGrid = [];
 }
-function stopToday() {
+function stopTodayWeek() {
     if (todayWeekUnsub) { try { todayWeekUnsub(); } catch (e) { /* ignore */ } }
-    todayWeekUnsub = null; todayWeekJobs = [];
+    todayWeekUnsub = null; todayWeekJobs = []; todayWeekFrom = "";
+}
+function stopToday() {
+    stopTodayWeek();
+    clearTimeout(todayMidnight); todayMidnight = null;
     stopTodayGrid();
 }
 
@@ -98,7 +111,7 @@ function todayTiles() {
     const tbc = loans.filter(isLoanTbcLong);
     if (tbc.length) tiles.push(todayTile("t-warn", "Loans with no return date (out over 30 days)", tbc.map(l => li(esc(l.borrowerName || l.requestedByName || ""), `out since ${esc(fmtDate(l.collectedAt || l.collectDate))}`)), "loans", "Set return dates"));
     if (canSeeAll()) {
-        const short = todayWeekJobs.filter(j => j.kind === "show" && shortRoles(j).length).sort(jobSort);
+        const short = todayWeekJobs.filter(j => j.kind === "show" && j.date >= today() && j.date <= addDays(6) && shortRoles(j).length).sort(jobSort);
         if (short.length) tiles.push(todayTile("t-warn", "Shows this week short of crew", short.map(j => li(`${esc(fmtDay(j.month, jobDay(j)))} · ${esc(j.title)}`, shortRoles(j).map(r => `${esc(r.role)} ${r.have}/${r.need}`).join(" "))), "availability", "Book crew"));
     }
     const out = shows.filter(s => s.status === "out" && (can("shows", "viewAll") || s.createdByUid === authUser.uid || onShowCrew(s)))

@@ -2,7 +2,7 @@
 Run:  npm run serve   (or: python3 -m http.server 8765 --directory public)
       python3 tests/e2e_demo.py [url] [screenshot-dir]
 """
-import datetime, os, sys, time
+import datetime, os, re, sys, time
 from playwright.sync_api import sync_playwright
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8765/index.html?demo"
@@ -54,6 +54,18 @@ def combo_pick(page, selector, typed, option_text=None):
 
 def ev(page, js):
     return page.evaluate(js)
+
+
+def fresh_page(browser, label, width=1280, height=800):
+    """A clean browser profile on the sign-in screen, for a block of checks that must not depend on the ones before it.
+    Its console and page errors are collected like the main page's. Close the returned context when done."""
+    ctx = browser.new_context(viewport={"width": width, "height": height}, color_scheme="dark")
+    pg = ctx.new_page()
+    pg.on("console", lambda m: m.type == "error" and "ERR_" not in m.text and errors.append(label + ": " + m.text))
+    pg.on("pageerror", lambda e: errors.append(label + ": " + str(e.stack or e)))
+    pg.on("dialog", lambda d: (errors.append(label + ": native dialog: " + d.message), d.dismiss()))
+    pg.goto(BASE); pg.wait_for_selector("#login-screen:not(.hidden)")
+    return ctx, pg
 
 
 def logs_has(page, js):
@@ -305,6 +317,7 @@ with sync_playwright() as p:
     check("finished round leaves Current rounds", page.locator(".round-chip", has_text="Warehouse").count() == 0)
     check("finishing clears the round's tick records", ev(page, f"store.getAll('checkTicks', {{ where: [['roundId', '==', {wh!r}]] }}).then(r => r.length)") == 0)
     page.click("[data-check-tab=history]")
+    page.wait_for_timeout(400)   # v6.8 R3: finished rounds load when History opens
     row = page.locator("#check-history tr", has_text="Test count")
     check("finished round saved to History", row.count() == 1 and "1/" in row.inner_text())
     with page.expect_download() as dl:
@@ -902,6 +915,7 @@ with sync_playwright() as p:
     # an asset that already has an open ticket just changes condition
     ev(page, f"switchView('catalogue')"); open_group(page, pick["model"])
     page.locator(sel).select_option("Available"); page.wait_for_timeout(200)
+    page.click("#dlg-ok"); page.wait_for_timeout(200)     # v6.8 (B10): leaving Faulty with the ticket still open warns first
     page.locator(sel).select_option("Faulty"); page.wait_for_timeout(200)
     check("faulty: with an open ticket already, Faulty is set without a second report", not page.is_visible("#lm-form") and asset(page, pick["label"], "condition") == "Faulty")
 
@@ -951,7 +965,8 @@ with sync_playwright() as p:
         with open(path, "w") as f:
             f.write("Type,Category,Brand,Model,Internal Asset No.,Serial No.,Condition\n")
             for i in range(n):
-                f.write(f"Detailed,{cat},Shure,ULXD2,{cat} #{i + 1},SN{i:05d},Available\n")
+                # v6.4: serials differ per category, so "Imp Drop" rows don't look like "Imp Test" assets (the look-alike warning)
+                f.write(f"Detailed,{cat},Shure,ULXD2,{cat} #{i + 1},{cat.split()[-1][0]}SN{i:05d},Available\n")
         return path
     def start_import(path, mode="append"):
         ev(page, "openImportModal()")
@@ -1010,6 +1025,15 @@ with sync_playwright() as p:
     # Replace all: keeps rows from the file, removes everything else
     f3 = csv_file(3, "Imp Drop", "imp3.csv")
     start_import(f3, "replace")
+    # v6.4: Replace all won't delete assets that still have an open loan, ticket or check report (the demo data has some)
+    n_before = ev(page, "inventory.length")
+    page.click("#import-go"); page.wait_for_timeout(500)
+    err = page.inner_text("#import-error")
+    check("v6.4: Replace all stops while assets it would remove have open paperwork, and says where to close it", "Nothing was imported" in err and ("Equipment Loans" in err or "Maintenance" in err)
+          and ev(page, "inventory.length") == n_before and not page.is_visible("#dlg-form"))
+    # with that paperwork closed (here: removed directly), Replace all goes ahead
+    ev(page, "store.commitPlain([...loans.filter(l => OPEN_LOAN.includes(l.status)).map(l => ({ op: 'delete', col: 'loans', id: l.id })), ...tickets.map(t => ({ op: 'delete', col: 'maintenance', id: t.id })), ...discrepancies.filter(d => d.status === 'pending').map(d => ({ op: 'delete', col: 'discrepancies', id: d.id }))])")
+    page.wait_for_timeout(400)
     page.click("#import-go"); dialog_ok(page); page.wait_for_selector("#import-modal.hidden", state="attached"); page.wait_for_timeout(300)
     check("import: Replace all leaves exactly the file's rows", ev(page, "inventory.length") == 3 and count("Imp Drop") == 3)
 
@@ -1051,9 +1075,10 @@ with sync_playwright() as p:
     check("v5.3: Today tiles for a Co-Admin", "Loans to approve" in tiles and "Gear still signed out" in tiles and "Shows this week short of crew" in tiles and "Jazz Night" in tiles
           and "no return date" in tiles and ("haven't filled" in tiles or "hasn't filled" in tiles))
     nm = ev(page, "addMonths(thisMonth(), 1)")
-    before = ev(page, f"reminders.filter(r => r.month === '{nm}').length")
+    # v6.8 R2: the reminders list loads on My Availability only, so the stored records are counted
+    before = ev(page, f"store.getAll('reminders').then(r => r.filter(x => x.month === '{nm}').length)")
     page.click("[data-today-remind]"); page.wait_for_timeout(300)
-    check("v5.3: Remind from Today sends next month's reminder", ev(page, f"reminders.filter(r => r.month === '{nm}').length") == before + 1)
+    check("v5.3: Remind from Today sends next month's reminder", ev(page, f"store.getAll('reminders').then(r => r.filter(x => x.month === '{nm}').length)") == before + 1)
     logout(page); login(page, "crew@showbase.com", stay=True); page.wait_for_timeout(400)
     check("v5.3: a maintenance call shows as the next booking", "maintenance call" in page.locator(".today-card .u-sub").first.inner_text())
     check("v5.3: teammate sees the shared list they didn't create", ev(page, "shows.some(s => s.id === 'job_job-1')") and not ev(page, "shows.some(s => s.id === 'show-1')"))
@@ -1484,7 +1509,7 @@ with sync_playwright() as p:
     check("v5.18: the up arrow moves a row up", order[:3] == [a2, a3, a1])
     page.locator(f".rack-frame [data-rackact=remove][data-ek='A:{a2}']").click(); page.wait_for_timeout(300)
     order = ev(page, f"placedEnts({loc['space']!r}, {loc['loc']!r}).map(e => e.items[0].id)")
-    check("v5.18: remove takes it out and the rest renumber 1, 2", order[:2] == [a3, a1] and ev(page, f"inventory.find(a => a.id === {a3!r}).rackPos") == 1)
+    check("v5.18: remove takes it out and the rest renumber 1, 2", order[:2] == [a3, a1] and ev(page, f"(buildRackNums(), shownPos(inventory.find(a => a.id === {a3!r})))") == 1)
     page.locator(f".rack-unplaced [data-rackact=place][data-ek='A:{a2}']").click(); page.wait_for_selector("#pl-form")
     page.select_option("#pl-pos", "0")
     page.click("#pl-form button[type=submit]"); page.wait_for_timeout(300)
@@ -1515,10 +1540,10 @@ with sync_playwright() as p:
     page.locator(".rack-selbar:not(.hidden) [data-rackact=todrawer]").first.click(); page.wait_for_selector("#dr-form")
     page.fill("#dr-name", "Drawer 1"); page.click("#dr-form button[type=submit]"); page.wait_for_timeout(400)
     check("v5.19: Move to drawer names both items", ev(page, f"['{ids_now[0]}', '{ids_now[1]}'].every(id => inventory.find(a => a.id === id).drawer === 'Drawer 1')"))
-    d = ev(page, f"(() => {{ const e = placedEnts({loc['space']!r}, {loc['loc']!r}).find(x => x.name === 'Drawer 1'); return e ? {{ n: e.items.length, pos: e.pos }} : null; }})()")
+    d = ev(page, f"(() => {{ const e = placedEnts({loc['space']!r}, {loc['loc']!r}).find(x => x.name === 'Drawer 1'); return e ? {{ n: e.items.length, pos: placedEnts({loc['space']!r}, {loc['loc']!r}).findIndex(x => x.key === e.key) + 1 }} : null; }})()")
     check("v5.19: the two items are one drawer with one position", d == {"n": 2, "pos": 2})
     ev(page, f"rackMoveEnt({loc['space']!r}, {loc['loc']!r}, 'D:drawer 1', 0)"); page.wait_for_timeout(400)
-    pos = ev(page, f"['{ids_now[0]}', '{ids_now[1]}', '{ids_now[2]}'].map(id => inventory.find(a => a.id === id).rackPos)")
+    pos = ev(page, f"(buildRackNums(), ['{ids_now[0]}', '{ids_now[1]}', '{ids_now[2]}'].map(id => shownPos(inventory.find(a => a.id === id))))")
     check("v5.19: moving the drawer moves both items to position 1 and pushes the other down", pos == [1, 1, 2])
     ev(page, f"rackPicture.add('L|{loc['space']}|{loc['loc']}'); renderRack()"); page.wait_for_timeout(200)
     pic = page.locator(f".rack-pic[data-space={loc['space']!r}][data-loc={loc['loc']!r}]")
@@ -1526,7 +1551,7 @@ with sync_playwright() as p:
     pic.locator("[data-drawer-toggle]").first.click(); page.wait_for_timeout(200)
     check("v5.19: opening the drawer lists its items", page.locator(f".rack-pic .u-item").count() == 2)
     page.locator("[data-rackact=down][data-ek='D:drawer 1']").click(); page.wait_for_timeout(400)
-    pos = ev(page, f"['{ids_now[0]}', '{ids_now[1]}', '{ids_now[2]}'].map(id => inventory.find(a => a.id === id).rackPos)")
+    pos = ev(page, f"(buildRackNums(), ['{ids_now[0]}', '{ids_now[1]}', '{ids_now[2]}'].map(id => shownPos(inventory.find(a => a.id === id))))")
     check("v5.19: the down arrow swaps the drawer with the next row", pos == [2, 2, 1])
     ev(page, f"rackPicture.delete('L|{loc['space']}|{loc['loc']}'); renderRack()"); page.wait_for_timeout(200)
     check("v5.19: list shows the drawer's position on its items", ev(page, f"shownPos(inventory.find(a => a.id === {ids_now[0]!r}))") == 2)
@@ -1628,7 +1653,8 @@ with sync_playwright() as p:
     ev(page, f"(() => {{ const a = inventory.find(x => x.id === {a1!r}); a.softwareAt = '2025-01-02T00:00:00.000Z'; renderSoftware(); }})()")
     check("v5.23: an old version date is greyed and says how long ago", page.locator("#sw-body tr.ip-old").count() == 1)
     check("v5.23: Members never get the pages by default; Co-Admins do (older profiles too)", ev(page, "effectivePerm({role:'Member', perm:{catalogue:{view:true}}}).net.view") is False and ev(page, "effectivePerm({role:'Co-Admin', perm:{catalogue:{view:true}}}).net.view") is True and ev(page, "effectivePerm({role:'Co-Admin', perm:{catalogue:{view:true}}}).net.manage") is False)
-    check("v5.23: IP and software are searchable in the catalogue", ev(page, "searchHay(inventory.find(a => a.ips)).includes('dante primary')"))
+    # v6.8 F2: rows keep their place after an edit (v6.7 moved an edited asset to the end), so pick the asset by its IPs
+    check("v5.23: IP and software are searchable in the catalogue", ev(page, "searchHay(inventory.find(a => /Dante primary/.test(a.ips || ''))).includes('dante primary')"))
     check("v6.2: template helper columns (Software 1, IP 1) are ignored; the grey Software column is read", ev(page, "csvRowsToItems([['Brand','Model','Software 1','Software 1 for','Software','IP 1','IP addresses'],['Yamaha','CL5','9.9','junk','V2.14.1 Console | V1.8 Remote app','1.1.1.1','192.168.1.20 Control']]).items[0].software") == "V2.14.1 Console\nV1.8 Remote app")
     check("v6: CSV round trip keeps several software entries", ev(page, "swFromCsv(swToCsv('V2.14.1 Console OS\\nV4.0 Dante firmware'))") == "V2.14.1 Console OS\nV4.0 Dante firmware")
     check("v5.23: CSV export/import round trip keeps multi-IP", ev(page, "ipsFromCsv(ipsToCsv('192.168.1.20 Control\\n10.20.5.14 Dante primary'))") == "192.168.1.20 Control\n10.20.5.14 Dante primary")
@@ -1774,6 +1800,867 @@ with sync_playwright() as p:
     logout(page); login(page, "admin@showbase.com", stay=True)
     ev(page, "gdWipe()"); page.wait_for_timeout(300)
     check("v5.27: Wipe removes saved guides from the device", ev(page, "gd.saved.size") == 0)
+    # ===== v6.3: one version number (public/js/version.js), shown in Settings and used by the service worker =====
+    ver = re.search(r'APP_VERSION = "(\d+\.\d+\.\d+)"', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "public", "js", "version.js"), encoding="utf-8").read()).group(1)
+    go(page, "branding"); page.wait_for_selector("#view-branding .app-version")
+    check("v6.3: Settings shows the version from version.js", ev(page, "APP_VERSION") == ver and page.inner_text("#view-branding .app-version").strip() == f"Showbase version {ver}")
+    check("v6.3: the version is shown once, below the other Settings panels", page.locator("#view-branding .app-version").count() == 1
+          and ev(page, "document.querySelector('#branding-form').lastElementChild.classList.contains('app-version')") is True)
+    logout(page); login(page, "coadmin@showbase.com", stay=True)
+    ev(page, "profile.perm.admin = { ...(profile.perm.admin || {}), conditions: true }; permCache.src = null; applyRoleVisibility()")
+    go(page, "branding"); page.wait_for_selector("#view-branding .app-version")
+    check("v6.3: a Co-Admin who only gets the conditions part of Settings sees the version too",
+          page.locator("#br-form").count() == 0 and page.locator("#cd-form").count() == 1 and page.inner_text("#view-branding .app-version").strip() == f"Showbase version {ver}")
+    logout(page)
+    # The service worker only runs on the live https site or with ?sw, so it gets its own clean browser profile here.
+    ctx2 = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="dark")
+    p2 = ctx2.new_page()
+    p2.on("console", lambda m: m.type == "error" and "ERR_" not in m.text and errors.append("sw page: " + m.text))
+    p2.on("pageerror", lambda e: errors.append("sw page: " + str(e.stack or e)))
+    p2.goto(BASE); p2.wait_for_selector("#login-screen:not(.hidden)")
+    check("v6.3: without ?sw (local demo runs) no service worker is registered", ev(p2, "navigator.serviceWorker.getRegistrations().then(r => r.length)") == 0)
+    # A saved copy left behind by an older version, as on a phone that installed v6.2.
+    ev(p2, "caches.open('showbase-v6.2.0').then(c => c.put('./old-file.txt', new Response('from an older version')))")
+    p2.goto(BASE + "&sw"); p2.wait_for_selector("#login-screen:not(.hidden)")
+    ev(p2, "navigator.serviceWorker.ready.then(() => true)")
+    names = []
+    for _ in range(40):
+        names = ev(p2, "caches.keys()")
+        if names == [f"showbase-v{ver}"] and ev(p2, "navigator.serviceWorker.getRegistration().then(r => !!(r && r.active && r.active.state === 'activated'))"):
+            break
+        p2.wait_for_timeout(250)
+    check("v6.3: the service worker names its saved copy after version.js", f"showbase-v{ver}" in names)
+    check("v6.3: a saved copy from an older version is cleared when the new one takes over", names == [f"showbase-v{ver}"])
+    check("v6.3: the service worker is registered with uncached update checks", ev(p2, "navigator.serviceWorker.getRegistration().then(r => r.updateViaCache)") == "none")
+    check("v6.3: the saved copy holds the page for opening with no signal", ev(p2, "caches.open('showbase-v' + APP_VERSION).then(c => c.match('./index.html')).then(r => !!r)") is True)
+    ev(p2, "navigator.serviceWorker.getRegistrations().then(rs => Promise.all(rs.map(r => r.unregister())))")
+    ctx2.close()
+
+    # ===== v6.4 (change 1): old CSV re-imports =====
+    # Its checks go between this line and the "end" line, in their own clean profile: ctx, pg = fresh_page(browser, "csv")
+    ctx, pg = fresh_page(browser, "csv")
+    import tempfile as _tf64
+    d64 = _tf64.mkdtemp(prefix="v64-")
+    OLD64 = ["Type", "Category", "Brand", "Model", "Description", "Code", "Serial No.", "Asset No.", "Internal Asset No.", "Quantity", "Item Space",
+             "Item Location", "Condition", "Year of Purchase", "Remarks", "Designation", "Drawer"]      # the layout before v6: no Software / IP columns
+
+    def f64(name, rows):
+        path = os.path.join(d64, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(",".join('"' + str(c).replace('"', '""') + '"' for c in r) for r in [OLD64] + rows))
+        return path
+
+    def r64(i, loc="Bay 1", desig=None, drawer=""):
+        return ["Detailed", "V64 Imp", "Yamaha", "QL1", "Digital mixer", "", f"V64S{i}", f"V64A{i}", f"QL1 #{i}", "1", "FOH Store", loc, "Available", "2022", "",
+                f"FOH {i}" if desig is None else desig, drawer]
+    p_old = f64("old.csv", [r64(i) for i in (1, 2, 3)])
+
+    def imp64(path, mode="append"):
+        pg.click("#import-btn"); pg.click("#import-menu [data-imp=device]"); pg.wait_for_selector("#import-modal:not(.hidden)")
+        pg.set_input_files("#csv-file-input", path); pg.check(f"input[name=importMode][value={mode}]"); pg.click("#import-go")
+
+    def done64():
+        pg.wait_for_selector("#import-modal.hidden", state="attached"); pg.wait_for_timeout(300)
+    q64 = lambda: ev(pg, "inventory.filter(a => a.category === 'V64 Imp').length")
+    a64 = lambda n: ev(pg, f"inventory.find(a => a.internalAssetNo === 'QL1 #{n}')")
+    # Stock held back, as on a slow connection: the app's own loading path, its first delivery delayed until released.
+    ev(pg, "window._hold = true; window._held = []; window._w64 = Bundles.watchInventory; Bundles.watchInventory = (s, o, cb, e) => _w64(s, o, (rows, info) => window._hold ? _held.push(() => cb(rows, info)) : cb(rows, info), e); 0")
+    login(pg, "admin@showbase.com")
+    ev(pg, "window._t64 = []; window._toast64 = toast; toast = (m, k) => { _t64.push(m); return _toast64(m, k); }; 0")
+    check("v6.4: (setup) stock is still loading", ev(pg, "invLoaded") is False and ev(pg, "inventory.length") == 0)
+    opened64 = []
+    for k in ("device", "detailed", "general"):
+        pg.click("#import-btn"); pg.click(f"#import-menu [data-imp={k}]"); pg.wait_for_timeout(150)
+        opened64.append(pg.is_visible("#import-modal") or pg.locator("#si-body").count() > 0)
+        ev(pg, "closeImportModal(true); closeDynModal(); 0"); pg.wait_for_timeout(100)
+    pg.click("#view-catalogue button.exporter-only"); pg.wait_for_timeout(150)
+    check("v6.4: while stock is loading, Import from device, both Sheet imports and Export say so and open nothing",
+          sum("still loading" in t for t in ev(pg, "_t64")) == 4 and not any(opened64))
+    ev(pg, "window._hold = false; _held.splice(0).forEach(f => f()); 0")
+    pg.wait_for_function("invLoaded && inventory.length > 0")
+    n64 = ev(pg, "inventory.length")
+    # a first import of an old-format file, then Software, IPs and rack positions given in the app
+    imp64(p_old); done64()
+    check("v6.4: a first import of an old-format file adds its rows with no questions", q64() == 3 and ev(pg, "inventory.length") == n64 + 3)
+    ids64 = [a64(i)["id"] for i in (1, 2, 3)]
+    ev(pg, f"updateAsset({ids64[0]!r}, {{ software: 'V2.14.1 Console OS\\nV1.2 Dante', ips: '192.168.1.20 Control\\n10.20.5.14 Dante primary' }})")
+    ev(pg, f"commitOps([{{ op: 'update', col: 'inventory', id: {ids64[0]!r}, data: {{ rackPos: 3, ...meta() }} }}, {{ op: 'update', col: 'inventory', id: {ids64[1]!r}, data: {{ rackPos: 4, ...meta() }} }}])")
+    pg.wait_for_timeout(300)
+    keep64 = {k: a64(1).get(k) for k in ("software", "softwareAt", "ips", "ipsAt", "rackPos")}
+    check("v6.4: (setup) the first asset has Software, IPs, their dates and a rack position", keep64["software"] and keep64["softwareAt"] and keep64["ips"] and keep64["ipsAt"] and keep64["rackPos"] == 3)
+    # the same old file again
+    imp64(p_old); pg.wait_for_selector("#dlg-form")
+    msg64 = pg.inner_text(".dialog-layer")
+    check("v6.4: importing the old file again shows New 0, Changed 0, Unchanged 3 before anything is saved", "New: 0" in msg64 and "Changed: 0" in msg64 and "Unchanged: 3" in msg64)
+    pg.click("#dlg-ok"); done64()
+    check("v6.4: ...nothing is saved and it says so", any("Nothing to import" in t for t in ev(pg, "_t64")) and q64() == 3)
+    check("v6.4: ...Software, IPs, their dates and the rack positions are kept", {k: a64(1).get(k) for k in keep64} == keep64 and a64(2).get("rackPos") == 4)
+    # one cell changed in the file (Designation, not part of how rows are matched)
+    imp64(f64("changed.csv", [r64(1), r64(2, desig="Monitor desk"), r64(3)])); pg.wait_for_selector("#dlg-form")
+    msg64 = pg.inner_text(".dialog-layer")
+    check("v6.4: one changed cell shows Changed 1, Unchanged 2", "New: 0" in msg64 and "Changed: 1" in msg64 and "Unchanged: 2" in msg64)
+    pg.click("#dlg-ok"); done64()
+    check("v6.4: ...only that cell changes; the asset keeps its rack position, the others their Software and IPs",
+          a64(2).get("designation") == "Monitor desk" and a64(2).get("rackPos") == 4 and {k: a64(1).get(k) for k in keep64} == keep64 and q64() == 3)
+    # a cell that rows are matched by (Item Location) edited in the file: the row is new, and looks like an asset already here
+    imp64(f64("edited.csv", [r64(1), r64(2, desig="Monitor desk"), r64(3, loc="Bay 7")])); pg.wait_for_selector("#dlg-form")
+    msg64 = pg.inner_text(".dialog-layer")
+    check("v6.4: a new row with the serial no of an asset already here is named first", "look like assets already here" in msg64 and "same serial no (V64S3)" in msg64)
+    pg.click("#dlg-cancel"); pg.wait_for_timeout(300)
+    check("v6.4: ...and Cancel adds nothing", q64() == 3 and pg.is_visible("#import-modal"))
+    ev(pg, "closeImportModal(true); 0")
+    # export then import: nothing to save
+    pg.select_option("#filter-category", "V64 Imp"); pg.wait_for_timeout(200)
+    with pg.expect_download() as dl:
+        pg.click("#view-catalogue button.exporter-only")
+    p_exp = os.path.join(d64, "export.csv"); dl.value.save_as(p_exp)
+    exp_text = open(p_exp, encoding="utf-8-sig").read()
+    check("v6.4: the export has Software and IPs, several entries joined with |", '"V2.14.1 Console OS | V1.2 Dante"' in exp_text and '"192.168.1.20 Control | 10.20.5.14 Dante primary"' in exp_text)
+    imp64(p_exp); pg.wait_for_selector("#dlg-form")
+    msg64 = pg.inner_text(".dialog-layer")
+    check("v6.4: the export imported again shows nothing to save", "New: 0" in msg64 and "Changed: 0" in msg64 and "Unchanged: 3" in msg64 and "Nothing to save" in msg64)
+    pg.click("#dlg-ok"); done64()
+    check("v6.4: ...Software, IPs and dates are as they were", {k: a64(1).get(k) for k in keep64} == keep64)
+    pg.select_option("#filter-category", "ALL"); pg.wait_for_timeout(200)
+    # Replace all, while assets it would remove are on an open loan
+    n64 = ev(pg, "inventory.length")
+    imp64(p_old, "replace"); pg.wait_for_timeout(500)
+    err64 = pg.inner_text("#import-error")
+    check("v6.4: Replace all is refused while an asset it would remove is on an open loan, nothing imported",
+          "Nothing was imported" in err64 and "Equipment Loans" in err64 and ev(pg, "inventory.length") == n64 and not pg.is_visible("#dlg-form"))
+    if pg.is_visible("#dlg-form"):
+        pg.click("#dlg-cancel"); pg.wait_for_timeout(200)
+    ev(pg, "closeImportModal(true); 0")
+    # a Co-Admin (import and add ticks, from the template) who may not edit Designation
+    logout(pg); login(pg, "coadmin@showbase.com")
+    ev(pg, "profile.editCols = profile.editCols.filter(k => k !== 'designation'); permCache.src = null; applyRoleVisibility(); 0")
+    check("v6.4: (setup) the Co-Admin has the import and add ticks", ev(pg, "can('catalogue', 'import') && can('catalogue', 'addDetailed') && !canEditCol('designation')"))
+    imp64(f64("co.csv", [r64(1, drawer="Drawer 2"), r64(2), r64(3)])); pg.wait_for_selector("#dlg-form")
+    msg64 = pg.inner_text(".dialog-layer")
+    check("v6.4: Co-Admin: a changed Drawer is Changed, the Designation they can't edit is left and they are told",
+          "Changed: 1" in msg64 and "Unchanged: 2" in msg64 and "1 value in columns you can't edit left as they are" in msg64)
+    pg.click("#dlg-ok"); done64()
+    check("v6.4: Co-Admin: ...Drawer saved, Designation as it was, Software, IPs and rack position kept",
+          a64(1).get("drawer") == "Drawer 2" and a64(2).get("designation") == "Monitor desk" and {k: a64(1).get(k) for k in keep64} == keep64)
+    ctx.close()
+    # ----- end of the v6.4 checks -----
+
+    # ===== v6.5 (change 2): two bookers at once =====
+    # Its checks go between this line and the "end" line, in their own clean profile: ctx, pg = fresh_page(browser, "bookings")
+    # "Another booker" (or the member on another device) is a save sent straight to the demo store while this page still
+    # holds its older copy (an open pop-up, a show picked a moment before).
+    ctx, pg = fresh_page(browser, "bookings")
+    login(pg, "coadmin@showbase.com", stay=True); pg.wait_for_timeout(300)
+    fm = ev(pg, "addMonths(thisMonth(), 3)"); fm2 = ev(pg, "addMonths(thisMonth(), 4)")
+    ev(pg, f"""store.commitPlain([['u-crew', 'Priya (restricted crew)'], ['u-member', 'Marcus']].map(([u, n]) => ({{ op: 'set', col: 'avail', id: u + '_{fm}', data: {{ uid: u, month: '{fm}', name: n,
+        casualId: '', avail: ['15', '16', '17', '18'], soft: [], conf: [], withdrawn: [], times: {{}}, updatedAt: nowIso(), updatedBy: 'x' }} }})).concat([
+        {{ op: 'set', col: 'jobs', id: 'v65-1', data: {{ kind: 'show', title: 'V65 Show', date: '{fm}-15', month: '{fm}', start: '10:00', end: '12:00', venue: 'LT2', venues: ['LT2'], notes: '', manpower: [{{ role: 'ST', qty: 3 }}], crew: [], crewUids: [] }} }},
+        {{ op: 'set', col: 'jobs', id: 'v65-2', data: {{ kind: 'show', title: 'V65 Gone', date: '{fm}-17', month: '{fm}', start: '10:00', end: '12:00', venue: 'LT2', venues: ['LT2'], notes: '', manpower: [], crew: [], crewUids: [] }} }},
+        {{ op: 'set', col: 'jobs', id: 'v65-3', data: {{ kind: 'show', title: 'V65 Other', date: '{fm}-18', month: '{fm}', start: '10:00', end: '12:00', venue: 'LT1', venues: ['LT1'], notes: '', manpower: [], crew: [], crewUids: [] }} }}]))""")
+    go(pg, "availability"); pg.click("[data-av-tab=team]"); pg.wait_for_timeout(150)
+    ev(pg, f"availMonth = '{fm}'; renderAvailability()"); pg.wait_for_timeout(300)
+    pg.click("[data-av-tab=shows]"); pg.wait_for_timeout(200)
+    # K6: a search on the Shows tab (a show name, so no person matches it) leaves the add-person list and "Booking…" working
+    pg.fill("#av-search", "V65 Show"); pg.wait_for_timeout(250)
+    grp = pg.locator(".job-group", has_text="V65 Show")
+    if grp.locator(".job-body").count() == 0: grp.locator(".job-head").click(); pg.wait_for_timeout(150)
+    grp = pg.locator(".job-group", has_text="V65 Show")
+    opts = grp.locator("[data-jb-person] option").all_inner_texts()
+    check("v6.5 K6: with a show searched, '+ Add someone free that day' still lists the free people", any("Priya" in o for o in opts) and any("Marcus" in o for o in opts))
+    # booker flow end to end: add from that list
+    if grp.locator("[data-jb-person] option[value='u-crew']").count():
+        grp.locator("[data-jb-person]").select_option("u-crew"); grp.locator("[data-jb-role]").fill("ST")
+        grp.locator("form.job-add button[type=submit]").click()
+    else: ev(pg, "addPersonToJob(monthJobs.find(j => j.id === 'v65-1'), 'u-crew', 'ST')")    # (only when K6 has failed above)
+    pg.wait_for_timeout(400)
+    check("v6.5: adding from the Shows list books them (show crew and their day)", ev(pg, f"Promise.all([store.getDoc('jobs', 'v65-1'), store.getDoc('avail', 'u-crew_{fm}')]).then(([j, a]) => j.crewUids.join() === 'u-crew' && a.soft.join() === '15')"))
+    grp = pg.locator(".job-group", has_text="V65 Show")
+    grp.locator("tr", has_text="Priya").locator("[data-jb-day]").first.click(); pg.wait_for_timeout(200)
+    check("v6.5 K6: 'Booking…' opens the booking pop-up while the search is set", pg.is_visible("#dm-form"))
+    ev(pg, "closeDynModal()"); pg.wait_for_timeout(100)
+    pg.fill("#av-search", ""); pg.wait_for_timeout(200)
+    # B7: Marcus is booked onto the show from the day pop-up while another booker adds Farah to it: both stay on it
+    ev(pg, "openDayModal(rosterPeople().find(r => r.uid === 'u-member'), '15')"); pg.wait_for_selector("#dm-form")
+    pg.click("[data-dm-pick='v65-1']"); pg.wait_for_timeout(100); pg.fill("#dm-role", "ST")
+    ev(pg, "store.getDoc('jobs', 'v65-1').then(j => store.commitPlain([{ op: 'update', col: 'jobs', id: 'v65-1', data: { crew: [...j.crew, { uid: 'u-coadmin', name: 'Farah (Co-Admin)', casualId: 'C10024', role: 'SE' }], crewUids: [...j.crewUids, 'u-coadmin'] } }]))")
+    pg.wait_for_timeout(150)
+    pg.click("#dm-form button[type=submit]"); pg.wait_for_timeout(400)
+    check("v6.5 B7: two bookers adding people to one show at once: everyone stays on it", ev(pg, "store.getDoc('jobs', 'v65-1').then(j => ['u-crew', 'u-coadmin', 'u-member'].every(u => j.crewUids.includes(u) && j.crew.some(c => c.uid === u)) && j.crew.length === 3)")
+          and not pg.is_visible("#dm-form"))
+    # B7: a booker books Marcus on the 16th from a grid copy that doesn't have the 15th booked yet: both days stay
+    ev(pg, f"""(async () => {{ const old = {{ id: 'u-member_{fm}', ...(await store.getDoc('avail', 'u-member_{fm}')), soft: [] }};
+        await saveDay({{ uid: 'u-member', name: 'Marcus', casualId: '', doc: old }}, '16', 'C', null, []); }})()"""); pg.wait_for_timeout(300)
+    check("v6.5 B7: a day booked from an older copy of the person's month keeps the day booked a moment before", ev(pg, f"store.getDoc('avail', 'u-member_{fm}').then(a => a.soft.join() === '15' && a.conf.join() === '16')"))
+    # K2: booking onto a show another booker deleted a moment ago is refused in plain words, and nothing is booked
+    ev(pg, "openDayModal(rosterPeople().find(r => r.uid === 'u-crew'), '17')"); pg.wait_for_selector("#dm-form")
+    pg.click("[data-dm-pick='v65-2']"); pg.wait_for_timeout(100); pg.fill("#dm-role", "ST")
+    ev(pg, "store.commitPlain([{ op: 'delete', col: 'jobs', id: 'v65-2' }])"); pg.wait_for_timeout(150)
+    pg.click("#dm-form button[type=submit]"); pg.wait_for_timeout(400)
+    check("v6.5 K2: booking onto a show deleted meanwhile is refused in plain words", "deleted a moment ago" in pg.inner_text("#toast-stack")
+          and ev(pg, f"store.getDoc('avail', 'u-crew_{fm}').then(a => !a.soft.includes('17'))"))
+    if pg.is_visible("#dm-form"): ev(pg, "closeDynModal()")
+    # K2: a role change in the show editor after the show was deleted is refused too
+    ev(pg, "store.commitPlain([{ op: 'set', col: 'jobs', id: 'v65-4', data: { kind: 'maint', title: 'V65 Call', date: '" + fm + "-16', month: '" + fm + "', start: '10:00', end: '12:00', venue: '', venues: [], notes: '', manpower: [], crew: [{ uid: 'u-crew', name: 'Priya', casualId: '', role: 'CRS' }], crewUids: ['u-crew'] } }])")
+    pg.wait_for_timeout(200)
+    ev(pg, "openJobEditor(monthJobs.find(j => j.id === 'v65-4'))"); pg.wait_for_selector("#je-form")
+    ev(pg, "store.commitPlain([{ op: 'delete', col: 'jobs', id: 'v65-4' }])"); pg.wait_for_timeout(200)
+    pg.fill("[data-crew-role='0']", "LX"); pg.click("#je-form button[type=submit]"); pg.wait_for_timeout(300)
+    check("v6.5 K2: a role change on a show deleted meanwhile is refused in plain words", pg.is_visible("#je-form") and "deleted a moment ago" in pg.inner_text("#je-error")
+          and ev(pg, "store.getDoc('jobs', 'v65-4').then(j => !j)"))
+    ev(pg, "closeDynModal()"); pg.wait_for_timeout(100)
+    # K5: Marcus is booked onto a new show on the 18th while another booker books him for that day: the second is refused
+    ev(pg, "openDayModal(rosterPeople().find(r => r.uid === 'u-member'), '18')"); pg.wait_for_selector("#dm-form")
+    pg.fill("#dm-title", "V65 Late"); pg.fill("#dm-start", "1900"); pg.fill("#dm-end", "2200")
+    combo_pick(pg, "#dm-venue", "lt2", "LT2"); pg.fill("#dm-role", "ST")
+    ev(pg, f"store.getDoc('avail', 'u-member_{fm}').then(a => store.commitPlain([{{ op: 'update', col: 'avail', id: 'u-member_{fm}', data: {{ soft: [...a.soft, '18'] }} }}]))")
+    pg.wait_for_timeout(150)
+    pg.click("#dm-form button[type=submit]"); pg.wait_for_timeout(400)
+    check("v6.5 K5: a second booker putting the same person on a show that day is refused", "booked on that day a moment ago" in pg.inner_text("#toast-stack")
+          and not ev(pg, "store.getAll('jobs').then(r => r.some(j => j.title === 'V65 Late'))"))
+    if pg.is_visible("#dm-form"): ev(pg, "closeDynModal()")
+    pg.wait_for_timeout(100)
+    # K4: deleting a show whose crew changed since the editor opened is refused; reopened, it deletes and frees everyone
+    ev(pg, "openJobEditor(monthJobs.find(j => j.id === 'v65-1'))"); pg.wait_for_selector("#je-form")
+    ev(pg, "store.getDoc('jobs', 'v65-1').then(j => store.commitPlain([{ op: 'update', col: 'jobs', id: 'v65-1', data: { crew: j.crew.filter(c => c.uid !== 'u-coadmin'), crewUids: j.crewUids.filter(u => u !== 'u-coadmin') } }]))")
+    pg.wait_for_timeout(150)
+    pg.click("#je-delete"); dialog_ok(pg); pg.wait_for_timeout(400)
+    check("v6.5 K4: deleting a show whose crew changed meanwhile is refused", ev(pg, "store.getDoc('jobs', 'v65-1').then(j => !!j)")
+          and pg.is_visible("#je-form") and "open it again" in pg.inner_text("#toast-stack"))
+    ev(pg, "closeDynModal()"); pg.wait_for_timeout(100)
+    ev(pg, "openJobEditor(monthJobs.find(j => j.id === 'v65-1'))"); pg.wait_for_selector("#je-form")
+    pg.click("#je-delete"); dialog_ok(pg); pg.wait_for_timeout(400)
+    check("v6.5 K4: reopened, the delete goes through and both people's day is free again", ev(pg, f"""Promise.all([store.getDoc('jobs', 'v65-1'), store.getDoc('avail', 'u-crew_{fm}'), store.getDoc('avail', 'u-member_{fm}')])
+        .then(([j, a, b]) => !j && !a.soft.includes('15') && !b.soft.includes('15') && b.conf.includes('16'))"""))
+    # K5: before the month's shows have loaded here, booking onto a show waits
+    ev(pg, """(() => { const real = store.watchCol; store.watchCol = function (col, q, cb, e) {
+        if (col !== 'jobs' || !q || !q.where || q.where[0][0] !== 'month') return real.apply(this, arguments);
+        store.watchCol = real; let first = true;
+        return real.call(store, col, q, (...a) => { if (first) { first = false; window._v65Release = () => cb(...a); return; } cb(...a); }, e); }; })()""")
+    pg.click("[data-av-tab=team]"); pg.wait_for_timeout(100)
+    ev(pg, f"availMonth = '{fm2}'; renderAvailability()"); pg.wait_for_timeout(200)
+    ev(pg, "openDayModal(rosterPeople().find(r => r.uid === 'u-member'), '20')"); pg.wait_for_selector("#dm-form")
+    pg.fill("#dm-title", "V65 Early"); pg.fill("#dm-start", "1000"); pg.fill("#dm-end", "1200")
+    combo_pick(pg, "#dm-venue", "lt2", "LT2"); pg.fill("#dm-role", "ST")
+    pg.click("#dm-form button[type=submit]"); pg.wait_for_timeout(250)
+    check("v6.5 K5: booking onto a show before that month's shows have loaded waits", "Still loading that month's shows" in ev(pg, "(document.getElementById('dm-error') || {}).textContent || ''")
+          and not ev(pg, "store.getAll('jobs').then(r => r.some(j => j.title === 'V65 Early'))"))
+    ev(pg, "window._v65Release && window._v65Release()"); pg.wait_for_timeout(200)
+    if pg.is_visible("#dm-form"): pg.click("#dm-form button[type=submit]"); pg.wait_for_timeout(400)
+    check("v6.5 K5: ...and once they have, it books", ev(pg, f"Promise.all([store.getAll('jobs'), store.getDoc('avail', 'u-member_{fm2}')]).then(([r, a]) => r.some(j => j.title === 'V65 Early' && j.crewUids.includes('u-member')) && a && a.soft.includes('20'))"))
+    if pg.is_visible("#dm-form"): ev(pg, "closeDynModal()")
+    # Member flow end to end, with a booker saving meanwhile
+    logout(pg)
+    # month not loaded: hold back the member's own availability list, as on a slow connection
+    ev(pg, """(() => { const real = store.watchCol; store.watchCol = function (col, q, cb, e) {
+        if (col !== 'avail' || !q || !q.where || q.where[0][0] !== 'uid') return real.apply(this, arguments);
+        store.watchCol = real; let first = true;
+        return real.call(store, col, q, (...a) => { if (first) { first = false; window._v65Mine = () => cb(...a); return; } cb(...a); }, e); }; })()""")
+    login(pg, "member@showbase.com", stay=True); pg.wait_for_timeout(300)
+    go(pg, "availability"); pg.wait_for_timeout(200)
+    ev(pg, f"availMonth = '{fm}'; renderAvailability()"); pg.wait_for_timeout(200)
+    # v6.8 R2: the page itself now waits ("Loading…") until the member's own records arrive, so no day can be tapped yet
+    if ev(pg, "document.getElementById('view-availability').classList.contains('lists-wait')"):
+        check("v6.5: before the member's own records have arrived, tapping a day waits instead of saving an empty month",
+              not pg.is_visible("[data-av-day='22']") and not pg.is_visible("#hp-form") and "Loading" in pg.inner_text("#view-availability")
+              and ev(pg, f"store.getDoc('avail', 'u-member_{fm}').then(a => a.conf.includes('16') && a.soft.includes('18') && !a.avail.includes('22'))"))
+    else:
+        pg.click("[data-av-day='22']"); pg.wait_for_timeout(250)
+        check("v6.5: before the member's own records have arrived, tapping a day waits instead of saving an empty month",
+              not pg.is_visible("#hp-form") and "Still loading your availability" in pg.inner_text("#toast-stack")
+              and ev(pg, f"store.getDoc('avail', 'u-member_{fm}').then(a => a.conf.includes('16') && a.soft.includes('18') && !a.avail.includes('22'))"))
+    ev(pg, "window._v65Mine && window._v65Mine()"); pg.wait_for_timeout(300)
+    ev(pg, f"availMonth = '{fm}'; renderAvailability()"); pg.wait_for_timeout(200)
+    pg.click("[data-av-day='22']"); pg.wait_for_selector("#hp-form")
+    # K1: while the member's pop-up is open, a booker soft-books them on the 23rd
+    ev(pg, f"store.getDoc('avail', 'u-member_{fm}').then(a => store.commitPlain([{{ op: 'update', col: 'avail', id: 'u-member_{fm}', data: {{ avail: [...a.avail, '23'], soft: [...a.soft, '23'] }} }}]))")
+    pg.wait_for_timeout(200)
+    seen = ev(pg, "(() => { window._v65Seen = []; const real = store.commit; store.commit = (ops, o) => { window._v65Seen.push(...ops.filter(x => x.col === 'avail').map(x => JSON.stringify(x.data))); store.commit = real; return real.call(store, ops, o); }; return true; })()")
+    pg.check("[name=hp][value=all]"); pg.click("#hp-form button[type=submit]"); pg.wait_for_timeout(400)
+    sent = ev(pg, "window._v65Seen")
+    check("v6.5 B7: the member's day save sends only the day added (no booking lists)", len(sent) == 1 and '"avail":{"__fv":"union","v":["22"]}' in sent[0] and '"soft"' not in sent[0] and '"conf"' not in sent[0])
+    check("v6.5 K1: a booking made while the member's pop-up was open stays, and the day is marked free",
+          ev(pg, f"store.getDoc('avail', 'u-member_{fm}').then(a => a.avail.includes('22') && a.soft.includes('23') && a.soft.includes('18') && a.conf.includes('16'))"))
+    # Withdraw from a soft day while a booker books another: only that day comes out
+    pg.click("[data-av-day='23']"); dialog_ok(pg); pg.wait_for_timeout(400)
+    check("v6.5: the member withdraws from one soft day; the other bookings stay", ev(pg, f"store.getDoc('avail', 'u-member_{fm}').then(a => !a.soft.includes('23') && a.withdrawn.includes('23') && a.soft.includes('18') && a.conf.includes('16'))"))
+    ctx.close()
+    # ----- end of the v6.5 checks -----
+
+    # ===== v6.6 (change 3): Shows Sheet delivery =====
+    # Its checks go between this line and the "end" line, in their own clean profile: ctx, pg = fresh_page(browser, "shows sheet")
+    ctx, pg = fresh_page(browser, "shows sheet")
+    login(pg, "admin@showbase.com", stay=True)
+    # Demo mode has no Shows script, so Roster is off; a stub transport stands in for the script here.
+    stub = lambda reply, ms: ev(pg, f"""(() => {{ window.__v66 = []; Roster.useTransport(async p => {{ window.__v66.push({{ who: authUser && authUser.uid, months: p.months.slice(),
+        notices: p.notices.slice() }}); return {reply}; }}, {ms}); }})()""")
+    def wait_sent(n=1, timeout=8000):
+        try: pg.wait_for_function(f"window.__v66 && window.__v66.length >= {n}", timeout=timeout)
+        except Exception: pass
+    ev(pg, "document.querySelectorAll('.toast').forEach(t => t.remove())")
+    # B14: the script's reply says two booking emails could not be sent: the booker is told, by name (as text)
+    stub("{ ok: true, months: p.months, emails: { sent: 1, unsent: 2, quotaOut: 2, unsentNames: ['Marcus', '<b>Farah</b>'] } }", 100)
+    ev(pg, "Roster.note({ uid: 'u-member', month: '2031-03', day: 3, now: 'C' }); Roster.push('2031-03')")
+    try:
+        pg.wait_for_selector(".toast:has-text('could not be sent')", timeout=8000)
+        mail_toast = pg.locator(".toast", has_text="could not be sent").first.inner_text()
+    except Exception:
+        mail_toast = ""
+    check("v6.6 B14: the booker sees how many booking emails were not sent and to whom (names as text)",
+          mail_toast.startswith("2 booking emails could not be sent (Marcus, <b>Farah</b>)") and "Today's email limit is used up" in mail_toast
+          and pg.locator(".toast b").count() == 0)
+    check("v6.6 P4: each booking notice sent to the script carries the time it was made",
+          ev(pg, "window.__v66.length === 1 && typeof window.__v66[0].notices[0].t === 'number' && Math.abs(Date.now() - window.__v66[0].notices[0].t) < 60000"))
+    # P3: the warning stays until dismissed, and newer messages do not push it out
+    ev(pg, "for (let i = 0; i < 6; i++) toast('v6.6 filler ' + i)")
+    check("v6.6 P3: the email warning is not pushed out by newer messages (they still keep only 4)",
+          pg.locator(".toast", has_text="could not be sent").count() == 1 and pg.locator(".toast", has_text="v6.6 filler").count() == 4)
+    pg.wait_for_timeout(4200)
+    check("v6.6 P3: ...it stays after the normal messages have gone", pg.locator(".toast", has_text="could not be sent").count() == 1
+          and pg.locator(".toast", has_text="v6.6 filler").count() == 0)
+    pg.locator(".toast", has_text="could not be sent").locator(".toast-x").click()
+    check("v6.6 P3: ...its close button dismisses it", pg.locator(".toast", has_text="could not be sent").count() == 0)
+    # an older script answers { ok: true } only: no warning
+    stub("{ ok: true }", 100)
+    ev(pg, "Roster.note({ uid: 'u-member', month: '2031-03', day: 4, now: 'S' }); Roster.push('2031-03')")
+    wait_sent(); pg.wait_for_timeout(200)
+    check("v6.6: an older Shows script's reply shows no warning", ev(pg, "window.__v66.length") == 1 and pg.locator(".toast.err").count() == 0)
+    # R1: a free-day save asks for no redraw; a save that changes a booked day does
+    m6 = ev(pg, "thisMonth()")
+    stub("{ ok: true }", 100)
+    ev(pg, f"""saveMine({m6!r}, {{ avail: [...new Set([...((myAvailDoc({m6!r}) || {{}}).avail || []), '28'])].sort() }}, [])""")
+    pg.wait_for_timeout(700)
+    check("v6.6 R1: saving free days only does not ask the Shows script for a redraw", ev(pg, "window.__v66.length") == 0)
+    # a reload keeps what was waiting, and the next opening sends it. Leaving the page sends at once (hidden), so the
+    # stub here never answers, as when the tab is closed before the script replies.
+    rk = ev(pg, "'sb_shows_pending_' + authUser.uid")
+    stub("await new Promise(() => {})", 60000)
+    ev(pg, "Roster.note({ uid: 'u-member', month: '2031-04', day: 5, now: 'C' }); Roster.push('2031-04')")
+    kept = ev(pg, f"JSON.parse(localStorage.getItem({rk!r}) || 'null')")
+    check("v6.6 R1: a waiting redraw and its booking notice are kept on the device", bool(kept) and kept["months"] == ["2031-04"] and len(kept["notices"]) == 1
+          and ev(pg, "window.__v66.length") == 0)
+    ev(pg, "document.dispatchEvent(new Event('visibilitychange')); 0")   # the page is still visible: nothing is sent
+    pg.reload(); pg.wait_for_selector("#login-screen:not(.hidden)")
+    login(pg, "admin@showbase.com", stay=True)
+    check("v6.6 R1: ...it is still there after a reload", (ev(pg, f"JSON.parse(localStorage.getItem({rk!r}) || 'null')") or {}).get("months") == ["2031-04"])
+    stub("{ ok: true }", 100)
+    ev(pg, "Roster.resume()")
+    wait_sent()
+    check("v6.6 R1: ...and the next opening sends the month and the notice, then forgets it",
+          ev(pg, "JSON.stringify(window.__v66.map(x => [x.who, x.months, x.notices.length]))") == '[["u-admin",["2031-04"],1]]'
+          and ev(pg, f"localStorage.getItem({rk!r})") is None)
+    # Signing out sends what is waiting first (the wait had 60 s to run), under that person's own sign-in
+    stub("{ ok: true }", 60000)
+    ev(pg, "Roster.push('2031-06')")
+    logout(pg)
+    check("v6.6: signing out sends what was waiting first, under that person's own sign-in",
+          ev(pg, "JSON.stringify(window.__v66.map(x => [x.who, x.months]))") == '[["u-admin",["2031-06"]]]' and ev(pg, f"localStorage.getItem({rk!r})") is None)
+    login(pg, "admin@showbase.com", stay=True)
+    # H4: when it could not be sent at sign-out (here the script never answers), sign-out clears what is waiting in memory;
+    # the next person's sign-in sends none of it; it goes at the first person's next sign-in
+    stub("await new Promise(() => {})", 60000)
+    ev(pg, "Roster.push('2031-05')")
+    logout(pg); login(pg, "member@showbase.com", stay=True)
+    stub("{ ok: true }", 60000)
+    ev(pg, "Roster.flush()"); pg.wait_for_timeout(300)
+    check("v6.6 H4: sign-out clears what was waiting: nothing of it goes with the next person's sign-in", ev(pg, "window.__v66.length") == 0
+          and (ev(pg, f"JSON.parse(localStorage.getItem({rk!r}) || 'null')") or {}).get("months") == ["2031-05"])
+    stub("{ ok: true }", 100)
+    logout(pg); login(pg, "admin@showbase.com", stay=True)
+    wait_sent()
+    check("v6.6 H4: ...the first person's next sign-in sends it, under their own sign-in",
+          ev(pg, "JSON.stringify(window.__v66.map(x => [x.who, x.months]))") == '[["u-admin",["2031-05"]]]' and ev(pg, f"localStorage.getItem({rk!r})") is None)
+    ev(pg, "Roster.useTransport(null); document.querySelectorAll('.toast').forEach(t => t.remove())")
+    logout(pg)
+    ctx.close()
+    # ----- end of the v6.6 checks -----
+
+    # ===== v6.7 (change 4): backup snapshot =====
+    # Its checks go between this line and the "end" line, in their own clean profile: ctx, pg = fresh_page(browser, "backup")
+    # Demo mode has the Sheets backup off, so this block checks only what the browser shows: the chip wording, the
+    # "Backup now" messages (fed the script's possible answers), and that demo never queues anything. The queue itself
+    # and the script are covered by tests/backup_queue.test.cjs and tests/backup_sheet.test.cjs. Demo data lives in
+    # this page only, so the save below does not reach the other blocks.
+    ctx, pg = fresh_page(browser, "backup")
+    ev(pg, "localStorage.setItem('sb_backup_outbox_v1', JSON.stringify([{ kind: 'asset', op: 'upsert', id: 'x1', data: { id: 'x1' } }]))")
+    login(pg, "admin@showbase.com", stay=True)
+    check("v6.7: demo shows the backup chip as off for demo, and no Backup now button",
+          pg.inner_text("#backup-badge").strip() == "Backup: demo" and not pg.is_visible("#backup-now") and ev(pg, "Backup.snapshot()") is False)
+    a0 = ev(pg, "inventory[0].id")
+    ev(pg, f"commitOps([{{ op: 'update', col: 'inventory', id: {a0!r}, data: {{ remarks: 'v6.7 backup check' }} }}])"); pg.wait_for_timeout(300)
+    check("v6.7: a save in demo queues nothing for the backup, and the old shared list is left alone",
+          ev(pg, "Object.keys(localStorage).filter(k => k.startsWith('sb_backup_outbox_v2_')).length") == 0 and ev(pg, "localStorage.getItem('sb_backup_outbox_v1') !== null"))
+    ev(pg, "renderBackupBadge({ enabled: true, demo: false, pending: 0, parked: 2, busy: false, error: null, lastOk: null })")
+    check("v6.7: the chip says when changes were set aside, and that they are tried again",
+          pg.inner_text("#backup-badge").strip() == "Backup: 2 set aside" and "tried again each time you open it" in (pg.get_attribute("#backup-badge", "title") or ""))
+    ev(pg, "renderBackupBadge({ enabled: true, demo: false, pending: 3, parked: 0, busy: false, error: 'Lock timeout', lastOk: null })")
+    check("v6.7: the retrying chip says the changes wait on this device", pg.inner_text("#backup-badge").strip() == "Backup: retrying (3)"
+          and "queued on this device" in (pg.get_attribute("#backup-badge", "title") or ""))
+    ev(pg, "renderBackupBadge({ enabled: true, demo: false, pending: 0, parked: 0, busy: false, error: null, lastOk: '2026-12-09T07:02:11.000Z' })")
+    check("v6.7: the OK chip gives the last backup time in SGT", pg.get_attribute("#backup-badge", "title") == "Last backup 15:02 SGT")
+    ev(pg, "renderBackupBadge({ enabled: false, demo: true })")
+    ev(pg, "reportSnapshot({ ok: true, count: 4041, at: '2026-12-09T07:02:11.000Z' })"); pg.wait_for_timeout(100)
+    check("v6.7: Backup now done: the Admin sees the count and the time in SGT",
+          "Full backup done: 4,041 assets at 15:02 SGT." in pg.inner_text("#toast-stack") and pg.get_attribute("#backup-now", "title") == "Full backup done: 4,041 assets at 15:02 SGT.")
+    ev(pg, "document.querySelectorAll('.toast').forEach(t => t.remove()); reportSnapshot({ ok: true, count: 4041, at: '2026-12-09T07:02:11.000Z', twice: 2 })"); pg.wait_for_timeout(100)
+    check("v6.7: Backup now that found assets stored twice says so, says what to do, and stays until closed",
+          "2 assets are stored twice in the stock bundles (the newer copy was kept): run Rebuild bundles in Settings." in pg.inner_text("#toast-stack"))
+    pg.wait_for_timeout(4500)
+    check("v6.7: ...it is still on screen after the usual few seconds", "stored twice" in pg.inner_text("#toast-stack"))
+    ev(pg, "document.querySelectorAll('.toast').forEach(t => t.remove())")
+    ev(pg, "reportSnapshot({ ok: false, error: 'Stock was being changed while the backup ran, so nothing was written. It will try again in a minute.' })"); pg.wait_for_timeout(100)
+    check("v6.7: Backup now that did not run says why", pg.locator("#toast-stack .toast.err", has_text="Full backup did not run: Stock was being changed").count() == 1)
+    ev(pg, "document.querySelectorAll('.toast').forEach(t => t.remove()); reportSnapshot({ ok: false, gaveUp: true, error: 'Stock was being changed while the backup ran, so nothing was written. It will try again in a minute.' })"); pg.wait_for_timeout(100)
+    check("v6.7: Backup now given up after its tries says so and asks to press again later",
+          pg.locator("#toast-stack .toast.err", has_text="Full backup stopped after 6 tries: Stock was being changed while the backup ran, so nothing was written. Press Full backup again later.").count() == 1)
+    ev(pg, "document.querySelectorAll('.toast').forEach(t => t.remove()); reportSnapshot({ ok: false, gaveUp: true, error: 'The stock bundles are out of step, so nothing was written. If Rebuild bundles is running in Settings, wait for it to finish. If not, run it, then press Full backup again.' })"); pg.wait_for_timeout(100)
+    check("v6.7: ...and when the bundles are out of step it says to rebuild, once",
+          pg.inner_text("#toast-stack").count("ress Full backup again") == 1 and "run it, then press Full backup again." in pg.inner_text("#toast-stack"))
+    ev(pg, "document.querySelectorAll('.toast').forEach(t => t.remove())")
+    ev(pg, "reportSnapshot({ ok: true, sent: true })"); pg.wait_for_timeout(100)
+    check("v6.7: an older backup script's answer gives no made-up count", "Full backup sent to the backup Sheet" in pg.inner_text("#toast-stack")
+          and pg.get_attribute("#backup-now", "title") == "Full backup sent to the backup Sheet")
+    ctx.close()
+    # ----- end of the v6.7 checks -----
+
+    # ===== v6.8 (change 5: big saves and stock sync) =====
+    # B6 / H1: a Co-Admin's (non-Admin) big save goes in self-contained parts of 8 assets; one that stops part-way says how
+    # far it got and the same button finishes it; after a reload (memory lost) the loan itself shows what is already done.
+    ctx, pg = fresh_page(browser, "v6.8a")
+    login(pg, "coadmin@showbase.com")
+    free = ev(pg, """(() => { const busy = new Set(loans.flatMap(l => (l.assigned || []).map(u => u.assetId)));
+        return inventory.filter(a => a.condition === 'Available' && !isGeneral(a) && !busy.has(a.id) && !tickets.some(t => t.assetId === a.id)).map(a => a.id); })()""")
+    check("v6.8 B6: the demo has enough free units for the big-save checks", len(free) >= 10)
+    units10 = free[:10]
+    ev(pg, """store.commit([{ op: 'set', col: 'loans', id: 'loan-h1', data: { requestedByUid: 'u-member', requestedBy: 'member@showbase.com', requestedByName: 'Marcus',
+        borrowerName: 'Marcus', source: 'request', requestedAt: nowIso(), items: [{ name: 'Mixed kit', brand: '', model: '', category: '', qty: 10 }],
+        collectDate: today(), returnDate: today(), reason: 'Big show', status: 'requested', assigned: [], history: [] } }])""")
+    pg.wait_for_timeout(200)
+
+    def fill_slots(ids):
+        ev(pg, f"""(() => {{ const ids = {ids!r}; const free = Array.from(document.querySelectorAll("#la-form input[data-combo='loanAsset']")).filter(i => !i.dataset.assetId);
+            ids.forEach((id, k) => {{ const a = assetById(id); free[k].value = assetLabel(a); free[k].dataset.assetId = id; }}); }})()""")
+
+    def loan_logs(action):
+        return ev(pg, f"store.getAll('logs').then(r => r.filter(x => x.ticketId === 'loan-h1' && x.action === {action!r}).length)")
+
+    ev(pg, "openLoanApprove(loans.find(l => l.id === 'loan-h1'))"); pg.wait_for_selector("#la-form")
+    fill_slots(units10)
+    ev(pg, "store._failPart = p => p === 1")          # the second part is lost (no signal)
+    pg.click("#la-form button[type=submit]"); pg.wait_for_timeout(500)
+    msg = pg.inner_text("#la-error")
+    on_loan = ev(pg, f"{units10!r}.filter(id => assetById(id).condition === 'On Loan').length")
+    check("v6.8 B6: a 10-unit approval by a Co-Admin that stops part-way says how much was saved and that pressing again finishes it",
+          "Saved 8 of 10 assets, then stopped (Connection lost (demo))" in msg and "press the same button again to save the rest" in msg)
+    check("v6.8 B6: ...the first part is whole (8 units On Loan, each logged once) and the loan itself is not changed yet",
+          on_loan == 8 and loan_logs("Loan approved") == 8 and ev(pg, "loans.find(l => l.id === 'loan-h1').status") == "requested")
+    # H1: a reload loses the kept rest (memory only): the loan screen shows the set-aside units instead.
+    ev(pg, "store._failPart = null; unfinishedSaves.clear(); closeDynModal()"); pg.wait_for_timeout(150)
+    ev(pg, "openLoanApprove(loans.find(l => l.id === 'loan-h1'))"); pg.wait_for_selector("#la-form")
+    picked = ev(pg, "Array.from(document.querySelectorAll(\"#la-form input[data-combo='loanAsset']\")).filter(i => i.dataset.assetId).length")
+    check("v6.8 H1: after a reload, Approve says units are already set aside for this loan and picks them",
+          "8 units already set aside for this loan by an approval that stopped part-way are picked below" in pg.inner_text("#la-form") and picked == 8)
+    fill_slots(units10[8:])
+    pg.click("#la-form button[type=submit]"); pg.wait_for_timeout(500)
+    lo = ev(pg, "loans.find(l => l.id === 'loan-h1')")
+    check("v6.8 H1: ...approving then finishes it: loan approved with all 10 units, none moved or logged twice",
+          not pg.is_visible("#la-form") and lo["status"] == "approved" and len(lo["assigned"]) == 10
+          and all(u["prevCondition"] == "Available" for u in lo["assigned"])
+          and ev(pg, f"{units10!r}.every(id => assetById(id).condition === 'On Loan')") and loan_logs("Loan approved") == 10)
+    # Receive that stops part-way, then pressed again after a reload: units already back are not changed or logged again.
+    ev(pg, "openLoanReceive(loans.find(l => l.id === 'loan-h1'))"); pg.wait_for_selector("#rc-form")
+    ev(pg, "store._failPart = p => p === 1")
+    pg.click("#rc-form button[type=submit]"); pg.wait_for_timeout(500)
+    back = ev(pg, f"{units10!r}.filter(id => assetById(id).condition === 'Available').length")
+    check("v6.8 B6: a Receive that stops part-way has 8 units back, the loan still out", back == 8 and loan_logs("Loan returned") == 8
+          and ev(pg, "loans.find(l => l.id === 'loan-h1').status") == "approved" and "Saved 8 of 10 assets" in pg.inner_text("#rc-error"))
+    ev(pg, "store._failPart = null; unfinishedSaves.clear(); closeDynModal()"); pg.wait_for_timeout(150)
+    ev(pg, "openLoanReceive(loans.find(l => l.id === 'loan-h1'))"); pg.wait_for_selector("#rc-form")
+    pg.click("#rc-form button[type=submit]"); pg.wait_for_timeout(500)
+    check("v6.8 H1: Receive pressed again after a reload closes the loan without moving or logging the 8 done units again",
+          ev(pg, "loans.find(l => l.id === 'loan-h1').status") == "returned" and loan_logs("Loan returned") == 10
+          and ev(pg, f"{units10!r}.every(id => assetById(id).condition === 'Available')"))
+    # H1: a stopped approval, then Reject: the set-aside units go back on the shelf.
+    ev(pg, """store.commit([{ op: 'set', col: 'loans', id: 'loan-h2', data: { requestedByUid: 'u-member', requestedBy: 'member@showbase.com', requestedByName: 'Marcus',
+        borrowerName: 'Marcus', source: 'request', requestedAt: nowIso(), items: [{ name: 'Mixed kit', brand: '', model: '', category: '', qty: 10 }],
+        collectDate: today(), returnDate: today(), reason: '', status: 'requested', assigned: [], history: [] } }])""")
+    pg.wait_for_timeout(200)
+    ev(pg, "openLoanApprove(loans.find(l => l.id === 'loan-h2'))"); pg.wait_for_selector("#la-form")
+    fill_slots(units10)
+    ev(pg, "store._failPart = p => p === 1")
+    pg.click("#la-form button[type=submit]"); pg.wait_for_timeout(500)
+    ev(pg, "store._failPart = null; unfinishedSaves.clear(); closeDynModal()"); pg.wait_for_timeout(150)
+    ev(pg, "void rejectLoan(loans.find(l => l.id === 'loan-h2'))")
+    dialog_ok(pg, "Kit needed elsewhere"); pg.wait_for_timeout(400)
+    check("v6.8 H1: rejecting a loan whose approval stopped part-way puts its set-aside units back to Available",
+          ev(pg, "loans.find(l => l.id === 'loan-h2').status") == "rejected" and ev(pg, f"{units10!r}.every(id => assetById(id).condition === 'Available')"))
+    # B6: through the fault report dialog itself; the rest of a stopped report is sent as it was, so a changed pick of
+    # assets is refused with a plain message (never a silently dropped report), and the same pick finishes it.
+    # (ten throw-away units of its own, removed again below, so the demo stock the later checks use is left as it was)
+    ids10 = ["h5f-%d" % i for i in range(10)]
+    ev(pg, "store.commit(%s.map((id, i) => ({ op: 'set', col: 'inventory', id, data: { category: 'Cables', brand: 'H5', model: 'Test lead', serialNo: 'H5F' + i, condition: 'Available', ...meta() } })))" % repr(ids10))
+    pg.wait_for_timeout(300)
+    check("v6.8 B6: the demo has 10 more free units for the fault report dialog check", ev(pg, "%s.every(id => assetById(id))" % repr(ids10)))
+    ev(pg, "openLogMaintenance()"); pg.wait_for_selector("#lm-form")
+    pick = "(id => document.querySelector('#lm-search').dispatchEvent(new CustomEvent('combo:pick', { detail: { data: assetById(id) }, bubbles: true })))"
+    ev(pg, f"{ids10[:9]!r}.forEach({pick})")
+    pg.fill("#lm-desc", "Hums")
+    if pg.locator('input[name="lm-mode"][value="request"]').count():
+        pg.check('input[name="lm-mode"][value="request"]')
+    ev(pg, "store._failPart = p => p === 1")
+    pg.click("#lm-form button[type=submit]"); pg.wait_for_timeout(500)
+    ev(pg, "store._failPart = null")
+    stopped = pg.inner_text("#lm-error") if pg.is_visible("#lm-error") else ""
+    ev(pg, f"{pick}({ids10[9]!r})")
+    pg.click("#lm-form button[type=submit]"); pg.wait_for_timeout(300)
+    changed = pg.inner_text("#lm-error") if pg.is_visible("#lm-error") else ""
+    mine9 = "tickets.filter(t => %s.includes(t.assetId)).length" % repr(ids10)
+    check("v6.8 B6: a stopped fault report with a changed pick of assets is refused with a plain message, nothing sent",
+          "Saved 8 of 9 assets" in stopped and "Part of this report is already saved" in changed and ev(pg, mine9) == 8)
+    if pg.is_visible("#lm-form"):
+        pg.click(f"#lm-form [data-remove='{ids10[9]}']"); pg.wait_for_timeout(100)
+        pg.click("#lm-form button[type=submit]"); pg.wait_for_timeout(500)
+    check("v6.8 B6: ...the same pick then finishes it (9 reports, none twice)", not pg.is_visible("#lm-form") and ev(pg, mine9) == 9)
+    if pg.is_visible("#lm-form"):
+        ev(pg, "closeDynModal()")
+    ev(pg, "unfinishedSaves.clear(); store.commit([...tickets.filter(t => %s.includes(t.assetId)).map(t => ({ op: 'delete', col: 'maintenance', id: t.id })), ...%s.map(id => ({ op: 'delete', col: 'inventory', id }))])" % (repr(ids10), repr(ids10)))
+    pg.wait_for_timeout(300)
+    # B6: a Member's 12-asset fault report, stopped part-way, finished by pressing Submit again.
+    logout(pg); login(pg, "member@showbase.com")
+    ids12 = ev(pg, "inventory.filter(a => a.condition === 'Available' && !isGeneral(a) && !a.faultStatus && !tickets.some(t => t.assetId === a.id)).slice(0, 12).map(a => a.id)")
+    ev(pg, "openLogMaintenance()"); pg.wait_for_selector("#lm-form")
+    sel = ev(pg, f"""(() => {{ const ops = []; {ids12!r}.forEach(id => ops.push(...newTicketOps(assetById(id), {{ logType: 'Fault', requestedCondition: 'Faulty', newSpace: '', newLocation: '', maintDate: today(), faultDescription: 'Crackles' }}, 'request')));
+        window.__h5ops = ops; return ops.length; }})()""")
+    ev(pg, "closeDynModal()")
+    ev(pg, "store._failPart = p => p === 1")
+    first = ev(pg, "commitOps(window.__h5ops, { resume: 'h5-fault' }).then(() => 'ok', e => friendlyError(e))")
+    ev(pg, "store._failPart = null"); pg.wait_for_timeout(200)
+    mine = "tickets.filter(t => %s.includes(t.assetId)).length" % repr(ids12)
+    check("v6.8 B6: a Member's 12-asset fault report that stops part-way keeps 8 whole reports (asset Faulty with its ticket)",
+          sel == 36 and first.startswith("Saved 8 of 12 assets") and ev(pg, mine) == 8
+          and ev(pg, f"{ids12!r}.filter(id => assetById(id).faultStatus === 'pending').length") == 8)
+    again = ev(pg, "commitOps([], { resume: 'h5-fault' }).then(() => 'ok', e => friendlyError(e))"); pg.wait_for_timeout(200)
+    check("v6.8 B6: ...pressing Submit again sends just the other 4 (12 reports, none twice)", again == "ok" and ev(pg, mine) == 12
+          and ev(pg, f"{ids12!r}.every(id => assetById(id).faultStatus === 'pending')"))
+    ev(pg, "store._failPart = p => p === 1")
+    ev(pg, "commitOps(%s.map(id => ({ op: 'update', col: 'inventory', id, data: { remarks: 'left ' + id } })), { resume: 'h5-left' }).catch(() => 0)" % repr(ids12))
+    ev(pg, "store._failPart = null")
+    kept = ev(pg, "unfinishedSaves.has('h5-left')")
+    logout(pg); login(pg, "member@showbase.com")
+    check("v6.8 B6: signing out drops the kept rest of a stopped save (the next person can't send it)", kept and not ev(pg, "unfinishedSaves.size"))
+    ctx.close()
+    errors[:] = [e for e in errors if "Connection lost (demo)" not in e]   # the lost part of the B6 checks is logged on purpose
+    # ----- end of the v6.8a checks -----
+
+    # ===== v6.8 (change 6: opening and redraw) =====
+    ctx, pg = fresh_page(browser, "v6.8b")
+    login(pg, "admin@showbase.com", stay=True); pg.wait_for_timeout(400)
+    # R2 / H9: every page an Admin can open draws once its lists are in (none is left on Loading…), the v6 pages included
+    stuck = []
+    for v in ["catalogue", "rack", "check", "ip", "sw", "guides", "guidesmanage", "maintenance", "loans", "shows", "availability", "events", "logs", "users", "branding", "today"]:
+        if pg.locator(f".nav-item[data-view={v}]:not(.hidden)").count():
+            go(pg, v); pg.wait_for_timeout(300)
+            if ev(pg, f"document.getElementById('view-{v}').classList.contains('lists-wait')"): stuck.append(v)
+    check("v6.8 R2/H9: every page draws for an Admin, IP, Software and Guides included (none left on Loading…)", not stuck)
+    go(pg, "ip"); pg.wait_for_timeout(200)
+    check("v6.8 R2: the IP page lists the IPs from stock", ev(pg, "document.getElementById('view-ip').innerText.length > 40"))
+    # R5: on a page that shows no stock, stock edits wait; opening a stock page brings them in before it draws
+    go(pg, "availability"); pg.wait_for_timeout(200)
+    a0 = ev(pg, "inventory[0].id")
+    ev(pg, f"commitOps([{{ op: 'update', col: 'inventory', id: {a0!r}, data: {{ remarks: 'v6.8 R5 held' }} }}])"); pg.wait_for_timeout(500)
+    held = ev(pg, f"inventory.find(a => a.id === {a0!r}).remarks") != "v6.8 R5 held"
+    go(pg, "catalogue"); pg.wait_for_timeout(500)
+    check("v6.8 R5: a stock edit waits while My Availability is open, and is in as soon as the catalogue opens",
+          held and ev(pg, f"inventory.find(a => a.id === {a0!r}).remarks") == "v6.8 R5 held"
+          and not ev(pg, "document.getElementById('view-catalogue').classList.contains('lists-wait')"))
+    # F1: a list change does not redraw the page under an open pop-up; it does as soon as the pop-up closes
+    ev(pg, "window._f1n = 0; window._f1r = VIEWS.catalogue.render; VIEWS.catalogue.render = () => { window._f1n++; window._f1r(); }")
+    ev(pg, "(window._f1p = uiConfirm({ title: 'F1 check', message: 'Pop-up open' }), 0)"); pg.wait_for_selector("#dlg-form")
+    pg.wait_for_timeout(300); ev(pg, "window._f1n = 0")   # anything drawn while the pop-up was opening does not count
+    ev(pg, "dataChanged('tickets')"); pg.wait_for_timeout(400)
+    under = ev(pg, "window._f1n")
+    pg.click("#dlg-cancel") if pg.locator("#dlg-cancel").count() else pg.keyboard.press("Escape")
+    pg.wait_for_timeout(500)
+    check("v6.8 F1: a list change waits while a pop-up is open, and the page is redrawn when it closes", under == 0 and ev(pg, "window._f1n") >= 1)
+    ev(pg, "window._f1n = 0"); ev(pg, "dataChanged('availMine')"); pg.wait_for_timeout(300)
+    check("v6.8 F1: a change to a list the catalogue does not show does not redraw it", ev(pg, "window._f1n") == 0)
+    ev(pg, "VIEWS.catalogue.render = window._f1r")
+    # F1: typing in a box the page drew is never interrupted; a box only clicked into lets the page catch up after 5 s
+    go(pg, "branding"); pg.wait_for_timeout(200)
+    ev(pg, "window._f1n = 0; window._f1r = VIEWS.branding.render; VIEWS.branding.render = () => { window._f1n++; window._f1r(); }")
+    pg.click("#br-name"); pg.keyboard.press("End"); pg.keyboard.type(" typed")
+    pg.wait_for_timeout(300); ev(pg, "window._f1n = 0")   # anything drawn while arriving on the page does not count
+    ev(pg, "dataChanged('shows')"); pg.wait_for_timeout(5600)
+    check("v6.8 F1: typing in a Settings box is not interrupted by a list change, even after 5 s",
+          ev(pg, "window._f1n") == 0 and ev(pg, "document.activeElement.id") == "br-name" and pg.input_value("#br-name").endswith(" typed"))
+    pg.click("#view-branding .view-head") if pg.locator("#view-branding .view-head").count() else ev(pg, "document.activeElement.blur()")
+    pg.wait_for_timeout(400)
+    check("v6.8 F1: ...and the page catches up once the box is left", ev(pg, "window._f1n") >= 1)
+    ev(pg, "VIEWS.branding.render = window._f1r; brandDraft = null; renderBranding()"); pg.wait_for_timeout(100)
+    # Sign-out, then someone else on the same device: nothing of the last person's lists or held stock carries over
+    go(pg, "availability"); pg.wait_for_timeout(150)
+    logout(pg); login(pg, "member@showbase.com", stay=True); pg.wait_for_timeout(500)
+    check("v6.8 R2: after an Admin signs out, a Member signing in on the same device has none of their lists",
+          ev(pg, "users.length") == 0 and ev(pg, "loans.every(l => l.requestedByUid === authUser.uid)") and ev(pg, "!settings.roles")
+          and ev(pg, "shows.every(s => s.createdByUid === authUser.uid || (s.crewUids || []).includes(authUser.uid))"))
+    go(pg, "catalogue"); pg.wait_for_timeout(300)
+    check("v6.8 R5: ...and their catalogue draws with stock, not held from the last person", ev(pg, "inventory.length") > 0
+          and not ev(pg, "document.getElementById('view-catalogue').classList.contains('lists-wait')"))
+    ctx.close()
+    # ----- end of the v6.8b checks -----
+
+    # ===== v6.8 (change 7: check rounds, rack and backup) =====
+    # Its own clean profile: demo data lives in this page only, so nothing here reaches the other blocks.
+    ctx, pg = fresh_page(browser, "rounds")
+    login(pg, "coadmin@showbase.com")
+    go(pg, "rack")
+    # B2: someone who may edit the Drawer column but not arrange racks: the drawer buttons work for them
+    ev(pg, "(() => { profile.perm.rack.arrange = false; if (!profile.editCols.includes('drawer')) profile.editCols.push('drawer'); permCache = { src: null, perm: null }; editMode = true; rackSel.clear(); rackPicture.clear(); rackExpandAll('rack', true); })()"); pg.wait_for_timeout(200)
+    sel = pg.locator(".rack-sel").first
+    check("v6.8 B2: someone who may edit Drawer but not arrange sees tick boxes", ev(pg, "!canArrange() && canDrawer()") and sel.count() == 1)
+    opened = False
+    try:
+        sel.check(timeout=3000); pg.wait_for_timeout(100)
+        pg.locator(".rack-selbar:not(.hidden) [data-rackact=todrawer]").first.click(timeout=3000)
+        pg.wait_for_selector("#dr-form", timeout=2000); opened = True
+    except Exception:
+        pass
+    check("v6.8 B2: Move to drawer opens its window for them", opened)
+    if opened:
+        pg.click("#dyn-modal [data-close]"); pg.wait_for_timeout(100)
+    if pg.locator(".rack-selbar:not(.hidden) [data-rackact=selclear]").count():
+        pg.locator(".rack-selbar:not(.hidden) [data-rackact=selclear]").first.click(); pg.wait_for_timeout(100)
+    check("v6.8 B2: Clear empties the selection for them", opened and ev(pg, "rackSel.size") == 0)
+    # B3: a failed drawer save shows the red (err) message
+    ev(pg, "(() => { window.__h7commit = commitOps; commitOps = async () => { throw new Error('Test failure'); }; setDrawer([inventory.find(a => !RETIRED.includes(a.condition))], 'H7 drawer'); })()"); pg.wait_for_timeout(300)
+    check("v6.8 B3: a failed drawer save shows the red error message", pg.locator(".toast.err", has_text="Test failure").count() >= 1 and pg.locator(".toast.error").count() == 0)
+    ev(pg, "document.querySelectorAll('.toast').forEach(t => t.remove()); commitOps = window.__h7commit; profile.perm.rack.arrange = true; permCache = { src: null, perm: null }; editMode = false; renderRack()"); pg.wait_for_timeout(150)
+    # R3: finished rounds are not loaded at opening, only when the History tab opens
+    go(pg, "check"); pg.wait_for_timeout(200)
+    check("v6.8 R3: at opening only open rounds are loaded", ev(pg, "can('check', 'history') && audits.filter(a => a.status === 'closed').length === 0 && histState === ''"))
+    pg.click("[data-check-tab=history]"); pg.wait_for_timeout(400)
+    check("v6.8 R3: opening History loads the finished rounds", pg.locator("#check-history tr", has_text="September").count() == 1 and ev(pg, "histState") == "all")
+    pg.click("[data-check-tab=current]"); pg.wait_for_timeout(100)
+    ctx.close()
+    # H14: the person who started a job's shared list but was taken off the crew is offered no ticks and no "+ Add gear"
+    # (the rules refuse them those saves); they can still sign the list in, which the rules allow.
+    ctx, pg = fresh_page(browser, "rounds-h14")
+    login(pg, "member@showbase.com", stay=True); pg.wait_for_timeout(300)
+    ev(pg, "store.commitPlain([{ op: 'set', col: 'shows', id: 'job_h14', data: { title: 'H14 Show', showDate: today(), venue: 'LT1', status: 'out', jobId: 'h14', crewUids: ['u-crew'],"
+           " items: [{ name: 'H14 Mic', qty: 2, accounted: true }, { name: 'H14 Stand', qty: 1, accounted: false }], createdBy: 'member@showbase.com', createdByName: 'Marcus', createdByUid: 'u-member',"
+           " signedOutAt: nowIso(), updatedAt: nowIso() } }])")
+    go(pg, "shows"); pg.wait_for_timeout(300)
+    pg.click("[data-show-toggle='job_h14']"); pg.wait_for_timeout(200)
+    h14card = pg.locator(".show-card", has=pg.locator("[data-show-toggle='job_h14']"))
+    check("v6.8 H14: the starter of a shared list who is off the crew gets no ticks, Tick all or + Add gear, only Sign In",
+          h14card.locator("input[type=checkbox]").count() == 0 and h14card.locator("[data-show-add], [data-show-all]").count() == 0
+          and h14card.locator("[data-signin='job_h14']").count() == 1 and "only sign it in" in h14card.inner_text())
+    check("v6.8 H14: ...they still see the crew's ticks (read-only)", h14card.locator(".show-item.ok", has_text="H14 Mic").count() == 1)
+    h14card.locator("[data-signin='job_h14']").click(); dialog_ok(pg); pg.wait_for_timeout(400)
+    h14 = ev(pg, "store.getDoc('shows', 'job_h14')")
+    check("v6.8 H14: ...and signing it in works, with the crew's ticks (1 missing)", h14["status"] == "in" and h14["missingCount"] == 1)
+    ctx.close()
+    # F6: a shared gear tick shows at once, and goes back with the red message if the save fails
+    ctx, pg = fresh_page(browser, "rounds-f6")
+    login(pg, "crew@showbase.com", stay=True); pg.wait_for_timeout(300)
+    ev(pg, "store.commitPlain([{ op: 'set', col: 'shows', id: 'job_f6', data: { title: 'F6 Show', showDate: today(), venue: 'LT1', status: 'out', jobId: 'f6', crewUids: ['u-crew'],"
+           " items: [{ name: 'F6 Mic', qty: 1, accounted: false }, { name: 'F6 Stand', qty: 1, accounted: false }], createdBy: 'member@showbase.com', createdByName: 'Marcus', createdByUid: 'u-member',"
+           " signedOutAt: nowIso(), updatedAt: nowIso() } }])")
+    go(pg, "shows"); pg.wait_for_timeout(300)
+    pg.click("[data-show-toggle='job_f6']"); pg.wait_for_timeout(200)
+    f6card = pg.locator(".show-card", has=pg.locator("[data-show-toggle='job_f6']"))
+    ev(pg, "(() => { window.__f6commit = commitOps; commitOps = ops => new Promise((res, rej) => { window.__f6done = ok => ok ? window.__f6commit(ops).then(res, rej) : rej(new Error('Test failure')); }); })()")
+    f6card.locator("input[data-show='job_f6'][data-i='0']").check(); pg.wait_for_timeout(150)
+    check("v6.8 F6: a shared gear tick shows at once, before the save comes back", f6card.locator(".show-item.ok", has_text="F6 Mic").count() == 1
+          and ev(pg, "store.getDoc('shows', 'job_f6').then(d => d.items[0].accounted)") is False)
+    ev(pg, "window.__f6done(false)"); pg.wait_for_timeout(200)
+    check("v6.8 F6: ...and goes back with the red message when the save fails", f6card.locator(".show-item.ok", has_text="F6 Mic").count() == 0
+          and pg.locator(".toast.err", has_text="Test failure").count() >= 1)
+    f6card.locator("input[data-show='job_f6'][data-i='1']").check(); pg.wait_for_timeout(100)
+    ev(pg, "window.__f6done(true)"); pg.wait_for_timeout(300)
+    check("v6.8 F6: a tick whose save succeeds stays, and is stored", f6card.locator(".show-item.ok", has_text="F6 Stand").count() == 1
+          and ev(pg, "store.getDoc('shows', 'job_f6').then(d => d.items[1].accounted)") is True)
+    ev(pg, "(() => { commitOps = window.__f6commit; })()")
+    ctx.close()
+    # ----- end of the v6.8c checks -----
+
+    # ===== v6.8 (change 8: small bugs and the rest) =====
+    ctx, pg = fresh_page(browser, "small")
+    login(pg, "admin@showbase.com", stay=True)
+    check("v6.8 B1: a Co-Admin profile saved before v5.18 (no arrange tick) is offered rack positions, as the rules allow",
+          ev(pg, "effectivePerm({ role: 'Co-Admin', status: 'active', perm: { rack: { view: true }, avail: { view: true } } }).rack.arrange") is True)
+    check("v6.8 B1: ...but a missing Delete or Networks tick stays off, as in the rules",
+          ev(pg, "(p => !p.catalogue.delete && !p.net.manage)(effectivePerm({ role: 'Co-Admin', status: 'active', perm: { rack: { view: true } } }))") is True)
+    # B9: delete is stopped while a ticket, loan or check report is open, with where to close it
+    pw = ev(pg, """(() => { const t = tickets.find(t => { const a = assetById(t.assetId); return a && !isGeneral(a); });
+        const l = loans.find(l => OPEN_LOAN.includes(l.status) && (l.assigned || []).length); const d = discrepancies.find(d => d.status === 'pending');
+        return { t: t.assetId, l: l.assigned[0].assetId, d: d.assetId }; })()""")
+    stopped = []
+    for aid, where in [(pw["t"], "Maintenance"), (pw["l"], "Equipment Loans"), (pw["d"], "Inventory Check")]:
+        ev(pg, f"deleteAsset({aid!r}); 0"); pg.wait_for_timeout(200)
+        txt = pg.inner_text(".dialog-layer") if pg.is_visible("#dlg-form") else ""
+        stopped.append("can't be deleted yet" in txt and where in txt)
+        if pg.is_visible("#dlg-cancel"): pg.click("#dlg-cancel"); pg.wait_for_timeout(150)
+    check("v6.8 B9: deleting an asset with an open ticket, loan or check report is stopped and says where to close it", all(stopped)
+          and ev(pg, f"[{pw['t']!r}, {pw['l']!r}, {pw['d']!r}].every(id => !!assetById(id))"))
+    free = ev(pg, "inventory.find(a => !isGeneral(a) && !openPaperwork([a]).length).id")
+    ev(pg, f"deleteAsset({free!r}); 0"); pg.wait_for_timeout(200)
+    check("v6.8 B9: ...an asset with nothing open still gets the usual Delete question", pg.is_visible("#dlg-form") and "This can't be undone" in pg.inner_text(".dialog-layer"))
+    pg.click("#dlg-cancel"); pg.wait_for_timeout(150)
+    # B10: a hand change of condition with an open ticket warns and points to Maintenance; one that matches the ticket doesn't
+    tk = pw["t"]
+    ev(pg, f"window._sel = {{ dataset: {{ id: {tk!r} }}, value: 'Available' }}; changeCondition(_sel); 0"); pg.wait_for_timeout(200)
+    check("v6.8 B10: a hand change with an open ticket warns and points to Maintenance",
+          pg.is_visible("#dlg-form") and "Change to Available anyway?" in pg.inner_text(".dialog-layer") and "Maintenance" in pg.inner_text(".dialog-layer"))
+    pg.click("#dlg-cancel"); pg.wait_for_timeout(200)
+    check("v6.8 B10: ...Keep it leaves the condition as it was", ev(pg, f"assetById({tk!r}).condition") != "Available")
+    ev(pg, f"window._sel = {{ dataset: {{ id: {tk!r} }}, value: 'On Repair' }}; changeCondition(_sel); 0"); pg.wait_for_timeout(300)
+    check("v6.8 B10: ...a change that matches the ticket (On Repair) gives no warning", not pg.is_visible("#dlg-form") and ev(pg, f"assetById({tk!r}).condition") == "On Repair")
+    # H3: On Loan on an asset with an open repair ticket warns first (it went straight to the loan form)
+    ev(pg, f"window._sel = {{ dataset: {{ id: {tk!r} }}, value: 'On Loan' }}; changeCondition(_sel); 0"); pg.wait_for_timeout(300)
+    check("v6.8 H3: On Loan on an asset with an open repair ticket warns first, pointing to Maintenance",
+          pg.is_visible("#dlg-form") and "Maintenance" in pg.inner_text(".dialog-layer") and not pg.is_visible("#cl-form"))
+    pg.click("#dlg-cancel"); pg.wait_for_timeout(200)
+    check("v6.8 H3: ...Keep it opens no loan form and leaves the condition", not pg.is_visible("#cl-form") and ev(pg, f"assetById({tk!r}).condition") == "On Repair")
+    # H3: someone else's ticket and loan, which a Member's lists don't hold: the asset's own marks stop hand changes
+    xs = ev(pg, "inventory.filter(a => !isGeneral(a) && a.condition === 'Available' && !openPaperwork([a]).length).slice(0, 2).map(a => a.id)")
+    ev(pg, f"""store.commit([
+        {{ op: 'set', col: 'maintenance', id: 't-h8', data: {{ assetId: {xs[0]!r}, stage: 'request', requestedByUid: 'u-crew', requestedBy: 'crew@showbase.com', assetLabel: 'H8 #1', faultDescription: 'H8', history: [] }} }},
+        {{ op: 'update', col: 'inventory', id: {xs[0]!r}, data: {{ condition: 'Faulty', faultStatus: 'pending', condBefore: 'Available', wfCol: 'maintenance', wfRef: 't-h8', wfStep: 'request:1' }} }},
+        {{ op: 'set', col: 'loans', id: 'l-h8', data: {{ status: 'collected', requestedByUid: 'u-crew', requestedBy: 'crew@showbase.com', requestedByName: 'Priya', items: [{{ name: 'H8', qty: 1 }}], assigned: [{{ assetId: {xs[1]!r}, label: 'H8 #2' }}], history: [] }} }},
+        {{ op: 'update', col: 'inventory', id: {xs[1]!r}, data: {{ condition: 'On Loan', wfCol: 'loans', wfRef: 'l-h8', wfStep: 'approved:1' }} }}])""")
+    pg.wait_for_timeout(300)
+    logout(pg); login(pg, "member@showbase.com", stay=True); pg.wait_for_timeout(300)
+    # (Marcus given condition edits and catalogue lending for this check)
+    ev(pg, "profile = { ...profile, editCols: [...(profile.editCols || []), 'condition'], perm: { ...(profile.perm || {}), loans: { ...((profile.perm || {}).loans || {}), catalogue: true } } }; 0")
+    check("v6.8 H3: (setup) Marcus's lists hold neither", ev(pg, f"!openTicketFor({xs[0]!r}) && !openLoanFor({xs[1]!r}) && !seesAllTickets() && !seesAllLoans()"))
+    refused = []
+    for x, nxt in [(xs[0], "Available"), (xs[0], "On Loan"), (xs[1], "Available")]:
+        ev(pg, f"window._sel = {{ dataset: {{ id: {x!r} }}, value: {nxt!r} }}; changeCondition(_sel); 0"); pg.wait_for_timeout(300)
+        refused.append(pg.is_visible("#dlg-form") and "can't see" in pg.inner_text(".dialog-layer") and not pg.is_visible("#cl-form"))
+        if pg.is_visible("#dlg-ok"): pg.click("#dlg-ok"); pg.wait_for_timeout(200)
+    check("v6.8 H3: hand changes (Available, On Loan) on someone else's ticket or loan are refused, asking for someone who can see it", all(refused))
+    check("v6.8 H3: ...and nothing changed", ev(pg, f"assetById({xs[0]!r}).condition === 'Faulty' && assetById({xs[0]!r}).faultStatus === 'pending' && assetById({xs[1]!r}).condition === 'On Loan'"))
+    logout(pg); login(pg, "admin@showbase.com", stay=True)
+    # H7: 5 units reported in two reports (3 + 2); confirm the 3 and close them: the other 2 are still awaiting confirmation
+    G7 = ev(pg, "inventory.find(a => isGeneral(a) && units(a) >= 6 && !faultyUnits(a) && !tickets.some(t => t.assetId === a.id)).id")
+    ev(pg, f"""store.commit([
+        {{ op: 'set', col: 'maintenance', id: 't-h7a', data: {{ assetId: {G7!r}, assetLabel: 'H7 bulk', stage: 'request', faultQty: 3, logType: 'Fault', requestedCondition: 'Faulty', faultDescription: 'H7 three', requestedByUid: 'u-member', requestedBy: 'member@showbase.com', history: [] }} }},
+        {{ op: 'set', col: 'maintenance', id: 't-h7b', data: {{ assetId: {G7!r}, assetLabel: 'H7 bulk', stage: 'request', faultQty: 2, logType: 'Fault', requestedCondition: 'Faulty', faultDescription: 'H7 two', requestedByUid: 'u-member', requestedBy: 'member@showbase.com', history: [] }} }},
+        {{ op: 'update', col: 'inventory', id: {G7!r}, data: {{ faultyQty: 5, faultPendingQty: 5 }} }}])""")
+    pg.wait_for_timeout(300)
+    ev(pg, "openVerifyModal(tickets.find(t => t.id === 't-h7a'))"); pg.wait_for_selector("#vf-qty")
+    pg.fill("#vf-notes", "all three bad"); pg.click("#vf-form button[type=submit]"); pg.wait_for_timeout(400)
+    g7 = ev(pg, f"assetById({G7!r})")
+    check("v6.8 H7: (setup) confirming 3 of the 5 leaves 2 awaiting confirmation", g7.get("faultyQty") == 5 and g7.get("faultPendingQty") == 2)
+    ev(pg, "openResolveModal(tickets.find(t => t.id === 't-h7a'))"); pg.wait_for_selector("#rs-form")
+    pg.click("#rs-form button[type=submit]"); pg.wait_for_timeout(400)
+    g7 = ev(pg, f"assetById({G7!r})")
+    check("v6.8 H7: closing the confirmed 3 counts once: 2 faulty, the other report's 2 still awaiting", g7.get("faultyQty") == 2 and g7.get("faultPendingQty") == 2)
+    pg.click(".nav-item[data-view=maintenance]"); pg.wait_for_timeout(200)
+    pg.locator("[data-act=reject][data-id='t-h7b']").click(); pg.wait_for_selector("#dlg-input")
+    pg.fill("#dlg-input", "not faulty"); pg.click("#dlg-ok"); pg.wait_for_timeout(400)
+    g7 = ev(pg, f"assetById({G7!r})")
+    check("v6.8 H7: ...rejecting that report then takes the rest off (0 faulty, 0 awaiting)", not g7.get("faultyQty") and not g7.get("faultPendingQty"))
+    # H5: renaming or removing a condition waits for the whole stock list, and for someone who can change every asset with it
+    pg.click(".nav-item[data-view=branding]"); pg.wait_for_timeout(200)
+    pg.fill("#cd-name", "H8 spare"); pg.click("#cd-form button[type=submit]"); pg.wait_for_timeout(300)
+    ev(pg, "invLoaded = false; document.querySelectorAll('.toast').forEach(t => t.remove())")
+    pg.locator("#cd-list tr[data-cd='H8 spare'] [data-cd-rename]").click(); pg.wait_for_timeout(200)
+    check("v6.8 H5: rename while stock is still loading waits, and says so", not pg.is_visible("#dlg-form") and "Stock is still loading" in pg.inner_text("#toast-stack"))
+    ev(pg, "invLoaded = true; window._p8 = profile; profile = { ...profile, role: 'Co-Admin', viewCats: ['Cables'], perm: { admin: { conditions: true } } }; document.querySelectorAll('.toast').forEach(t => t.remove())")
+    pg.locator("#cd-list tr[data-cd='H8 spare'] [data-cd-rm]").click(); pg.wait_for_timeout(200)
+    check("v6.8 H5: someone limited to some categories can't remove a condition (hidden assets may have it)",
+          not pg.is_visible("#dlg-form") and "categories you can't see" in pg.inner_text("#toast-stack") and ev(pg, "CONDITIONS.includes('H8 spare')"))
+    ev(pg, "profile = window._p8; document.querySelectorAll('.toast').forEach(t => t.remove())")
+    pg.locator("#cd-list tr[data-cd='H8 spare'] [data-cd-rm]").click(); pg.wait_for_timeout(200)
+    check("v6.8 H5: ...an Admin with the whole list gets the usual Remove question", pg.is_visible("#dlg-form") and "Remove H8 spare?" in pg.inner_text(".dialog-layer"))
+    pg.click("#dlg-ok"); pg.wait_for_timeout(300)
+    # H10: Log History "Load older" pages through 120 entries written at one time without skipping any
+    ev(pg, "store.commitPlain(Array.from({ length: 120 }, (_, i) => ({ op: 'set', col: 'logs', id: 'h10-' + i, data: { at: '2001-01-01T00:00:00.000Z', action: 'H10 test', by: 'x@x.com', byName: 'X' } })))")
+    pg.click(".nav-item[data-view=logs]"); pg.wait_for_timeout(200)
+    h10 = ev(pg, """(async () => { startLogs(); await new Promise(r => setTimeout(r, 300)); let n = 0;
+        while (!logNoMore && n++ < 20) await loadOlderLogs();
+        const ids = logs.filter(l => l.action === 'H10 test').map(l => l.id); return [ids.length, new Set(ids).size, logNoMore]; })()""")
+    check("v6.8 H10: paging Log History to the end shows all 120 entries that share one time, each once", h10 == [120, 120, True])
+    # K7: Today's "Shows this week short of crew" follows the date
+    pg.click(".nav-item[data-view=today]"); pg.wait_for_timeout(300)
+    ev(pg, "todayWeekFrom = '2000-01-01'; syncToday()"); pg.wait_for_timeout(200)
+    check("v6.8 K7: after midnight the next look at Today starts the new week's list", ev(pg, "todayWeekFrom === today() && !!todayWeekUnsub"))
+    ev(pg, """todayWeekJobs = [{ id: 'k7a', kind: 'show', date: addDays(7), month: addDays(7).slice(0, 7), title: 'K7 next week', manpower: [{ role: 'SE', qty: 2 }], crew: [] },
+        { id: 'k7b', kind: 'show', date: addDays(-1), month: addDays(-1).slice(0, 7), title: 'K7 yesterday', manpower: [{ role: 'SE', qty: 2 }], crew: [] },
+        { id: 'k7c', kind: 'show', date: addDays(6), month: addDays(6).slice(0, 7), title: 'K7 in six days', manpower: [{ role: 'SE', qty: 2 }], crew: [] }]; renderToday()""")
+    pg.wait_for_timeout(150)
+    check("v6.8 K7: a show 7 days ahead, or one already past, is not in this week's list; one 6 days ahead is", "K7 in six days" in pg.inner_text("#today-container") and "K7 next week" not in pg.inner_text("#today-container") and "K7 yesterday" not in pg.inner_text("#today-container"))
+    ev(pg, "stopToday(); syncToday()"); pg.wait_for_timeout(200)
+    # F4, Y3, Y5: pick lists are rebuilt only when what they use changed, never shown stale
+    ev(pg, "window._ci = n => { const i = document.createElement('input'); i.dataset.combo = n; return i; }; window._b = n => Combo.stats.builds[n] || 0; 0")
+    f4 = ev(pg, "(() => { const i = _ci('location'); Combo.list(i); const b1 = _b('location'); const l2 = Combo.list(i); return [_b('location') - b1, l2.length > 0]; })()")
+    check("v6.8 F4: opening the location list again with no stock change reuses it", f4 == [0, True])
+    a4 = ev(pg, "inventory.find(a => !isGeneral(a) && !openPaperwork([a]).length).id")
+    ev(pg, f"commitOps([{{ op: 'update', col: 'inventory', id: {a4!r}, data: {{ itemLocation: 'F4 new rack' }} }}])"); pg.wait_for_timeout(400)
+    check("v6.8 F4: ...a stock change rebuilds it, with the new location in it", ev(pg, "Combo.list(_ci('location')).some(o => o.value === 'F4 new rack')"))
+    y5 = ev(pg, """(() => { const i = _ci('equipment'); const n0 = Combo.list(i).length; const keep = RETIRED; RETIRED = [...RETIRED, 'Available', 'On Loan', 'Faulty', 'On Repair', 'To Check'];
+        const n1 = Combo.list(i).length; RETIRED = keep; const n2 = Combo.list(i).length; return [n0 > n1, n2 === n0]; })()""")
+    check("v6.8 Y5: the equipment list follows the set of retired conditions", y5 == [True, True])
+    b3 = ev(pg, "(Combo.list(_ci('category')), _b('category'))")
+    logout(pg); login(pg, "member@showbase.com", stay=True); pg.wait_for_timeout(300)
+    ev(pg, "window._ci = n => { const i = document.createElement('input'); i.dataset.combo = n; return i; }; 0")
+    check("v6.8 Y3: after sign-out the next person's lists are built again from their own stock", ev(pg, "(Combo.list(_ci('category')), Combo.stats.builds.category)") == b3 + 1)
+    logout(pg); login(pg, "admin@showbase.com", stay=True)
+    # R8: the logo's stored size is shown, a big one gets Make it smaller, and an upload is kept small
+    big = ev(pg, """(() => { const c = document.createElement('canvas'); c.width = c.height = 200; const x = c.getContext('2d');
+        const d = x.createImageData(200, 200); let r = 7; for (let i = 0; i < d.data.length; i++) { r = (r * 1103515245 + 12345) & 0x7fffffff; d.data[i] = i % 4 === 3 ? 255 : r & 255; }
+        x.putImageData(d, 0, 0); return c.toDataURL('image/png'); })()""")
+    ev(pg, f"commitOps([{{ op: 'merge', col: 'settings', id: 'app', data: {{ logo: {big!r} }} }}])"); pg.wait_for_timeout(300)
+    pg.click(".nav-item[data-view=branding]"); pg.wait_for_timeout(300)
+    check("v6.8 R8: Settings shows a big saved logo's size and offers Make it smaller (the old logo is kept until then)",
+          len(big) > 40000 and "Saved logo:" in pg.inner_text("#br-size") and pg.is_visible("#br-shrink") and ev(pg, "settings.app.logo.length") == len(big))
+    pg.click("#br-shrink"); pg.wait_for_timeout(800)
+    check("v6.8 R8: ...pressing it stores a smaller copy that still shows", ev(pg, "settings.app.logo.length <= LOGO_CAP && /^data:image\\/(png|webp)/.test(settings.app.logo)")
+          and not pg.is_visible("#br-shrink") and "Saved logo:" in pg.inner_text("#br-size"))
+    check("v6.8 R8: an uploaded image is shrunk to fit", ev(pg, f"shrinkLogo({big!r}).then(u => u.length > 0 && u.length <= LOGO_CAP)"))
+    ev(pg, "brandDraft = null; commitOps([{ op: 'merge', col: 'settings', id: 'app', data: { logo: '' } }])"); pg.wait_for_timeout(300)
+    # H11d: an open app offers Reload when version.js on the site has another number (no database read, never by itself)
+    ev(pg, "window._f = window.fetch; window._fn = 0; window._fv = '9.9.9'; window.fetch = async (u, o) => { if (!/version\\.js/.test(String(u))) return _f(u, o); _fn++; if (_fv === 'offline') throw new TypeError('Failed to fetch'); return new Response(`var APP_VERSION = \"${_fv}\";`); }; 0")
+    check("v6.8 H11d: in demo (and within 30 minutes) nothing is fetched", ev(pg, "checkNewVersion().then(r => r === false && _fn === 0)"))
+    ev(pg, "window._fv = APP_VERSION")
+    check("v6.8 H11d: the same version on the site offers nothing", ev(pg, "checkNewVersion(true).then(r => r === false && _fn === 1 && !document.getElementById('update-bar'))"))
+    ev(pg, "window._fv = 'offline'")
+    check("v6.8 H11d: no signal offers nothing and shows no error", ev(pg, "checkNewVersion(true).then(r => r === false && !document.getElementById('update-bar'))"))
+    ev(pg, "window._fv = '9.9.9'")
+    check("v6.8 H11d: a new version on the site offers Reload, without reloading", ev(pg, "checkNewVersion(true).then(r => r === true)") and pg.is_visible("#update-bar-reload")
+          and "A new version of the app is ready." in pg.inner_text("#update-bar") and pg.is_visible("#app-screen"))
+    ev(pg, "window.fetch = window._f; document.getElementById('update-bar').remove()")
+    # H11c: once a page has been drawn, a stray error never covers the app
+    ev(pg, "StartWatch.starting(); window.dispatchEvent(new ErrorEvent('error', { error: new TypeError('x is not a function'), filename: location.origin + '/js/core.js' }))")
+    check("v6.8 H11c: after the first page, a stray error leaves the app as it is", not pg.is_visible("#update-card") and pg.is_visible("#app-screen"))
+    # M6: no permission hint mentions the removed roster Sheet
+    check("v6.8 M6: no permission hint mentions the roster Sheet", ev(pg, "PERM_MODULES.every(m => m.features.every(f => !/roster sheet/i.test(`${f.label} ${f.hint || ''}`)))"))
+    ctx.close()
+    # H11c, Y4: a start-up that fails after an upload says the app is updating, with a Reload button
+    ctx, pg = fresh_page(browser, "startup")
+    check("v6.8 H11c: every app file is found at start-up (no notice)", ev(pg, "StartWatch.missing().length") == 0 and not pg.is_visible("#update-card"))
+    terr = "window.dispatchEvent(new ErrorEvent('error', { error: new TypeError(%s), filename: location.origin + '/js/core.js' }))"
+    ev(pg, terr % "'x is not a function'")
+    check("v6.8 H11c: on the sign-in screen a stray error leaves the screen as it is", not pg.is_visible("#update-card") and pg.is_visible("#login-screen"))
+    ev(pg, "showScreen('loading')"); ev(pg, terr % "'Failed to fetch'")
+    check("v6.8 H11c: during a sign-in, a lost connection is not taken for an update", not pg.is_visible("#update-card"))
+    ev(pg, terr % "'renderThing is not a function'")
+    check("v6.8 H11c: during a sign-in, an error from an older or missing file says the app is updating, with Reload",
+          pg.is_visible("#update-card") and "The app is updating" in pg.inner_text("#update-card") and pg.is_visible("#update-reload"))
+    pg.click("#update-reload"); pg.wait_for_selector("#login-screen:not(.hidden)")
+    check("v6.8 H11c: ...Reload starts the app again", not pg.is_visible("#update-card"))
+    ctx.close()
+    # H11c: a file that did not load (here sheetimport.js, which start-up itself never calls) keeps the notice up:
+    # the sign-in screen must not cover it
+    ctx = browser.new_context(); pg = ctx.new_page()
+    pg.route("**/js/sheetimport.js", lambda r: r.abort())
+    pg.goto(BASE); pg.wait_for_timeout(1500)
+    check("v6.8 H11c: a file missing after an upload keeps 'The app is updating' up, not the sign-in screen",
+          pg.is_visible("#update-card") and not pg.is_visible("#login-screen") and ev(pg, "StartWatch.missing().join()") == "sheetimport.js")
+    ctx.close()
+    # ----- end of the v6.8d checks -----
+
     check("no console / page errors, no native dialogs", not errors)
     if errors:
         print("\n".join(errors[:10]))

@@ -70,6 +70,7 @@ async function gdCall(action, extra, tries) {
     try {
         // text/plain body = "simple" request: Apps Script needs no extra browser handshake, so it is faster.
         const res = await fetch(url, { method: "POST", body: JSON.stringify({ idToken, action, ...(extra || {}) }), signal: ctl ? ctl.signal : undefined });
+        if (ReadStats.script) ReadStats.script("guides", 1);   // v6.8 R9: the script reads the caller's profile (kept 5 minutes there)
         out = await res.json();
     } catch (e) {
         const err = new Error(e && e.name === "AbortError" ? "The Guides script took too long to answer." : "Couldn't reach the Guides script. Check your connection.");

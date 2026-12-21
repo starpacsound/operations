@@ -25,6 +25,7 @@ async function siCall(action, extra) {
     let out;
     try {
         const res = await fetch(url, { method: "POST", body: JSON.stringify({ idToken, action, kind: si.kind, sheet: siSheet(si.kind), ...(extra || {}) }), signal: ctl ? ctl.signal : undefined });
+        if (ReadStats.script) ReadStats.script("sheetImport", 1);   // v6.8 R9: the script reads the caller's profile
         out = await res.json();
     } catch (e) {
         const err = new Error(e && e.name === "AbortError" ? "The Sheet took too long to answer." : "Couldn't reach the import script. Check the address and your connection.");
@@ -36,6 +37,7 @@ async function siCall(action, extra) {
 
 function openSheetImport(kind) {
     if (!siCan(kind)) return;
+    if (stockNotReady()) return toast(stockNotReady(), "err");   // v6.4: rows are matched against the stock list
     si.kind = kind;
     Object.assign(si, { kind, step: siSetupDone() ? "ready" : "setup", err: "", busy: false, plan: null, result: null, gen: si.gen + 1 });
     showModal({
@@ -116,6 +118,7 @@ function siBuildPlan(kind, headers, rows, truncated) {
     const label = siKindLabel(kind), hdr = [...headers, "Type"];
     const yearCol = headers.findIndex(h => HEADER_ALIASES[String(h).toLowerCase().replace(/[^a-z]/g, "")] === "yearOfPurchase");
     const catLimit = !isAdmin() && pList("editCats").length ? pList("editCats") : null;
+    const seeLimit = seesAllStock() ? null : pList("viewCats");   // v6.4: assets in other categories aren't held here, so can't be matched
     const have = new Set(inventory.map(a => `${lc(dv(a.brand))}|${lc(dv(a.model))}|${lc(dv(a.serialNo))}`));
     const haveGen = new Set(inventory.filter(isGeneral).map(a => `${lc(dv(a.brand))}|${lc(dv(a.model))}|${lc(dv(a.itemSpace))}|${lc(dv(a.itemLocation))}`));
     const plan = { total: rows.length, truncated, add: [], there: [], problems: [], notes: [] };
@@ -127,6 +130,7 @@ function siBuildPlan(kind, headers, rows, truncated) {
         if (!conv.items.length) { plan.problems.push(r); return note("No brand or model", true); }
         const item = conv.items[0];
         if (catLimit && !catLimit.includes(item.category)) { plan.problems.push(r); return note(`You can't add to the category “${item.category}”`, true); }
+        if (seeLimit && !seeLimit.includes(item.category)) { plan.problems.push(r); return note(`You can't see the category “${item.category}”. Ask an Admin to import this row`, true); }
         if (kind === "detailed" && item.serialNo) {
             const k = `${lc(item.brand)}|${lc(item.model)}|${lc(item.serialNo)}`;
             if (seenSerial.has(k)) { plan.problems.push(r); return note(`Same serial as row ${seenSerial.get(k)} (${item.brand} ${item.model})`, true); }
@@ -153,6 +157,7 @@ function siBuildPlan(kind, headers, rows, truncated) {
 
 async function siCheck() {
     if (si.busy) return;
+    if (stockNotReady()) { si.err = stockNotReady(); return siRender(); }   // v6.4: an empty stock list would show every row as new
     si.busy = true; si.step = "checking"; si.err = ""; siRender(); const gen = si.gen;
     try {
         const out = await siCall("read");
@@ -168,6 +173,7 @@ async function siAdd() {
     if (si.busy || !si.plan) return;
     const p = si.plan, k = si.kind;
     if (!siCan(k)) return;
+    if (stockNotReady()) { si.err = stockNotReady(); return siRender(); }
     si.busy = true; si.step = "adding"; si.err = ""; si.progress = `Adding 0 of ${p.add.length}…`; siRender(); const gen = si.gen;
     try {
         if (p.add.length) {

@@ -15,7 +15,10 @@
  *   Shows        one row per show sign-out list, upserted by ID
  *   Discrepancies  one row per inventory-check report, upserted by ID
  *   Audits       one row per inventory-check round (venue, progress, result), upserted by ID
- *   Log          append-only audit trail
+ *   Log          append-only audit trail (a line sent twice, after a lost reply, is written once)
+ *
+ * Full backups (Admin "Backup now", optional nightlySnapshot) rewrite the Inventory tab from one settled read of
+ * the database, or write nothing. The last good one is noted on cell A1 of the Inventory tab (hover to read).
  *
  * It also handles one admin action: { action: 'resetPassword', idToken, uid, password }.
  * The caller must be an active Admin, or (v5.4) an active Co-Admin an Admin has given "Reset other
@@ -102,20 +105,32 @@ function doPost(e) {
     if (body.action === 'resetPassword') return json_(resetPassword_(body));
     const user = verifyUser_(body.idToken);
     const sent = Array.isArray(body.items) ? body.items.slice(0, 200) : [];
-    // Never trust what the browser sent: re-read every document from Firestore as the project owner,
-    // so an approved user can't write made-up rows into the backup.
-    const items = trustedItems_(sent, user);
+    // v6.7: the lock is taken BEFORE Firestore is read, so requests are written in the order they were read (an
+    // older copy can't land last) and a full snapshot never overlaps another request's load-and-save of a tab.
+    // The sign-in check above stays outside: it reads nothing the Sheet depends on.
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
+    let items, stats, snap = null;
     try {
-      applyItems_(SpreadsheetApp.getActiveSpreadsheet(), items);
+      // Never trust what the browser sent: re-read every document from Firestore as the project owner,
+      // so an approved user can't write made-up rows into the backup.
+      items = trustedItems_(sent, user);
+      stats = applyItems_(ss, items) || {};
+      const s = items.filter(function (it) { return it.op === 'snapshot'; })[0];
+      if (s) snap = noteSnapshot_(ss, s.rows.length, 'Backup now by ' + user.email, s.rows.twice);
     } finally {
       lock.releaseLock();
     }
-    return json_({ ok: true, count: items.length, by: user.email });
+    // snapshot / logSkipped are new in v6.7; older apps read only ok, count and by.
+    const out = { ok: true, count: items.length, by: user.email, logSkipped: stats.logSkipped || 0 };
+    if (snap) out.snapshot = snap;
+    return json_(out);
   } catch (err) {
     console.error(err);
-    return json_({ ok: false, error: String((err && err.message) || err) });
+    const out = { ok: false, error: String((err && err.message) || err) };
+    if (err && err.snapshotSkipped) { if (!err.held) skipSnapshot_(err.snapshotSkipped, 'Backup now'); out.snapshotSkipped = true; }
+    return json_(out);
   }
 }
 
@@ -160,6 +175,8 @@ function trustedItems_(sent, user) {
   // Full Inventory rewrite: Admins only, and built here from Firestore - the browser's rows are ignored.
   if (sent.some(function (it) { return it && it.op === 'snapshot'; })) {
     if (user.role !== 'Admin') throw new Error('Only Admins can run a full backup');
+    const held = snapHeld_();
+    if (held) { const again = new Error(held); again.snapshotSkipped = held; again.held = true; throw again; }
     out.push({ kind: 'asset', op: 'snapshot', rows: listInventory_() });
   }
   const wanted = sent.filter(function (it) {
@@ -180,12 +197,39 @@ function trustedItems_(sent, user) {
     Object.keys(x.found.fields || {}).forEach(function (k) { o[k] = fromValue_(x.found.fields[k]); });
     found[x.found.name] = o;
   });
+  addRoundLines_(wanted.filter(function (it) { return it.kind === 'audit' && found[path(it)]; })
+    .map(function (it) { return Object.assign(found[path(it)], { id: it.id }); }));
   wanted.forEach(function (it) {
     const d = found[path(it)];
     if (d) out.push({ kind: it.kind, op: it.kind === 'log' ? 'append' : 'upsert', data: Object.assign({}, d, { id: it.id }) });
     else if (it.op === 'delete' && it.kind !== 'log') out.push({ kind: it.kind, op: 'delete', data: { id: it.id } });   // gone: keep the old row, stamp deletedAt
   });
   return out;
+}
+
+// v6.8 (B5): a big finished round keeps its item lines in part records beside it (auditLines/{roundId}_{n},
+// summary.parts); other rounds keep them in summary.items. Read the parts (one request, one read per part, only for a
+// round that has them) so the Audits tab's not-found column is built the same way for both.
+function addRoundLines_(rounds) {
+  const docPath = 'projects/' + CFG.FIREBASE_PROJECT_ID + '/databases/(default)/documents/auditLines/';
+  const todo = rounds.filter(function (r, i) { return r && r.summary && !Array.isArray(r.summary.items) && +r.summary.parts > 0 && rounds.indexOf(r) === i; });
+  if (!todo.length) return;
+  const names = [];
+  todo.forEach(function (r) { for (let n = 0; n < Math.min(+r.summary.parts, 100); n++) names.push(docPath + r.id + '_' + n); });
+  const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID + '/databases/(default)/documents:batchGet', {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    headers: ownerAuth_(), payload: JSON.stringify({ documents: names })
+  });
+  if (res.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + res.getContentText());
+  const parts = {};
+  JSON.parse(res.getContentText()).forEach(function (x) {
+    if (x.found) parts[x.found.name.split('/').pop()] = fromValue_((x.found.fields || {}).items || { arrayValue: {} });
+  });
+  todo.forEach(function (r) {
+    let items = [];
+    for (let n = 0; n < +r.summary.parts; n++) items = items.concat(parts[r.id + '_' + n] || []);
+    r.summary.items = items;
+  });
 }
 
 // ------------------------------------------------------------------ admin: temporary password
@@ -252,6 +296,7 @@ function applyItems_(ss, items) {
   const tables = {};
   const table = kind => tables[kind] || (tables[kind] = loadTable_(ss, TABS[kind]));
   const received = new Date().toISOString();
+  const stats = { logSkipped: 0 };
 
   // Move one Inventory row (already in Sheet format) to the Deleted Inventory tab.
   const moveToDeleted = function (row, when) {
@@ -269,15 +314,34 @@ function applyItems_(ss, items) {
     if (!def) return;
     const t = table(it.kind);
     if (it.op === 'append') {
+      // A batch sent again after a lost reply: its Log lines are already there. Skip ids among the last LOG_TAIL_
+      // lines or earlier in this batch (duplicates only come from recent re-sends, so the tail is enough).
+      const id = String((it.data && it.data.id) || '');
+      if (id) {
+        if (!t.seen) t.seen = recentIds_(t, LOG_TAIL_);
+        if (t.seen[id] || t.seen[cell_(id)]) { stats.logSkipped++; return; }
+        t.seen[id] = true;
+      }
       t.appends.push(toRow_(def, Object.assign({}, it.data, { receivedAt: received })));
     } else if (it.op === 'upsert') {
       upsert_(t, def, it.data);
     } else if (it.op === 'delete' && it.kind === 'asset') {
       // Take the asset out of Inventory and keep its last known row in Deleted Inventory.
       const id = String(it.data.id || '');
-      const row = t.index[id] !== undefined ? t.rows[t.index[id]] : toRow_(def, it.data);
-      moveToDeleted(row, received);
-      if (t.index[id] !== undefined) { t.rows.splice(t.index[id], 1); reindex_(t); t.dirty = true; }
+      const del = table('assetDeleted');
+      if (t.index[id] !== undefined) {
+        moveToDeleted(t.rows[t.index[id]], received);
+        t.rows.splice(t.index[id], 1); reindex_(t); t.dirty = true;
+      } else if (del.index[id] !== undefined) {
+        // P1: not in Inventory but already kept in Deleted Inventory: this delete was sent again (reply lost, or the
+        // request stopped part way). The asset is gone from the database, so all we have is its id: keep the kept
+        // row and only fill cells it has empty.
+        const row = toRow_(def, it.data);
+        del.rows[del.index[id]] = del.rows[del.index[id]].map(function (v, i) { return v === '' ? row[i] : v; });
+        del.dirty = true;
+      } else {
+        moveToDeleted(toRow_(def, it.data), received);   // never reached the Sheet before: keep what we know
+      }
     } else if (it.op === 'delete') {
       upsert_(t, def, Object.assign({}, it.data, { deletedAt: received }));
     } else if (it.op === 'snapshot') {
@@ -292,7 +356,23 @@ function applyItems_(ss, items) {
     }
   });
 
-  Object.keys(tables).forEach(function (k) { saveTable_(tables[k]); });
+  // P1: Deleted Inventory first. If a later save fails, a deleted asset is in both tabs until the batch is sent
+  // again (which takes it out of Inventory), never in neither.
+  Object.keys(tables).sort(function (a, b) { return (b === 'assetDeleted') - (a === 'assetDeleted'); })
+    .forEach(function (k) { saveTable_(tables[k]); });
+  return stats;
+}
+
+// Log lines whose ids are checked before appending (one read of up to this many cells, only when a batch has Log lines).
+const LOG_TAIL_ = 2000;
+function recentIds_(t, n) {
+  const seen = {};
+  const at = t.def.cols.indexOf('id');
+  const last = t.sheet.getLastRow();
+  if (at < 0 || last < 2) return seen;
+  const from = Math.max(2, last - n + 1);
+  t.sheet.getRange(from, at + 1, last - from + 1, 1).getValues().forEach(function (r) { if (r[0] !== '') seen[String(r[0])] = true; });
+  return seen;
 }
 
 function reindex_(t) {
@@ -365,11 +445,22 @@ function toRow_(def, data) {
     if (c === 'returnDate' && data.returnTbc && !data.returnDate) return 'TBC';   // loan with no return date yet (v5.3)
     if (data.summary && ['total', 'checked', 'discrepancies'].indexOf(c) >= 0) return cell_(data.summary[c]);
     if (data.summary && c === 'notFound') return cell_((data.summary.total || 0) - (data.summary.checked || 0));
-    if (data.summary && c === 'notFoundItems') return cell_((data.summary.items || []).filter(function (i) { return !i.checked; })
-      .map(function (i) { return i.label + (i.location ? ' @ ' + i.location : ''); }).join('; '));
+    if (data.summary && c === 'notFoundItems') return cell_(capCell_((data.summary.items || []).filter(function (i) { return !i.checked; })
+      .map(function (i) { return i.label + (i.location ? ' @ ' + i.location : ''); })));
     if (typeof data[c] === 'string' && ISO_TIME_.test(data[c])) return sgt_(data[c]);
     return cell_(data[c]);
   });
+}
+
+// A Sheet cell holds at most 50,000 characters (a longer one makes the whole write fail): join a list up to that.
+function capCell_(list) {
+  let out = '', n = 0;
+  for (; n < list.length; n++) {
+    const next = (n ? '; ' : '') + list[n];
+    if (out.length + next.length > 49000) break;
+    out += next;
+  }
+  return n < list.length ? out + '; ... and ' + (list.length - n) + ' more (see the PDF)' : out;
 }
 
 // [{qty, name}] -> "2 x SM58; 1 x XLR"   [{label, serialNo}] -> "SM58 #1 (S/N 123); ..."
@@ -459,7 +550,9 @@ function hostUpsert_(email, pw) {
   const now = new Date().toISOString();
   const s = v => ({ stringValue: v }), b = v => ({ booleanValue: v });
   const arr = list => ({ arrayValue: { values: list.map(s) } });
-  const ROW = ['internalAssetNo', 'qty', 'assetNo', 'serialNo', 'code', 'itemSpace', 'itemLocation', 'condition', 'yearOfPurchase', 'remarks'];
+  // v6.8 (M6): same lists, in the same order, as ROW_COLUMNS / ALL_FIELDS in public/js/perms.js (tests/small_fixes.test.cjs checks).
+  const ROW = ['internalAssetNo', 'qty', 'assetNo', 'serialNo', 'code', 'itemSpace', 'itemLocation', 'designation', 'condition',
+               'yearOfPurchase', 'remarks', 'drawer', 'software', 'ips'];
   const fields = {
     email: s(email), role: s('Admin'), status: s('active'), isPrimary: b(true), mustChangePassword: b(false), emailVerified: b(true),
     viewCols: arr(ROW), editCols: arr(['category', 'brand', 'model', 'description'].concat(ROW)),
@@ -480,10 +573,55 @@ function hostUpsert_(email, pw) {
 // Safety net in case a browser was closed before its queued backups were sent.
 // Reads Firestore with YOUR Google account (you must be an Owner/Editor of the Firebase project),
 // then rewrites the Inventory tab. Run installNightlySnapshot() once from the editor to schedule it.
+// v6.7: it takes the same lock as the app's requests, before it reads anything (both load and save whole tabs:
+// without the lock the later save wins and the other's rows are gone).
 function nightlySnapshot() {
-  const docs = listInventory_();
-  applyItems_(SpreadsheetApp.getActiveSpreadsheet(), [{ kind: 'asset', op: 'snapshot', rows: docs }]);
-  PropertiesService.getScriptProperties().setProperty('lastSnapshot', new Date().toISOString() + ' (' + docs.length + ' assets)');
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(60000);   // longer than the app's 30 s: nobody is waiting on the nightly
+  } catch (err) {
+    skipSnapshot_('another backup request held the lock for over a minute', 'nightly');
+    throw err;
+  }
+  try {
+    let docs;
+    try {
+      docs = listInventory_();
+    } catch (err) {
+      if (!err.snapshotSkipped) throw err;
+      skipSnapshot_(err.snapshotSkipped, 'nightly');
+      if (err.busy) return;   // stock kept changing: the Sheet keeps its last good copy until the next run
+      throw err;              // a failed read: the trigger reports it, as before
+    }
+    applyItems_(ss, [{ kind: 'asset', op: 'snapshot', rows: docs }]);
+    noteSnapshot_(ss, docs.length, 'nightly', docs.twice);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// The last good snapshot, where the owner sees it: the lastSnapshot property and a NOTE on Inventory A1 (a note,
+// not a value, so it is never read as data; loadTable_ / saveTable_ only set values, which leaves notes alone).
+// Returned to the app for its "Full backup done" message.
+function noteSnapshot_(ss, count, source, twice) {
+  const at = new Date();
+  const when = sgt_(at);
+  const text = when + ' SGT, ' + String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' assets (' + source + ')' +
+    (twice ? '. ' + twice + (twice === 1 ? ' asset is' : ' assets are') + ' stored twice in the stock bundles (the newer copy was kept): run Rebuild bundles in Settings' : '');
+  PropertiesService.getScriptProperties().setProperty('lastSnapshot', text);
+  try {
+    const sheet = ss.getSheetByName(TABS.asset.name);
+    if (sheet) sheet.getRange(1, 1).setNote('Last full backup: ' + text + '\nThe rows below are rewritten from the database at every full backup.');
+  } catch (err) {
+    console.error(err);   // the rows are written; a missing note is not worth failing the request for
+  }
+  return twice ? { count: count, at: at.toISOString(), atSgt: when, twice: twice } : { count: count, at: at.toISOString(), atSgt: when };
+}
+
+// A snapshot that wrote nothing, and why (script property lastSnapshotSkipped; lastSnapshot keeps the last good one).
+function skipSnapshot_(reason, source) {
+  PropertiesService.getScriptProperties().setProperty('lastSnapshotSkipped', sgt_(new Date()) + ' SGT (' + source + '): ' + reason);
 }
 
 function installNightlySnapshot() {
@@ -493,21 +631,126 @@ function installNightlySnapshot() {
   ScriptApp.newTrigger('nightlySnapshot').timeBased().everyDays(1).atHour(3).inTimezone('Asia/Singapore').create();
 }
 
-// Whole inventory for a full snapshot. Reads the bundles (about 15 reads for 20,000 assets) once an
-// Admin has built them in the app; before that, every asset doc (one read each).
+// Whole inventory for a full snapshot, as ONE moment or not at all (v6.7). Call it holding the lock.
+// Once an Admin has built the bundles: read invMeta/changes (its seq goes up on every stock save, in the same
+// transaction as the bundle writes, see public/js/bundles.js commitTx), read the bundles (about 30 reads for 20,000
+// assets, several pages over a few seconds), read invMeta/changes again.
+//   - seq moved: a stock save landed in the middle. Read again, up to SNAP_TRIES_ times; if it never settles, throw
+//     (err.busy) so nothing is written: a part-old part-new picture would show an asset twice or not at all, and
+//     "not at all" moves a live asset to Deleted Inventory.
+//   - seq did not move but the bundles are not the ones invMeta/changes lists: they are being rebuilt, or a rebuild
+//     was stopped half way. Waiting a few seconds does not mend that, so it throws at once (err.outOfStep).
+// Either way err.snapshotSkipped says why, and the next requests are answered from snapHeld_ for a while.
+// Before the bundles are built: every asset record (one read each, many pages). That has no seq, so it cannot be
+// made one moment; it is still read under the lock.
+// Any read that fails throws (err.snapshotSkipped set), so a partial read never reaches applyItems_.
+const SNAP_TRIES_ = 3;
+const SNAP_PAUSE_MS_ = 2000;
+const SNAP_BUSY_ = 'Stock was being changed while the backup ran, so nothing was written. It will try again in a minute.';
+const SNAP_STEP_ = 'The stock bundles are out of step, so nothing was written. If Rebuild bundles is running in Settings, wait for it to finish. If not, run it, then press Full backup again.';
 function listInventory_() {
-  const bundles = listCollection_('invBundles', 5);   // bundles are big: a few per page
-  if (!bundles.length) return listCollection_('inventory');
-  const out = [], seen = {};
-  bundles.forEach(function (b) {
-    Object.keys(b.items || {}).forEach(function (id) {
-      if (seen[id]) return;
-      seen[id] = true;
+  let why = '', seq = 0;
+  for (let i = 0; i < SNAP_TRIES_; i++) {
+    if (i) Utilities.sleep(SNAP_PAUSE_MS_);
+    let rows;
+    try {
+      const before = metaDoc_();
+      if (!before) return listCollection_('inventory');   // bundles not built yet
+      const docs = listCollection_('invBundles', 5);       // bundles are big: a few per page
+      const after = metaDoc_();
+      seq = after ? Number(after.seq) : 0;
+      rows = after && Number(after.seq) === Number(before.seq) ? bundleRows_(before, docs) : null;
+      if (rows === null) why = 'stock saved during the read (seq ' + before.seq + ' then ' + (after ? after.seq : 'none') + ')';
+    } catch (err) {
+      err.snapshotSkipped = String((err && err.message) || err).slice(0, 300);
+      throw err;
+    }
+    if (rows && typeof rows !== 'string') return rows;
+    if (typeof rows === 'string') {
+      const step = new Error(SNAP_STEP_);
+      step.outOfStep = true;
+      step.snapshotSkipped = rows;
+      holdSnap_(SNAP_STEP_, 600, seq);
+      throw step;
+    }
+  }
+  const busy = new Error(SNAP_BUSY_);
+  busy.busy = true;
+  busy.snapshotSkipped = why;
+  holdSnap_(SNAP_BUSY_, 60);
+  throw busy;
+}
+
+// A full backup that could not be taken costs reads at every try (every bundle, up to three times), and an app that
+// keeps asking would spend the day's free reads on it: apps before v6.7 ask again every 30 s for as long as they are
+// open. So after one that was skipped, a request for another is answered from here without reading the bundles:
+//   - stock was changing: for 1 minute;
+//   - bundles out of step: for 10 minutes, or until invMeta/changes moves (a rebuild or a stock save; 1 read to see).
+// Returns the message to answer with, or '' when a full backup may be tried. The nightly snapshot does not ask.
+function snapHeld_() {
+  try {
+    const cache = CacheService.getScriptCache();
+    const v = JSON.parse(cache.get('snapHold') || 'null');
+    if (!v || !v.msg) return '';
+    if (v.seq === undefined) return v.msg;
+    const meta = metaDoc_();
+    if (meta && Number(meta.seq) === Number(v.seq)) return v.msg;
+    cache.remove('snapHold');
+    return '';
+  } catch (e) {
+    return '';   // no cache, or the look failed: just try the backup
+  }
+}
+function holdSnap_(msg, seconds, seq) {
+  try { CacheService.getScriptCache().put('snapHold', JSON.stringify(seq === undefined ? { msg: msg } : { msg: msg, seq: seq }), seconds); } catch (e) { /* no cache: nothing is held */ }
+}
+
+// invMeta/changes as a plain object, or null when the bundles have not been built.
+function metaDoc_() {
+  const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID +
+    '/databases/(default)/documents/invMeta/changes', { headers: ownerAuth_(), muteHttpExceptions: true });
+  if (res.getResponseCode() === 404) return null;
+  if (res.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + res.getContentText());
+  const fields = JSON.parse(res.getContentText()).fields || {};
+  const o = {};
+  Object.keys(fields).forEach(function (k) { o[k] = fromValue_(fields[k]); });
+  return o;
+}
+
+// The assets in the bundles invMeta/changes lists (as the app reads them; a bundle left over from a stopped rebuild
+// is not listed and is left out), or a string saying why the bundles are out of step with it:
+//   - a listed bundle is missing, or its version v is not the one listed (every save writes both in one
+//     transaction; a rebuild writes the bundles first and invMeta/changes last, so mid-rebuild they differ).
+// An asset id found in two bundles is NOT a reason to stop: with seq and the versions in step no save landed in the
+// middle, so it is how the stock is stored (an old slip in the app's own bookkeeping when an asset changed
+// category). The copy saved last (updatedAt) is kept, and the count goes on the snapshot's note so the owner can
+// run Rebuild bundles. The per-bundle counts n are NOT used: they can drift.
+function bundleRows_(meta, docs) {
+  const listed = meta.bundles || {};
+  const byId = {};
+  docs.forEach(function (b) { byId[b.id] = b; });
+  const out = [], at = Object.create(null);
+  let twice = 0;
+  const bids = Object.keys(listed).sort();
+  for (let i = 0; i < bids.length; i++) {
+    const bid = bids[i], b = byId[bid];
+    if (!b) return 'bundle ' + bid + ' is listed in invMeta/changes but missing';
+    if (Number(b.v) !== Number(listed[bid] && listed[bid].v)) return 'bundle ' + bid + ' is out of step with invMeta/changes (being rebuilt, or a rebuild was stopped)';
+    const ids = Object.keys(b.items || {});
+    for (let j = 0; j < ids.length; j++) {
+      const id = ids[j];
       const row = { id: id };
       Object.keys(b.items[id]).forEach(function (k) { row[k] = b.items[id][k]; });
+      if (at[id] !== undefined) {
+        twice++;
+        if (String(row.updatedAt || '') > String(out[at[id]].updatedAt || '')) out[at[id]] = row;
+        continue;
+      }
+      at[id] = out.length;
       out.push(row);
-    });
-  });
+    }
+  }
+  out.twice = twice;
   return out;
 }
 

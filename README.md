@@ -1,4 +1,4 @@
-# Showbase / STAR Inventory - Gear, Shows & Crew (v5.11)
+# Showbase / STAR Inventory - Gear, Shows & Crew (v6.8)
 
 A live inventory app for a production / AV team. **Firebase Auth + Firestore** hold the data and logins,
 every change is also pushed **one-way to Google Sheets** as a backup, and the site is a static page hosted on **GitHub Pages**.
@@ -13,6 +13,83 @@ Browser (GitHub Pages)  ──read/write──▶  Firestore  (source of truth, 
 Try it with no setup: open `public/index.html?demo` (offline sample data, quick sign-in buttons, nothing is saved).
 
 ---
+
+## What's new in v6.8 - fixes from the unreleased v5.26, with fewer reads and writes
+Brought over from the v5.26 build that never went live, rebuilt for v6 (Software, IPs, Guides and Sheet imports behave exactly as before). Each item notes what staff see.
+- **Big saves no longer end half done (B6, H15, H1, Y2).** A fault report, loan approval or import by a Member or Co-Admin over 8 assets is saved in parts that each carry their own paperwork. Before, a Member's fault report on 12 assets was refused outright. If a save stops part-way the screen says how far it got and pressing the same button finishes it; a stopped loan approval can be finished or rejected after a reload.
+- **Check rounds of any size can be finished (B5, P5, P6).** A round near 4,000 assets used to fail at Finish. A big round now keeps its lines in part records beside it. A round that fits is saved exactly as before. Finishing a round someone else just finished names who did, and a round cannot be started or finished while stock is still loading. **Needs the rules and the backup script** (see set-up).
+- **Fewer reads when opening and using the app (R2, R3, R4, R5, F1, F2, F3, F7).** Each page starts only the lists it needs; finished check rounds load when History is opened; a person's own shows, loans, tickets, reminders and reports load for a limited time with "Load older"; stock catch-up pauses while a page that shows no stock is open; a list change redraws only the pages that show it, never under someone typing or in a pop-up. In the test set-up opening the app dropped from 21 to 19 documents and 15 to 12 live lists for a Member, 28 to 26 and 22 to 19 for an Admin; real savings are larger with more data.
+- **Fewer writes (R6).** Moving one item in a rack saves that item only (was every item below it). Old racks need no conversion.
+- **Faster screens (F4, F6, Y3, Y5).** Pick lists are rebuilt only when what they use changes. Rack moves and shared gear ticks show at once and go back with a red message if the save fails.
+- **Stock stays in step (B11, Y1, W2).** A browser closed during a big save no longer misses part of it, an asset no longer shows twice, no signal does not switch stock to the slow way, and a bundle with a bad version is downloaded once.
+- **Open the app after an upload (H11c, H11d, Y4).** A start-up that fails on an old or missing file says "The app is updating" with a Reload button, and an open app offers Reload when a new version has been uploaded (one small request every 30 minutes, no database reads; it never reloads by itself).
+- **Right people see the right buttons (B1, B2, B3, H14).** Older Co-Admins can arrange racks as the rules already allow; Move to drawer follows the Drawer tick; rack errors show in red; a shared gear list's ticks and Add gear are for its crew and Admins only.
+- **Paperwork guards (B9 delete, B10, H3, H5, H7).** Deleting an asset on a loan, ticket or check report is stopped and says where to close it; a hand-changed condition with open paperwork warns; renaming or removing a condition waits for the whole stock list; closing a confirmed bulk fault counts once.
+- **Small things:** Log History "Load older" no longer skips entries (H10); a saved people copy stamped in the future is not trusted (K3); Today's "short of crew" follows the date (K7); Admins see pending sign-ups live even from a phone with a slow clock (H12); the logo is shrunk on upload with a "Make it smaller" button (R8); the Settings reads table includes script and rules look-ups (R9); hints no longer mention the removed roster Sheet and the host account gets the Designation and Drawer columns (M6).
+- **Left out on purpose:** time zones on every page (B13), the check-tick redraw (F5), the backup script's changed-rows-only rewrite (R7, P2), links with ?v= (H11a, v6 has one version number), and the four database-rules gaps held back since v5.26 (they need a separate, carefully tried rules update).
+- **Set-up, in this order:** (1) Firebase console, Firestore, Indexes: create 3 composite indexes (shows: createdByUid + showDate; reminders: uids array + month; discrepancies: byUid + at). Until they exist the app falls back to the old unbounded lists (nothing breaks, you just save fewer reads). (2) Publish `firestore.rules` (adds one block, `auditLines`; nothing else changes). (3) Upload the app files. (4) Paste `apps-script/Code.gs` into the backup Sheet's script keeping your CFG block, Deploy > Manage deployments > pencil > New version. (5) Paste `apps-script/shows/Code.gs` (from v6.6) into the Shows script the same way. (6) Everyone reloads once.
+- **Undo:** put back the previous app files and both scripts. The extra rule block and indexes can stay. Rounds saved in parts open with an empty line list in an older app (totals stay right); racks with gaps in their numbers show in the right order and an older app renumbers them 1, 2, 3 on the first move.
+
+## What's new in v6.7 - a full backup is one moment, or it does not run
+- **Full backup shows the stock as it was at one moment.** While the backup read the stock, someone else's save could land in the middle: an asset could then show twice or not at all, and one that did not show was moved to **Deleted Inventory** although it still existed. The backup script now waits its turn first, reads, and checks that nothing moved. If stock kept changing it writes **nothing** and says so. The nightly backup works the same way.
+- **The Admin sees what Full backup did**: "Full backup done: 4,041 assets at 15:02 SGT", or why it did not run. The same line stays on the button's tooltip. The time and count of the last full backup are also kept as a note on cell A1 of the Inventory tab.
+- **A full backup that cannot run does not use up the day's free reads.** The app asks again at most 6 times (about 3 minutes), then stops and tells the Admin, and the ordinary changes waiting behind it carry on. The script also holds off for a short while by itself. If the stock bundles are being rebuilt, or a rebuild was stopped half way, the message says to wait or to run **Rebuild bundles**.
+- **An asset stored twice in the stock bundles** (an old bookkeeping slip) no longer shows twice: the newer copy is backed up, and the Admin is told how many there are and to run Rebuild bundles.
+- **Requests are written in the order they were read**, so an older copy of a record can no longer land on top of a newer one.
+- **Log lines are not written twice** when the app had to send the same changes again (checked against the last 2,000 lines).
+- **A deleted asset keeps its details in Deleted Inventory** when the delete is sent a second time, and an asset is never in neither tab if a request stops part way.
+- **Each person has their own waiting list on a shared device**, so nothing waiting from one person goes under the next person's sign-in. One change the Sheet keeps refusing is set aside after 3 tries so the rest gets through ("Backup: 1 set aside"); it is tried again each time the app opens.
+- Set-up: upload the app files, and paste `apps-script/Code.gs` into the backup Sheet's script **keeping your own CFG block at the top**, then Deploy > Manage deployments > pencil > New version > Deploy. Either order is safe: the new app with the old script says "Full backup sent" without a count, and the old app with the new script works as before.
+- Undo: put back the previous `backup.js` and `shell.js` (`public/js/`), and paste the previous backup script and deploy it as a new version. Changes still waiting on a device under the new per-person list are not picked up by the old app: let "Backup: OK" show before undoing, or press Full backup afterwards.
+- No Firestore rules change, no new index, no new column in the backup Sheet. The Shows script does not change.
+
+## What's new in v6.6 - the Shows Sheet and booking emails always arrive
+- **Nothing waiting is lost.** A booking's Shows Sheet update and its email used to wait in memory only, so closing the app, reloading or losing signal right after saving could lose them. They are now also kept on the device and sent the next time that person opens the app there. **Sign out** sends what is waiting first.
+- **Marking your own free days no longer redraws the Shows Sheet.** The Sheet shows only soft and confirmed crew, so those saves changed nothing on it. This was most of the traffic to the Shows script, and each redraw also cost about 5 reads plus one per show of that month.
+- **Saves made close together update the Sheet together**, about 5 seconds after the last one (15 seconds at most).
+- **The booker is told when booking emails could not be sent**, for example when Google's daily email limit is used up: how many, and to whom. The message stays on screen until it is closed. Those emails are not re-sent automatically.
+- **A booking email is not sent twice** when the app had to send the same change again.
+- **Booking changes that waited on a device for more than 6 hours are not emailed late.** The Sheet is still updated, and the booker is asked to tell the crew.
+- Names, show titles and venues in booking emails always show as plain text.
+- On a shared device, nothing waiting from one person goes under the next person's sign-in.
+- Set-up: upload the app files, and paste `apps-script/shows/Code.gs` into the Shows Sheet's script **keeping your own CFG block at the top**, then Deploy > Manage deployments > pencil > New version > Deploy. Either order is safe: the new app with the old script works as before (no email warning), and the old app with the new script works too.
+- Undo: put back the previous `availability.js`, `core.js`, `shell.js` (`public/js/`) and `public/css/base.css`, and paste the previous Shows script and deploy it as a new version. Nothing is stored in the database by this change.
+- No Firestore rules change, no new index. The backup script does not change.
+
+## What's new in v6.5 - two people booking at the same moment
+- **Nothing is lost when two people save together.** Two bookers can book the same person, or add people to the same show, at the same moment and both changes stay. A member marking free days no longer undoes a booking made a moment before. Before v6.5 each save wrote its own whole list, and the later one won.
+- **Booking onto a show that was just deleted** says so and saves nothing. **Deleting a show whose crew just changed** asks you to open it again first.
+- **One show per person per day** is checked against what is stored when the save lands, so two bookers cannot put the same person on two shows that day. It also waits until that month's shows have loaded.
+- **Taking someone off a show always frees their day**, including when their month was not on screen.
+- **Searching on "Shows & manpower"** no longer empties the "+ Add someone free that day" list.
+- **Booking emails are queued only for saves that went through.**
+- Right after opening the app, My Availability waits until your days have loaded before it saves (it says "Still loading your availability").
+- Booking or removing someone on a show now needs a connection at that moment (it reads the stored show first). With no signal it says "No connection to the database right now" instead of saving later. Marking your own free days still works as before.
+- Costs: one or two extra reads for each booking, removal or show deletion. No extra reads for members' own saves, none at opening.
+- The protection is complete once everyone has reloaded: a copy of the older app still open on a phone keeps saving whole lists until it reloads.
+- Undo: put back the previous `bundles.js`, `store.js`, `core.js`, `jobs.js`, `availability.js` and `shell.js` (all in `public/js/`), together. What is stored are ordinary lists that every version reads.
+- App files only, uploaded together. No Firestore rules change, no Apps Script change, no new index.
+
+## What's new in v6.4 - importing an old file again is safe
+- **Importing a file that is already in changes only what the file changes.** Each row that matches an asset already here updates only the columns the file has, and only where the value is different. Everything else stays: rack position, fault flags and counts, and the **Software** and **IP** lines with their dates when the file has no such columns (any export or template from before v6). Before v6.4 the whole asset was replaced by the row.
+- **You see what will happen first.** The import shows New, Changed, Unchanged (and Removed for Replace all) before anything already here is touched. A row that is already in and unchanged is not saved again.
+- **Imports wait for the stock list.** Import from device, both "from Sheet" imports and Export say "Stock is still loading" instead of running against an empty list.
+- **Replace all is refused while paperwork is open.** If an asset it would remove is on a loan, a repair ticket or a check report waiting for review, nothing is imported and the assets are named.
+- **Look-alikes are named.** A new row with the same serial no, asset no or internal no as an asset already here is listed before the import goes ahead, because it would be added next to the old one.
+- **Exported files are safer to open.** A cell that Excel or Sheets would run as a formula (starting with = + - @) is exported with a leading ' and read back without it. Older exports import as before.
+- A condition is left alone while the asset has an open loan or repair ticket. Someone who sees only some categories cannot import rows for a category they cannot see (an Admin can).
+- Undo: put back the previous `public/js/inventory.js` and `public/js/sheetimport.js`. Nothing is stored in a new form.
+- App files only. No Firestore rules change, no Apps Script change, no new index.
+
+## What's new in v6.3 - release safeguards (nothing changes for staff)
+- **One version number.** It is written once, in `public/js/version.js`. **Settings** shows it at the bottom ("Showbase version 6.3.0"), and the phone app's saved copy is named after it, so a new number clears old saved copies. Before v6.3 the number was typed by hand in three places and two of them were out of date (this file said v5.11 and `package.json` said 5.3.0).
+- **GitHub tests before it publishes.** Every upload to `main` now runs all the automatic checks first: the small checks (including **Guides** and **Import from Google Sheet**), the database-rules checks, and the long walk-through that clicks through the whole app in demo mode. The site is published only when all of them pass. If one fails, the Actions tab shows a red cross and **the version that was live stays live**.
+- Upload a release's files in one go. Uploading in several steps can show a red cross for the steps in between (for example the new version number without its matching README); the last step turns it green.
+- **A pull request is tested too, and never published.** Opening a pull request to `main` runs the same three groups of checks, so a change shows a green tick or a red cross before it is merged. Only `main` (after the checks) or a manual run can publish.
+- Publishing anyway (only when you are sure the app works): Actions tab > **Deploy site to GitHub Pages** > **Run workflow**, tick the box, **Run workflow**.
+- The gate only covers the website. Firestore rules and the Apps Scripts are still published by hand and are not held back by it.
+- To release: change the number in `public/js/version.js`, `package.json` and the first line of this file (the version check fails if they differ).
+- No Firestore rules change, no Apps Script change, no new index.
 
 ## What's new in v6 - Software like IP, Guides as a page, Import from Google Sheet
 - **Software Version** works like IP addresses: add as many lines as you need, each a version plus what it is for (Add button, recent-10 lists, V added for you). Both the IP and Software pages show each device once, with its entries stacked underneath.
@@ -412,7 +489,7 @@ To change the host username, edit `HOST_USERNAME` in `apps-script/Code.gs` (the 
 git remote add origin https://github.com/<you>/star-showbase.git
 git push -u origin main
 ```
-Repo **Settings → Pages → Source: GitHub Actions**. Every push to `main` redeploys the site.
+Repo **Settings → Pages → Source: GitHub Actions**. Every push to `main` runs the automatic checks and, only if they all pass, redeploys the site (see `.github/workflows/deploy-pages.yml`). Allow about 15 minutes.
 
 
 ### 5. Shows Sheet + booking emails (optional, any time later)
@@ -468,15 +545,15 @@ Admin always has full access. Everything below is per person, starting from the 
 
 ## Testing
 ```bash
+npm run test:small      # every small check in tests/*.test.cjs, one after another (no install, no browser):
+                        #   version in step, release gate, bundles, people, backup Sheet, Shows Sheet, Guides, Sheet import
+npm run test:rules      # security-rule checks on the Firestore emulator (needs Java and `npm install`)
 npm run serve           # http://localhost:8765/?demo
-npm run test:rules      # 243 security-rule checks on the Firestore emulator (needs Java)
 pip install playwright && python3 -m playwright install chromium
-npm run test:e2e        # 376 browser checks in demo mode (both themes) (needs `npm run serve` running)
-npm run test:shows      # 23 checks of the Shows Sheet + booking emails script against a mock Sheet + Firestore
-npm run test:bundles    # 22 checks of the bundle logic (no browser needed)
-npm run test:people     # 15 checks of the people copy (no browser needed)
-npm run test:backup     # 9 checks of the backup Sheet writer (SGT times, Deleted Inventory tab, TBC return dates)
+npm run test:e2e        # the walk-through: browser checks in demo mode (needs `npm run serve` running)
 ```
+Each small check can also be run on its own (`npm run test:guides`, `npm run test:sheetimport`, `npm run test:version` …).
+GitHub runs all three groups on every upload and publishes the site only when they pass.
 
 ## Security checklist (before go-live)
 1. `npm run test:rules` passes, then `npm run deploy:rules`.

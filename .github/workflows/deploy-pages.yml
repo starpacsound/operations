@@ -1,33 +1,155 @@
-# Publishes the /public folder to GitHub Pages on every push to main.
+# Publishes the /public folder to GitHub Pages on every push to main, but only after the automatic checks pass:
+#   1. Small checks: every tests/*.test.cjs file (version number in step, this workflow's own gate, stock bundles,
+#      people list, backup Sheet script, Shows Sheet script, Guides script, Sheet import script).
+#   2. Database rules: tests/rules.test.mjs against the Firestore emulator.
+#   3. Walk-through: tests/e2e_demo.py clicks through the whole app in a real browser, in demo mode
+#      (includes the Guides pages and Import from Google Sheet).
+# The three run side by side. If any of them fails, the site is NOT published and the version that was live stays
+# live. The run shows a red cross under the Actions tab; the walk-through's report can be downloaded there
+# (Summary > Artifacts > walk-through-report). The walk-through is tried twice, because a shared machine can be slow.
+#
+# Publishing anyway (only when you are sure the app works): Actions tab > "Deploy site to GitHub Pages" >
+# "Run workflow", tick the box, then "Run workflow".
+#
+# A pull request to main runs the same three checks, so a change is tested by GitHub before it is merged.
+# A pull request is NEVER published: only main (after the checks) or a manual run can publish.
+#
+# This gate covers the website only. Firestore rules and the Apps Scripts are published by hand and are not held back.
 # One-time setup: repo Settings > Pages > Build and deployment > Source = "GitHub Actions".
 name: Deploy site to GitHub Pages
 
 on:
   push:
     branches: [main]
-    paths: ["public/**", ".github/workflows/deploy-pages.yml"]
+    paths:
+      - "public/**"
+      - "tests/**"
+      - "apps-script/**"
+      - "firestore.rules"
+      - "firestore.indexes.json"
+      - "firebase.json"
+      - "package.json"
+      - "package-lock.json"
+      - "README.md"
+      - ".github/workflows/deploy-pages.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "public/**"
+      - "tests/**"
+      - "apps-script/**"
+      - "firestore.rules"
+      - "firestore.indexes.json"
+      - "firebase.json"
+      - "package.json"
+      - "package-lock.json"
+      - "README.md"
+      - ".github/workflows/deploy-pages.yml"
   workflow_dispatch:
+    inputs:
+      publish_even_if_tests_fail:
+        description: "Publish the site even if an automatic check fails (only when you are sure the app works)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
+# One publish run at a time. A pull request's checks have their own group, so they never cancel a publish run.
 concurrency:
-  group: pages
+  group: ${{ github.event_name == 'pull_request' && format('checks-{0}', github.ref) || 'pages' }}
   cancel-in-progress: true
 
 jobs:
-  deploy:
+  small:
+    name: Small checks (version, Guides, Sheet import, Sheets scripts, bundles, people)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      # Needs no "npm install". Finds every tests/*.test.cjs by itself, so a new check can never be left out.
+      - name: Run every small check
+        run: node tests/run_small_checks.cjs
+
+  rules:
+    name: Database rules (Firestore emulator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install the test tools
+        run: npm install --no-audit --no-fund
+      - name: Rules checks
+        run: npm run test:rules
+
+  walk:
+    name: Walk-through in demo mode (whole app, Guides and Sheet import included)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install the test browser (Playwright + Chromium)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "playwright>=1.40,<2"
+          python -m playwright install --with-deps chromium
+      - name: Walk-through (tried twice before failing)
+        run: |
+          python -m http.server 8765 --bind 127.0.0.1 --directory public > /dev/null 2>&1 &
+          sleep 2
+          for attempt in 1 2; do
+            if timeout 1200 python tests/e2e_demo.py "http://127.0.0.1:8765/index.html?demo" > "e2e-attempt-$attempt.log" 2>&1; then
+              tail -n 1 "e2e-attempt-$attempt.log"
+              exit 0
+            fi
+            echo "::warning::Walk-through attempt $attempt failed"
+            grep '^FAIL' "e2e-attempt-$attempt.log" || true
+            tail -n 20 "e2e-attempt-$attempt.log"
+          done
+          echo "::error::The walk-through failed twice, so the site was not published. The version that was live stays live."
+          exit 1
+      - name: Keep the walk-through report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: walk-through-report
+          path: e2e-attempt-*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  deploy:
+    name: Publish the site
+    needs: [small, rules, walk]
+    # Only when all three passed. "Run workflow" with the box ticked publishes even if one failed. Never when the run was
+    # cancelled, and never for a pull request.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && ((needs.small.result == 'success' && needs.rules.result == 'success' && needs.walk.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_even_if_tests_fail)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/checkout@v6
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: public
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

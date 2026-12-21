@@ -356,6 +356,11 @@ const admin2 = as("admin2"), primary = as("primary");
 await t("member can't read Log History", assertFails(getDocs(collection(mem, "logs"))));
 await t("co-admin reads Log History", assertSucceeds(getDocs(collection(co, "logs"))));
 await t("member can't forge a log entry", assertFails(setDoc(doc(mem, "logs/lm2"), { action: "x", byUid: "primary" })));
+// v6.3: the log is append-only. Nobody may change a line once written: not its writer, not a Co-Admin, not an Admin.
+await t("a log line can't be edited by a Co-Admin", assertFails(updateDoc(doc(co, "logs/l1"), { action: "changed" })));
+await t("a log line can't be edited by an Admin", assertFails(updateDoc(doc(admin2, "logs/l1"), { action: "changed" })));
+await t("a log line can't be edited by the primary Admin who wrote it", assertFails(updateDoc(doc(primary, "logs/l1"), { note: "changed" })));
+await t("a log line can't be overwritten with a fresh copy either", assertFails(setDoc(doc(primary, "logs/l1"), { action: "y", byUid: "primary", at: "2026-01-02" })));
 await t("admin toggles a single feature", assertSucceeds(updateDoc(doc(admin2, "users/mem2"), { "perm.catalogue.export": true })));
 await t("admin can't edit the primary admin", assertFails(updateDoc(doc(admin2, "users/primary"), { role: "Member" })));
 await t("non-primary admin can't reset the log", assertFails(deleteDoc(doc(admin2, "logs/l1"))));
@@ -528,6 +533,290 @@ await t("rack position: not a negative or text", assertFails(updateDoc(doc(coRO,
 await t("rack position: right unticked, Co-Admin can't", assertFails(updateDoc(doc(as("coNoArr"), "inventory/spk1"), { rackPos: 2, updatedAt: "now", updatedBy: "conoarr@x.com" })));
 await t("rack position: a Member can't", assertFails(updateDoc(doc(mem, "inventory/spk1"), { rackPos: 2, updatedAt: "now", updatedBy: "mem@x.com" })));
 await t("rack position: Admin can", assertSucceeds(updateDoc(doc(as("primary"), "inventory/spk1"), { rackPos: 2, updatedAt: "now", updatedBy: "primary@x.com" })));
+
+// ===== v6.4 (change 1): old CSV re-imports =====
+// Its rules checks go between this line and the "end" line.
+// A repeat import now sends `update` with only the file's columns that differ, plus updatedAt / updatedBy, and
+// softwareAt / ipsAt when Software / IPs change. Rows not in yet are still `set` on a new id.
+{
+    const V64 = { category: "Consoles", model: "CL5", serialNo: "YS1", itemLocation: "Bay 1", remarks: "-", condition: "Available",
+        software: "V2.14.1 Console OS", softwareAt: "2026-01-02", ips: "192.168.1.20 Control", ipsAt: "2026-01-03", rackPos: 3, faultyQty: 0, updatedAt: "t0", updatedBy: "x" };
+    await env.withSecurityRulesDisabled(async ctx => {
+        const db = ctx.firestore();
+        for (const id of ["imp64a", "imp64b", "imp64c"]) await setDoc(doc(db, `inventory/${id}`), V64);
+        // a Co-Admin with the import and add ticks who may not edit Item Location or Software
+        await setDoc(doc(db, "users/co64"), prof("co64@x.com", "Co-Admin", { editCols: ALL.filter(k => k !== "itemLocation" && k !== "software") }));
+        // a Co-Admin limited to some categories (sees Wired Mics only; editCats [] = no extra limit)
+        await setDoc(doc(db, "users/co64cat"), prof("co64cat@x.com", "Co-Admin", { viewCats: ["Wired Mics"], editCats: [] }));
+    });
+    const ad = as("primary"), co64 = as("co64"), coCat = as("co64cat");
+    const stamp = by => ({ updatedAt: "t1", updatedBy: by });
+    await t("v6.4 import: Admin's update of the changed columns is accepted",
+        assertSucceeds(updateDoc(doc(ad, "inventory/imp64a"), { itemLocation: "Bay 2", ...stamp("primary@x.com") })));
+    await t("v6.4 import: Admin's Software change with its date is accepted",
+        assertSucceeds(updateDoc(doc(ad, "inventory/imp64a"), { software: "V2.15 Console OS", softwareAt: "t1", ...stamp("primary@x.com") })));
+    await t("v6.4 import: Co-Admin (import + add ticks, all columns) updates Location, Remarks, Software, IPs and their dates",
+        assertSucceeds(updateDoc(doc(co, "inventory/imp64b"), { itemLocation: "Bay 2", remarks: "Checked", software: "V3", softwareAt: "t1", ips: "10.0.0.1 Desk", ipsAt: "t1", ...stamp("co@x.com") })));
+    await t("v6.4 import: ...the rack position and fault count it didn't send are still there",
+        (async () => { const d = (await getDoc(doc(co, "inventory/imp64b"))).data(); if (d.rackPos !== 3 || d.faultyQty !== 0 || d.serialNo !== "YS1") throw new Error("lost"); })());
+    await t("v6.4 import: Co-Admin's update of a column they may edit is accepted",
+        assertSucceeds(updateDoc(doc(co64, "inventory/imp64c"), { remarks: "Checked", ...stamp("co64@x.com") })));
+    await t("v6.4 import: a column they may not edit is refused (the app leaves it as it is)",
+        assertFails(updateDoc(doc(co64, "inventory/imp64c"), { itemLocation: "Bay 2", ...stamp("co64@x.com") })));
+    await t("v6.4 import: ...and so is a save that mixes it with columns they may edit",
+        assertFails(updateDoc(doc(co64, "inventory/imp64c"), { remarks: "Again", itemLocation: "Bay 2", ...stamp("co64@x.com") })));
+    await t("v6.4 import: Software they may not edit is refused, with or without its date (the app leaves it)",
+        Promise.all([assertFails(updateDoc(doc(co64, "inventory/imp64c"), { software: "V9", softwareAt: "t2", ...stamp("co64@x.com") })),
+            assertFails(updateDoc(doc(co64, "inventory/imp64c"), { softwareAt: "t2", ...stamp("co64@x.com") }))]));
+    await t("v6.4 import: the v6.2 whole-record save over an asset with a rack position is refused for a Co-Admin (why v6.2 repeat imports failed for them)",
+        assertFails(setDoc(doc(co, "inventory/imp64c"), { category: "Consoles", model: "CL5", serialNo: "YS1", itemLocation: "Bay 1", remarks: "-", condition: "Available", software: "", ips: "", ...stamp("co@x.com") })));
+    await t("v6.4 import: a new row (set on a new id, with Software and its date) is accepted for that Co-Admin",
+        assertSucceeds(setDoc(doc(co64, "inventory/imp64new"), { kind: "detailed", category: "Consoles", model: "CL5", serialNo: "YS9", software: "V1", softwareAt: "t1", ...stamp("co64@x.com") })));
+    await t("v6.4 import: someone limited to some categories can't write over an asset in a category they can't see",
+        assertFails(setDoc(doc(coCat, "inventory/imp64c"), { kind: "detailed", category: "Wired Mics", model: "CL5", ...stamp("co64cat@x.com") })));
+}
+// ----- end of the v6.4 rules checks -----
+
+// ===== v6.5 (change 2): two bookers at once =====
+// Its rules checks go between this line and the "end" line.
+// Booking saves now send list changes (arrayUnion / arrayRemove) and some read a record inside the save (one transaction).
+// They go through the app's real code: store.js commitReadTx (read steps) and Bundles.toFs (markers), with the ops built by
+// jobs.js's own jobCrewOp / dayStateOp. The rules are unchanged: they judge the record as it will be after the write.
+const V5 = await (async () => {
+    const S = new Function("Bundles", "ReadStats", "location", readFileSync(new URL("../public/js/store.js", import.meta.url), "utf8") + "\nreturn { commitReadTx, fvToFs };")(B, { add() {} }, { search: "" });
+    const js = readFileSync(new URL("../public/js/jobs.js", import.meta.url), "utf8");
+    const fn = name => { const i = js.indexOf("function " + name + "("); let d = 0; for (let k = js.indexOf("{", i); ; k++) { if (js[k] === "{") d++; if (js[k] === "}" && !--d) return js.slice(i, k + 1); } };
+    const gone = js.match(/^const SHOW_GONE = .*$/m)[0];
+    const dayState = (doc, day) => !doc ? "" : (doc.conf || []).includes(day) ? "C" : (doc.soft || []).includes(day) ? "S" : (doc.avail || []).includes(day) ? "A" : "";
+    const ops = new Function("Fv", "uniq", "myEmail", "nowIso", "dayState", "jobShowCrewOps", "availMonth",
+        `${gone}\n${fn("jobCrewOp")}\n${fn("dayStateOp")}\nreturn { jobCrewOp, dayStateOp };`)(
+        B.Fv, a => [...new Set(a.filter(Boolean))], () => "booker@x.com", () => new Date().toISOString(), dayState,
+        // shows.js jobShowCrewOps: only a show with a sign-out list still out has one to keep in step (here V5A)
+        (jobId, crewUids) => jobId === "V5A" ? [{ op: "update", col: "shows", id: "job_" + jobId, data: { crewUids: crewUids.slice(), updatedAt: "t", updatedBy: "booker@x.com" } }] : [], "2027-03");
+    // what store.js does with a list without a read step: one batch, markers as Firestore transforms
+    const batch = async (who, list) => { const b = who.batch(); list.forEach(o => { const ref = who.collection(o.col).doc(o.id), data = S.fvToFs(o.data, NS);
+        if (o.op === "set") b.set(ref, data); else if (o.op === "merge") b.set(ref, data, { merge: true }); else if (o.op === "update") b.update(ref, data); else b.delete(ref); }); await b.commit(); };
+    const save = (who, list) => list.some(o => o.op === "read") ? S.commitReadTx(who, NS, list) : batch(who, list);
+    return { ...ops, save };
+})();
+const FV = B.Fv;
+const v5row = (uid, d) => ({ uid, name: uid, casualId: "", doc: d ? { id: `${uid}_2027-03`, ...d } : null });
+const v5job = (title, crewUids) => ({ kind: "show", date: "2027-03-10", month: "2027-03", title, start: "14:00", end: "17:00", venue: "LT1", manpower: [],
+    crew: crewUids.map(u => ({ uid: u, name: u, role: "ST" })), crewUids });
+await env.withSecurityRulesDisabled(async c => {
+    const db = c.firestore();
+    await setDoc(doc(db, "avail/mem_2027-03"), { uid: "mem", month: "2027-03", name: "M", casualId: "C1", avail: ["09", "10", "11", "12"], soft: [], conf: ["12"], withdrawn: [] });
+    await setDoc(doc(db, "jobs/V5A"), v5job("V5 Show A", []));
+    await setDoc(doc(db, "jobs/V5B"), v5job("V5 Show B", ["mem2"]));
+    await setDoc(doc(db, "shows/job_V5A"), { title: "V5", titleLower: "v5", showDate: "2027-03-10", venue: "LT1", jobId: "V5A", crewUids: [], createdByUid: "co", status: "out", items: [], missingCount: 0, history: [] });
+    await setDoc(doc(db, "avail/mem2_2027-03"), { uid: "mem2", month: "2027-03", name: "", casualId: "", avail: ["10"], soft: ["10"], conf: [], withdrawn: [] });
+});
+const v5mem = await raw("avail/mem_2027-03");
+// Reads inside a save need read permission on each record read.
+await t("v6.5: a booker may read another person's month record (read inside a booking save)", assertSucceeds(getDoc(doc(coRO, "avail/mem_2027-03"))));
+await t("v6.5: ...and a month record that doesn't exist yet", assertSucceeds(getDoc(doc(coRO, "avail/mem3_2027-03"))));
+await t("v6.5: a booker may read a show inside a save (also one deleted meanwhile)", assertSucceeds(coRO.runTransaction(async tx => {
+    await tx.get(coRO.collection("jobs").doc("V5A")); await tx.get(coRO.collection("jobs").doc("V5GONE")); await tx.get(coRO.collection("avail").doc("mem3_2027-03")); })));
+await t("v6.5: a member's own day saves read nothing inside the save; they may still read their own record", assertSucceeds(getDoc(doc(mem, "avail/mem_2027-03"))));
+await t("v6.5: a member can't read someone else's record inside a save", assertFails(mem.runTransaction(async tx => { await tx.get(mem.collection("avail").doc("mem2_2027-03")); })));
+// Booker writes: the same shapes jobs.js builds
+await t("v6.5: two bookers book different days for one person from the same old copy: both stay", (async () => {
+    await Promise.all([V5.save(coRO, [V5.dayStateOp(v5row("mem", v5mem), "09", "S", "2027-03")]), V5.save(as("coCond"), [V5.dayStateOp(v5row("mem", v5mem), "10", "C", "2027-03")])]);
+    const d = await raw("avail/mem_2027-03");
+    if (!d.soft.includes("09") || !d.conf.includes("10") || !d.conf.includes("12") || d.avail.length !== 4) throw new Error(JSON.stringify(d));
+})());
+await t("v6.5: a booking that must find the day free reads the month inside the save (K5) and passes the rules", assertSucceeds(V5.save(coRO, [V5.dayStateOp(v5row("mem", v5mem), "11", "S", "2027-03", true)])));
+await t("v6.5: booking someone with no month record yet creates it inside the save (B8)", (async () => {
+    await assertSucceeds(V5.save(coRO, [V5.dayStateOp(v5row("mem3", null), "10", "S", "2027-03")]));
+    const d = await raw("avail/mem3_2027-03");
+    if (!d || d.soft.join() !== "10" || d.uid !== "mem3") throw new Error(JSON.stringify(d));
+})());
+await t("v6.5: two bookers add different people to one show at once: both stay, and its sign-out list matches", (async () => {
+    await Promise.all([V5.save(coRO, [V5.jobCrewOp("V5A", "mem", { uid: "mem", name: "M", casualId: "C1", role: "ST" })]),
+        V5.save(as("coCond"), [V5.jobCrewOp("V5A", "mem2", { uid: "mem2", name: "N", casualId: "", role: "SE" })])]);
+    const j = await raw("jobs/V5A"), s = await raw("shows/job_V5A");
+    if (j.crewUids.length !== 2 || j.crew.length !== 2 || s.crewUids.join() !== j.crewUids.join()) throw new Error(JSON.stringify({ j: j.crewUids, s: s.crewUids }));
+})());
+await t("v6.5: taking someone off a show clears their stored day when their month isn't loaded (B8)", (async () => {
+    await assertSucceeds(V5.save(coRO, [V5.jobCrewOp("V5B", "mem2", null), V5.dayStateOp(v5row("mem2", null), "10", "", "2027-03")]));
+    const d = await raw("avail/mem2_2027-03");
+    if (d.soft.length || !d.avail.includes("10") || (await raw("jobs/V5B")).crewUids.length) throw new Error(JSON.stringify(d));
+})());
+await t("v6.5: the show editor's role change on the stored crew passes the rules", assertSucceeds(V5.save(coRO, [{ op: "read", reads: [["jobs", "V5A"]],
+    build: ([d]) => [{ op: "update", col: "jobs", id: "V5A", data: { notes: "x", crew: d.crew.map(c => ({ ...c, role: "SE" })), updatedAt: "t", updatedBy: "coro@x.com" } }] }])));
+await t("v6.5: deleting a show read inside the save (K4) passes the rules", assertSucceeds(V5.save(coRO, [{ op: "read", reads: [["jobs", "V5B"]], build: ([d]) => d ? [{ op: "delete", col: "jobs", id: "V5B" }] : [] }])));
+await t("v6.5: two bookers ticking crew roles for one person at once: both stay", (async () => {
+    const tick = (who, r) => V5.save(who, [{ op: "merge", col: "crewRoles", id: "all", data: { roles: { mem: FV.union(r) }, updatedAt: "t", updatedBy: "booker" } }]);
+    await Promise.all([tick(coRO, "V5X"), tick(as("coCond"), "V5Y")]);
+    const r = (await raw("crewRoles/all")).roles.mem;
+    if (!r.includes("V5X") || !r.includes("V5Y")) throw new Error(r.join());
+})());
+// Still refused where it was refused before
+await t("v6.5: a member can't add people to a show, even read inside the save", assertFails(V5.save(mem, [V5.jobCrewOp("V5A", "mem", { uid: "mem", name: "M", role: "ST" })])));
+await t("v6.5: a member can't book themselves with a list change", assertFails(V5.save(mem, [V5.dayStateOp(v5row("mem", v5mem), "10", "S", "2027-03")])));
+await t("v6.5: a member can't tick crew roles with a list change", assertFails(V5.save(mem, [{ op: "merge", col: "crewRoles", id: "all", data: { roles: { mem: FV.union("SE") } } }])));
+await t("v6.5: a booker still can't rename people through a booking save", assertFails(V5.save(coRO, [{ op: "update", col: "avail", id: "mem_2027-03", data: { soft: FV.union("11"), name: "X" } }])));
+await t("v6.5: someone without booking rights can't book with a list change", assertFails(V5.save(as("coPw"), [V5.dayStateOp(v5row("mem", v5mem), "11", "C", "2027-03")])));
+// Member writes: availability.js saveMine sends only the days changed, with the member's own name stamp
+const v5me = { name: "M", casualId: "C1", updatedAt: "t", updatedBy: "mem@x.com" };
+await t("v6.5: a member adds a free day as a list change while keeping a booker's bookings", (async () => {
+    await assertSucceeds(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03", data: { avail: FV.union("20"), times: { "20": "09:00-18:00" }, ...v5me } }]));
+    const d = await raw("avail/mem_2027-03");
+    if (!d.avail.includes("20") || !d.soft.includes("09") || !d.conf.includes("10")) throw new Error(JSON.stringify(d));
+})());
+await t("v6.5: a member withdraws from one soft day as list changes", assertSucceeds(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03",
+    data: { avail: FV.remove("09"), soft: FV.remove("09"), withdrawn: FV.union("09"), ...v5me } }])));
+await t("v6.5: a member can't drop a confirmed day with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03", data: { avail: FV.remove("10"), ...v5me } }])));
+await t("v6.5: a member can't add a soft booking for themselves with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03", data: { soft: FV.union("20"), ...v5me } }])));
+await t("v6.5: a member can't hide a withdrawal with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03", data: { withdrawn: FV.remove("09"), ...v5me } }])));
+await t("v6.5: a member can't change someone else's month with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem2_2027-03", data: { avail: FV.union("21"), ...v5me } }])));
+// ----- end of the v6.5 rules checks -----
+
+// ===== v6.8 (change 5: big saves and stock sync) rules checks =====
+// B6: a Member's fault report over 12 assets goes through the app's real save code (bundles.js commitTx) in parts that
+// each pass the rules: every asset travels with its own ticket. (v6.7 sent 10 assets first and all tickets last: refused.)
+{
+    const ids = Array.from({ length: 12 }, (_, i) => "fr" + i);
+    await env.withSecurityRulesDisabled(async c => {
+        const db = c.firestore();
+        for (const id of ids) await setDoc(doc(db, "inventory/" + id), { category: "Speakers", model: "UPQ", serialNo: id, condition: "Available" });
+    });
+    const report = who => ids.flatMap((id, i) => [
+        { op: "set", col: "maintenance", id: "frt" + i, data: { stage: "request", assetId: id, requestedByUid: who } },
+        { op: "update", col: "inventory", id, data: { condition: "Faulty", faultStatus: "pending", condBefore: "Available", wfCol: "maintenance", wfRef: "frt" + i, wfStep: "request:1", updatedAt: "t", updatedBy: "mem@x.com" } },
+        { op: "set", col: "logs", id: "frl" + i, data: { action: "Maintenance request", assetId: id, byUid: who } }]);
+    await t("v6.8 B6: a member's 12-asset fault report is saved in parts that each pass the rules", (async () => {
+        await assertSucceeds(save(mem, report("mem")));
+        for (const id of ids) if ((await raw("inventory/" + id)).condition !== "Faulty") throw new Error(id + " not saved");
+        const m = await raw("invMeta/changes"), b = await raw("invBundles/" + Object.keys(m.bundles).find(k => m.bundles[k].cat === "Speakers"));
+        if (!ids.every(id => b.items[id] && b.items[id].condition === "Faulty")) throw new Error("bundle copy not in step");
+    })());
+    // The shape v6.7 sent first (assets whose tickets come in a later part) is refused, which is why the parts changed.
+    await t("v6.8 B6: assets sent without their new tickets are refused (the v6.7 first part)", (async () => {
+        await env.withSecurityRulesDisabled(async c => { const db = c.firestore(); for (const id of ids.slice(0, 2)) await updateDoc(doc(db, "inventory/" + id), { condition: "Available", faultStatus: "" }); });
+        const first = report("mem").filter(o => o.col === "inventory" && ["fr0", "fr1"].includes(o.id)).map(o => ({ ...o, data: { ...o.data, wfRef: "frx" + o.id, wfStep: "request:2" } }));
+        await assertFails(save(mem, first));
+    })());
+}
+// ----- end of the v6.8a rules checks -----
+
+// ===== v6.8 (change 6: opening and redraw) rules checks =====
+// R4: the bounded own lists a Member now starts, and the Load older reads, are allowed; someone else's are not.
+const OPEN_ST = ["request", "confirmed", "repairing"], OPEN_LN = ["requested", "approved", "collected", "returnRequested"];
+await t("v6.8 R4: member lists own open tickets", assertSucceeds(getDocs(query(collection(mem, "maintenance"), where("requestedByUid", "==", "mem"), where("stage", "in", OPEN_ST)))));
+await t("v6.8 R4: member can't list someone else's open tickets", assertFails(getDocs(query(collection(mem, "maintenance"), where("requestedByUid", "==", "mem2"), where("stage", "in", OPEN_ST)))));
+await t("v6.8 R4: member lists own open loans", assertSucceeds(getDocs(query(collection(mem, "loans"), where("requestedByUid", "==", "mem"), where("status", "in", OPEN_LN)))));
+await t("v6.8 R4: member loads own finished loans", assertSucceeds(getDocs(query(collection(mem, "loans"), where("requestedByUid", "==", "mem"), where("status", "in", ["returned", "rejected", "cancelled"])))));
+await t("v6.8 R4: member can't load everyone's finished loans", assertFails(getDocs(query(collection(mem, "loans"), where("status", "in", ["returned", "rejected", "cancelled"])))));
+await t("v6.8 R4: member reads one own loan that just closed", assertSucceeds(getDoc(doc(mem, "loans/L1"))));
+await t("v6.8 R4: member lists own reports of the last 90 days", assertSucceeds(getDocs(query(collection(mem, "discrepancies"), where("byUid", "==", "mem"), where("at", ">=", "2026-09-16")))));
+await t("v6.8 R4: member can't list someone else's reports", assertFails(getDocs(query(collection(mem, "discrepancies"), where("byUid", "==", "mem2"), where("at", ">=", "2026-09-16")))));
+await t("v6.8 R4: member lists own recent sign-outs", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("showDate", ">=", "2026-10-16")))));
+await t("v6.8 R4: member lists own sign-outs still out", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("status", "==", "out")))));
+await t("v6.8 R4: member loads own older sign-outs", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("showDate", "<", "2026-10-16")))));
+await t("v6.8 R4: member loads their shows' older crew lists", assertSucceeds(getDocs(query(collection(mem, "shows"), where("crewUids", "array-contains", "mem"), where("showDate", "<", "2026-10-16")))));
+await t("v6.8 R4: member can't load someone else's older sign-outs", assertFails(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem2"), where("showDate", "<", "2026-10-16")))));
+await t("v6.8 R4: member reads reminders naming them from this month on", assertSucceeds(getDocs(query(collection(mem, "reminders"), where("uids", "array-contains", "mem"), where("month", ">=", "2026-11")))));
+await t("v6.8 R4: member can't read reminders naming someone else", assertFails(getDocs(query(collection(mem, "reminders"), where("uids", "array-contains", "mem2"), where("month", ">=", "2026-11")))));
+// H12: an Admin follows pending sign-ups live; nobody else may run that listener.
+await t("v6.8 H12: admin lists pending sign-ups", assertSucceeds(getDocs(query(collection(as("admin2"), "users"), where("status", "==", "pending")))));
+await t("v6.8 H12: a Co-Admin (bookings, password tool) can't list pending sign-ups", assertFails(getDocs(query(collection(co, "users"), where("status", "==", "pending")))));
+await t("v6.8 H12: a member can't list pending sign-ups", assertFails(getDocs(query(collection(mem, "users"), where("status", "==", "pending")))));
+await t("v6.8 H12: a pending sign-up can't list the other sign-ups", assertFails(getDocs(query(collection(as("pend"), "users"), where("status", "==", "pending")))));
+// ----- end of the v6.8b rules checks -----
+
+// ===== v6.8 (change 7: check rounds, rack and backup) rules checks =====
+// B5: a big finished round's lines go in part records (auditLines/{roundId}_{n}) written in the same batch that closes it.
+const c7line = (i, checked) => ({ id: "asset" + String(i).padStart(15, "0"), label: "SM58 #" + i + " (Internal 10" + i + ")", model: "Shure SM58 Vocal Microphone",
+    category: "Wired Mics", location: "Rack " + (i % 40) + " / Drawer " + (i % 7), condition: "Available", qty: 1, checked,
+    by: checked ? "Farah Binte Abdullah" : "", at: checked ? "2026-11-20T09:15:00.000Z" : "" });
+const c7lines = n => Array.from({ length: n }, (_, i) => c7line(i, i % 3 !== 0));
+const c7big = c7lines(5000);
+const c7bytes = Buffer.byteLength(JSON.stringify(c7big));
+// cut as the app cuts them (rack.js splitLines: 600 KB of JSON per part)
+const c7split = items => { const parts = [[]]; let size = 0; items.forEach(i => { const b = Buffer.byteLength(JSON.stringify(i)) + 1;
+    if (size + b > 600000 && parts[parts.length - 1].length) { parts.push([]); size = 0; } parts[parts.length - 1].push(i); size += b; }); return parts; };
+await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    const put = (p, d) => setDoc(doc(db, p), d);
+    await put("users/coDelNo", prof("codelno@x.com", "Co-Admin", { perm: permWith(CO, { check: { deleteHistory: false } }) }));
+    for (const id of ["C7a", "C7b", "C7c", "C7d", "C7e"]) await put("audits/" + id, { status: "open", venue: "Warehouse", name: "Nov", shards: 1 });
+    await put("checkTicks/C7a_0", { roundId: "C7a", shard: 0, ticks: {}, last: "" });
+    await put("audits/C7old", { status: "closed", venue: "Warehouse", name: "Oct", closedAt: "2026-10-30T10:00:00Z", summary: { total: 1, checked: 1, parts: 1 } });
+    await put("auditLines/C7old_0", { roundId: "C7old", part: 0, items: [c7line(1, true)] });
+});
+const c7rejects = async (p, re) => { try { await p; } catch (e) { if (re.test(String(e.message))) return; throw new Error("refused for another reason: " + e.message); } throw new Error("was accepted"); };
+const c7finish = (who, rid, parts, extra = {}) => {
+    const b = writeBatch(who);
+    b.update(doc(who, "audits/" + rid), { status: "closed", closedAt: "2026-11-20T10:00:00Z", summary: { total: 5000, checked: 3333, discrepancies: 0, parts: parts.length }, ...extra });
+    parts.forEach((p, n) => b.set(doc(who, `auditLines/${rid}_${n}`), { roundId: rid, part: n, items: p }));
+    b.delete(doc(who, `checkTicks/${rid}_0`));
+    return b.commit();
+};
+await t(`v6.8c B5 bug: a 5,000-asset round with its lines inside the record can't be finished (${Math.round(c7bytes / 1024)} KB > 1 MiB)`,
+    c7rejects(updateDoc(doc(co, "audits/C7a"), { status: "closed", closedAt: "2026-11-20T10:00:00Z", summary: { total: 5000, checked: 3333, discrepancies: 0, items: c7big } }),
+        /maximum|too large|exceeds|size/i));
+await t(`v6.8c B5: the same round finishes with its lines in ${c7split(c7big).length} part records, in one batch`, assertSucceeds(c7finish(co, "C7a", c7split(c7big))));
+await t("v6.8c B5: history readers read the parts", assertSucceeds(getDoc(doc(co, "auditLines/C7a_1")).then(d => { if (!d.data().items.length) throw new Error("empty part"); })));
+await t("v6.8c B5: members without check history can't read the parts", assertFails(getDoc(doc(mem, "auditLines/C7a_0"))));
+await t("v6.8c B5: a part can't be written for a round that is not being finished in the same batch", assertFails(setDoc(doc(co, "auditLines/C7b_0"), { roundId: "C7b", part: 0, items: [] })));
+await t("v6.8c B5: ...nor added to a round already finished", assertFails(setDoc(doc(co, "auditLines/C7old_1"), { roundId: "C7old", part: 1, items: [] })));
+await t("v6.8c B5: ...nor changed afterwards", assertFails(updateDoc(doc(co, "auditLines/C7a_0"), { items: [] })));
+await t("v6.8c B5: ...nor overwritten whole afterwards", assertFails(setDoc(doc(co, "auditLines/C7a_0"), { roundId: "C7a", part: 0, items: [] })));
+await t("v6.8c B5: a part beyond the round's count is refused", assertFails(c7finish(co, "C7b", [[c7line(1, true)], [c7line(2, true)]], { summary: { total: 2, checked: 2, parts: 1 } })));
+await t("v6.8c B5: a part under another round's id is refused", assertFails((() => { const b = writeBatch(co);
+    b.update(doc(co, "audits/C7c"), { status: "closed", summary: { total: 1, checked: 1, parts: 1 } }); b.set(doc(co, "auditLines/C7b_0"), { roundId: "C7c", part: 0, items: [] }); return b.commit(); })()));
+await t("v6.8c B5: a part for another round than the one being finished is refused", assertFails((() => { const b = writeBatch(co);
+    b.update(doc(co, "audits/C7c"), { status: "closed", summary: { total: 1, checked: 1, parts: 1 } }); b.set(doc(co, "auditLines/C7b_0"), { roundId: "C7b", part: 0, items: [] }); return b.commit(); })()));
+await t("v6.8c B5: a part with extra fields is refused", assertFails((() => { const b = writeBatch(co);
+    b.update(doc(co, "audits/C7c"), { status: "closed", summary: { total: 1, checked: 1, parts: 1 } }); b.set(doc(co, "auditLines/C7c_0"), { roundId: "C7c", part: 0, items: [], note: "x" }); return b.commit(); })()));
+await t("v6.8c B5: a part whose number is text is refused", assertFails((() => { const b = writeBatch(co);
+    b.update(doc(co, "audits/C7c"), { status: "closed", summary: { total: 1, checked: 1, parts: 1 } }); b.set(doc(co, "auditLines/C7c_0"), { roundId: "C7c", part: "0", items: [] }); return b.commit(); })()));
+await t("v6.8c B5: a batch that leaves the round open can't add parts", assertFails((() => { const b = writeBatch(co);
+    b.update(doc(co, "audits/C7c"), { name: "x", summary: { parts: 1 } }); b.set(doc(co, "auditLines/C7c_0"), { roundId: "C7c", part: 0, items: [] }); return b.commit(); })()));
+await t("v6.8c B5: ...while the same batch without the extras is accepted", assertSucceeds((() => { const b = writeBatch(co);
+    b.update(doc(co, "audits/C7c"), { status: "closed", summary: { total: 1, checked: 1, parts: 1 } }); b.set(doc(co, "auditLines/C7c_0"), { roundId: "C7c", part: 0, items: [] }); return b.commit(); })()));
+await t("v6.8c B5: a member can't write parts (no check.rounds)", assertFails(c7finish(mem, "C7d", [[c7line(1, true)]], { summary: { total: 1, checked: 1, parts: 1 } })));
+await t("v6.8c B5: a member can't delete parts", assertFails(deleteDoc(doc(mem, "auditLines/C7old_0"))));
+await t("v6.8c B5: a Co-Admin without delete-history can't delete parts", assertFails(deleteDoc(doc(as("coDelNo"), "auditLines/C7old_0"))));
+await t("v6.8c B5: deleting a round from History deletes its parts in the same batch", assertSucceeds((() => { const b = writeBatch(co);
+    b.delete(doc(co, "audits/C7a")); c7split(c7big).forEach((p, n) => b.delete(doc(co, `auditLines/C7a_${n}`))); return b.commit(); })()));
+// 12,000 assets: 6 parts in one batch, still under the rules' look-up limit (the emulator takes at most about 4 MB a request,
+// so the planned 20,000 (about 5 MB, under Firestore's 10 MiB a batch) can't be tried here). Never waits more than 2 minutes.
+const c7huge = c7split(c7lines(12000));
+const c7timeout = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("no answer in " + ms / 1000 + " s")), ms))]);
+await t(`v6.8c B5: a 12,000-asset round finishes in one batch (${c7huge.length} parts)`, c7timeout(assertSucceeds(c7finish(co, "C7e", c7huge, { summary: { total: 12000, checked: 8000, discrepancies: 0, parts: c7huge.length } })), 120000));
+// The rules from before (the same file without the auditLines block): what the new app meets if it is uploaded first.
+const c7oldRules = readFileSync(new URL("../firestore.rules", import.meta.url), "utf8").replace(/\n    \/\/ ---------- B5 \(v6\.8\):[\s\S]*?(?=\n    \/\/ ---------- ticks:)/, "\n");
+await t("v6.8c B5: the old-rules copy really lacks the auditLines block (test set-up)", Promise.resolve().then(() => { if (/auditLines/.test(c7oldRules)) throw new Error("block not removed"); }));
+const envOld = await initializeTestEnvironment({ projectId: "demo-showbase-oldrules", firestore: { rules: c7oldRules } });
+await envOld.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, "users/co"), prof("co@x.com", "Co-Admin"));
+    for (const id of ["O1", "O2"]) await setDoc(doc(db, "audits/" + id), { status: "open", venue: "Warehouse", name: "Nov", shards: 1 });
+});
+const coOld = envOld.authenticatedContext("co", { email: "co@x.com", email_verified: true }).firestore();
+await t("v6.8c B5 old rules: part records are refused as a whole batch", assertFails(c7finish(coOld, "O1", [[c7line(1, true)]], { summary: { total: 1, checked: 1, parts: 1 } })));
+await t("v6.8c B5 old rules: ...nothing was saved, the round is still open", envOld.withSecurityRulesDisabled(async ctx => {
+    if ((await getDoc(doc(ctx.firestore(), "audits/O1"))).data().status !== "open") throw new Error("half saved");
+}));
+await t("v6.8c B5 old rules: a round that fits is finished the old way (lines inside the round), as the app does", assertSucceeds(updateDoc(doc(coOld, "audits/O1"),
+    { status: "closed", closedAt: "2026-11-20T10:00:00Z", summary: { total: 2000, checked: 1333, discrepancies: 0, items: c7lines(2000) } })));
+await t("v6.8c P5 old and new rules: finishing a round someone else already finished is refused (the app then reads it once and names who)",
+    assertFails(updateDoc(doc(coOld, "audits/O1"), { status: "closed", summary: { total: 1, checked: 1, items: [] } })));
+await envOld.cleanup();
+// ----- end of the v6.8c rules checks -----
+
+// ===== v6.8 (change 8: small bugs and the rest) rules checks =====
+// B1: a Co-Admin profile saved before v5.18 (no rack.arrange, no Calendar / Networks / Guides rows): the rules read the
+// missing arrange tick as on and every other missing tick as off; small_fixes.test.cjs checks the screen reads it the same.
+await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "users/coOld"), prof("coold@x.com", "Co-Admin", { editCols: [], perm: {
+    catalogue: { view: true, addDetailed: true, addGeneral: true }, rack: { view: true }, avail: { view: true, edit: true, viewAll: true } } })));
+const coOldProf = as("coOld");
+await t("v6.8 B1: an older Co-Admin (no arrange tick stored) may arrange racks", assertSucceeds(updateDoc(doc(coOldProf, "inventory/spk1"), { rackPos: 4, updatedAt: "now", updatedBy: "coold@x.com" })));
+await t("v6.8 B1: ...but a missing Delete tick is off", assertFails(deleteDoc(doc(coOldProf, "inventory/spk1"))));
+await t("v6.8 B1: ...and a missing Networks tick is off", assertFails(setDoc(doc(coOldProf, "settings/networks"), netDoc)));
+// ----- end of the v6.8d rules checks -----
 
 await t("disabled user loses access", (async () => {
     await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "users/co"), { status: "disabled" }));

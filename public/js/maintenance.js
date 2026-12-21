@@ -157,6 +157,8 @@ function openLogMaintenance(preselectId, opts) {
     const faultQtys = new Map();   // general assets: how many units this report is about
     const mgr = canVerify();
     const openFor = new Map(tickets.map(t => [t.assetId, t]));
+    let stoppedSig = "";
+    const saveKey = "fault-report:" + Date.now();      // B6: a report over many assets that stopped part-way is finished by pressing Submit again
     Combo.register("maintAsset", () => inventory.map(a => ({
         value: assetLabel(a), data: a, disabled: (openFor.has(a.id) && !isGeneral(a)) || selected.has(a.id) || (isGeneral(a) && usableUnits(a) < 1),
         sub: [`${dv(a.brand)} ${dv(a.model)}`, isGeneral(a) && `${usableUnits(a)} of ${units(a)} available`, canViewCol("assetNo") && a.assetNo, canViewCol("serialNo") && a.serialNo && `S/N ${a.serialNo}`,
@@ -256,16 +258,19 @@ function openLogMaintenance(preselectId, opts) {
                     const n = faultQtys.get(a.id) || 1;
                     if (n < 1 || n > usableUnits(a)) return err(`${assetLabel(a)}: faulty units must be 1 to ${usableUnits(a)}.`);
                 }
+                // B6: the last press stopped part-way: the rest is sent as it was then, so the assets must be the same ones.
+                const sig = mode + ":" + [...selected.keys()].sort().join(",");
+                if (unfinishedSaves.has(saveKey) && sig !== stoppedSig) return err("Part of this report is already saved. Put back the same assets and press it again to finish, or close and report the others on their own.");
                 const btn = root.querySelector("button[type=submit]");
                 btn.disabled = true;
                 try {
                     const ops = [];
                     selected.forEach(a => ops.push(...newTicketOps(a, isGeneral(a) && mode !== "log" ? { ...v, faultQty: faultQtys.get(a.id) || 1 } : v, mode)));
-                    await commitOps(ops);
+                    await commitOps(ops, { resume: saveKey });
                     closeDynModal();
                     toast(mode === "request" ? `Fault report submitted for ${selected.size} asset(s)` : mode === "confirm" ? `${selected.size} asset(s) filed as Confirmed Faulty` : "Maintenance logged");
                     if (currentView !== "maintenance" && mode !== "log" && tabOn("maintenance")) switchView("maintenance");
-                } catch (er) { console.error(er); err(friendlyError(er)); btn.disabled = false; }
+                } catch (er) { console.error(er); if (er && er.partial) stoppedSig = sig; err(friendlyError(er)); btn.disabled = false; }
             });
             if (preselectId) add(assetById(preselectId));
             renderSelected();
@@ -534,7 +539,9 @@ function openResolveModal(t) {
                     // the repaired units go back to available; units that are written off leave the quantity
                     const gone = RETIRED.includes(cond) ? t.faultQty : 0;
                     m = wfAssetOps(a, { itemSpace: patch.itemSpace, itemLocation: patch.itemLocation, remarks: patch.remarks, serialNo: patch.serialNo,
-                        faultyQty: Math.max(0, faultyUnits(a) - t.faultQty), faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty), ...(gone ? { qty: Math.max(0, units(a) - gone) } : {}) },
+                        // v6.8 (H7): confirming already took these units off "awaiting confirmation" (only a report closed unconfirmed still counts there)
+                        faultyQty: Math.max(0, faultyUnits(a) - t.faultQty), ...(t.stage === "request" ? { faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty) } : {}),
+                        ...(gone ? { qty: Math.max(0, units(a) - gone) } : {}) },
                         "maintenance", t.id, "closed");
                 } else m = wfAssetOps(a, patch, "maintenance", t.id, "closed");
                 const cost = root.querySelector("#rs-cost").value.trim();

@@ -482,6 +482,9 @@ $("view-users").addEventListener("change", e => {
 // =====================================================================
 let brandDraft = null;
 
+// The version this device is running (public/js/version.js is the one place it is written).
+const appVersionHtml = () => `<p class="muted small app-version">Showbase version ${esc(typeof APP_VERSION === "string" ? APP_VERSION : "unknown")}</p>`;
+
 function renderBranding() {
     const host = $("branding-form");
     if (!host) return;
@@ -489,7 +492,7 @@ function renderBranding() {
     $("branding-sub").textContent = isAdmin() ? "Name and logo (sidebar, sign-in screen, browser tab, PDF exports), venues, asset conditions and inventory bundles." : "The conditions an asset can have.";
     if (!isAdmin()) {
         if (!coTool("conditions")) { host.innerHTML = ""; return; }
-        host.innerHTML = conditionsPanelHtml();
+        host.innerHTML = conditionsPanelHtml() + appVersionHtml();
         bindConditionsPanel();
         return;
     }
@@ -501,10 +504,11 @@ function renderBranding() {
             <div class="field"><label>Logo</label>
                 <div class="logo-drop" id="br-drop" tabindex="0" role="button" aria-label="Upload logo">
                     ${mark()}
-                    <div><b>Click or drop an image</b><div class="muted small">PNG, JPG, SVG or WebP. Resized to 256 px and stored with your settings.</div></div>
+                    <div><b>Click or drop an image</b><div class="muted small">PNG, JPG, SVG or WebP. Resized to 256 px or less and kept small, as everyone downloads it.</div></div>
                 </div>
                 <input type="file" id="br-file" accept="image/*" hidden>
                 ${brandDraft.logo ? `<button type="button" class="link-btn" id="br-remove">Remove logo (use initials)</button>` : ""}
+                ${logoSizeHtml()}
             </div>
             <p id="br-error" class="error-msg hidden"></p>
             <div class="form-actions"><button type="button" class="btn btn-ghost" id="br-reset">Discard changes</button><button type="submit" class="btn btn-primary">Save branding</button></div>
@@ -519,7 +523,8 @@ function renderBranding() {
         ${venuesPanelHtml()}
         ${conditionsPanelHtml()}
         ${bundlesPanelHtml()}
-        ${readsPanelHtml()}`;
+        ${readsPanelHtml()}
+        ${appVersionHtml()}`;
     bindVenuesPanel();
     bindConditionsPanel();
     $("br-idle").addEventListener("change", async e => {
@@ -564,25 +569,64 @@ function renderBranding() {
         if (!/^image\//.test(file.type)) return err("That file isn't an image.");
         if (file.size > 5 * 1024 * 1024) return err("Use an image under 5 MB.");
         const reader = new FileReader();
-        reader.onload = () => {
-            const img = new Image();
-            img.onload = () => {
-                const max = 256, s = Math.min(1, max / Math.max(img.width, img.height));
+        reader.onload = () => shrinkLogo(reader.result).then(url => {
+            if (!url) return err("That image is too detailed to store. Try a simpler logo.");
+            brandDraft.logo = url;
+            err("");
+            renderBranding();
+        }, () => err("Couldn't read that image."));
+        reader.readAsDataURL(file);
+    }
+    // v6.8 (R8): a logo saved before this (up to 300 KB) is kept as it is until an Admin presses Make it smaller.
+    const small = $("br-shrink");
+    if (small) small.addEventListener("click", async () => {
+        small.disabled = true;
+        try {
+            const cur = (settings.app && settings.app.logo) || "";
+            const url = cur ? await shrinkLogo(cur) : "";
+            if (!url || url.length >= cur.length) { small.disabled = false; return err("Couldn't make this logo smaller. Upload a simpler image instead."); }
+            if (((settings.app && settings.app.logo) || "") !== cur) { small.disabled = false; return err("The logo was changed meanwhile. Check it, then try again."); }
+            await commitOps([
+                { op: "merge", col: "settings", id: "app", data: { logo: url, updatedBy: myEmail(), updatedAt: nowIso() } },
+                makeLog("Branding updated", { label: appName() }, [], `Logo made smaller (${logoKb(cur)} KB to ${logoKb(url)} KB)`)
+            ]);
+            if (brandDraft && brandDraft.logo === cur) brandDraft.logo = url;   // keep any other unsaved edits
+            toast(`Logo made smaller: now ${logoKb(url)} KB`);
+        } catch (er) { small.disabled = false; err(friendlyError(er)); }
+    });
+}
+
+// ---------- Logo size (v6.8, R8) ----------
+// The logo lives inside settings/app, which every visitor downloads before signing in, so it is kept small:
+// scaled down and re-encoded until it fits LOGO_CAP characters (PNG first, then WebP; both keep transparency).
+const LOGO_CAP = 40000;
+const logoKb = url => Math.max(1, Math.ceil(String(url || "").length / 1024));
+function shrinkLogo(src) {
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => { try {
+            const big = Math.max(img.width, img.height) || 256;
+            for (const max of [256, 192, 128, 96, 64]) {
+                const s = Math.min(1, max / big);
                 const c = document.createElement("canvas");
                 c.width = Math.max(1, Math.round(img.width * s)); c.height = Math.max(1, Math.round(img.height * s));
                 c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-                let url = c.toDataURL("image/png");
-                if (url.length > 300000) url = c.toDataURL("image/webp", 0.9);
-                if (url.length > 300000) return err("That image is too detailed to store. Try a simpler logo.");
-                brandDraft.logo = url;
-                err("");
-                renderBranding();
-            };
-            img.onerror = () => err("Couldn't read that image.");
-            img.src = reader.result;
-        };
-        reader.readAsDataURL(file);
-    }
+                const tries = [c.toDataURL("image/png"), ...[0.9, 0.8, 0.65].map(q => c.toDataURL("image/webp", q))];
+                const fit = tries.find(u => u.length <= LOGO_CAP);
+                if (fit) return resolve(fit);
+            }
+            resolve("");
+        } catch (e) { reject(e); } };      // a canvas that can't be read (an image from another site) is an error, not a hang
+        img.onerror = reject;
+        img.src = src;
+    });
+}
+function logoSizeHtml() {
+    const cur = (settings.app && settings.app.logo) || "";
+    if (!cur) return "";
+    const over = cur.length > LOGO_CAP;
+    return `<p class="small ${over ? "warn-text" : "muted"}" id="br-size">Saved logo: ${logoKb(cur)} KB${over ? `. Everyone downloads it each time they open the app, so keep it under ${logoKb(LOGO_CAP)} KB.
+        <button type="button" class="btn btn-sm" id="br-shrink">Make it smaller</button>` : ""}</p>`;
 }
 
 // ---------- Show venues (the searchable list on Show Sign-Out) ----------
@@ -706,6 +750,13 @@ function bindConditionsPanel() {
         const tr = e.target.closest("[data-cd]");
         if (!tr || isBuiltinCondition(tr.dataset.cd)) return;
         const name = tr.dataset.cd, n = condUse(name);
+        // v6.8 (H5): "in use" and the assets to rename come from this device's stock, so it must hold all of it and be
+        // able to change each one (otherwise hidden assets keep the old name, or the save stops part-way).
+        if (e.target.closest("[data-cd-rm], [data-cd-rename]")) {
+            const why = stockNotReady() || (!seesAllStock() || inventory.some(a => a.condition === name && !canEditCell(a, "condition"))
+                ? "Some assets are in categories you can't see or change. Ask an Admin to rename or remove this condition." : "");
+            if (why) return toast(why, "err");
+        }
         if (e.target.closest("[data-cd-rm]")) {
             if (n) return toast(`${plural(n, "asset")} still ${n === 1 ? "has" : "have"} ${name}. Change ${n === 1 ? "it" : "them"} to another condition first.`, "err");
             if (!(await uiConfirm({ title: `Remove ${name}?`, confirmText: "Remove", message: "No asset has this condition. Past records that mention it keep the text." }))) return;
@@ -740,15 +791,28 @@ function bundlesPanelHtml() {
     </div>`;
 }
 // ---------- Database reads on this device (estimate, since the app was opened) ----------
+// R9: below the lists, estimates of reads Firebase also bills but this browser never receives.
+const READ_EST_LABEL = {
+    rules: "Security rules checking who you are (estimate)",
+    guides: "Guides script, checking who you are (estimate)",
+    sheetImport: "Sheet import script, checking who you are (estimate)",
+    backup: "Backup Sheet script, for changes sent from here (estimate)",
+    shows: "Shows Sheet script, for redraws asked from here (estimate)"
+};
 function readsTableHtml() {
     const rows = Object.entries(ReadStats.by).sort((a, b) => b[1] - a[1]);
-    return rows.length ? `<table class="data-table"><thead><tr><th>List</th><th class="num">Reads</th></tr></thead><tbody>${rows.map(([c, n]) => `<tr><td>${esc(c)}</td><td class="num">${n.toLocaleString()}</td></tr>`).join("")}
-        <tr><td><b>Total</b></td><td class="num"><b>${ReadStats.total().toLocaleString()}</b></td></tr></tbody></table>` : `<p class="muted small">Nothing read yet.</p>`;
+    const est = Object.entries(ReadStats.est || {}).filter(([, n]) => n > 0);
+    if (!rows.length && !est.length) return `<p class="muted small">Nothing read yet.</p>`;
+    const tr = (label, n, b) => `<tr><td>${b ? `<b>${esc(label)}</b>` : esc(label)}</td><td class="num">${b ? `<b>${n.toLocaleString()}</b>` : n.toLocaleString()}</td></tr>`;
+    return `<table class="data-table" id="rd-table"><thead><tr><th>List</th><th class="num">Reads</th></tr></thead><tbody>${rows.map(([c, n]) => tr(c, n)).join("")}
+        ${tr("Total", ReadStats.total(), true)}
+        ${est.length ? `<tr class="rd-est-head"><td colspan="2" class="muted small">Not read by this browser, but billed by Firebase (rough estimates):</td></tr>${est.map(([k, n]) => tr(READ_EST_LABEL[k] || k, n)).join("")}
+        ${tr("Total with estimates", ReadStats.total() + ReadStats.estTotal(), true)}` : ""}</tbody></table>`;
 }
 function readsPanelHtml() {
     return `<h2 class="section-title">Database reads on this device</h2>
     <div class="panel form-stack">
-        <p class="muted small">An estimate of the records this browser has read since you opened the app, by list. The free plan allows 50,000 reads a day across everyone, so this shows what a single open costs. Older loans and shows only count once someone loads them.</p>
+        <p class="muted small">An estimate of the records this browser has read since you opened the app, by list. The free plan allows 50,000 reads a day across everyone, so this shows what a single open costs. Older loans and shows only count once someone loads them. The estimates below the total (security rules, the Sheets, Guides and Sheet import scripts) are rough: compare the grand total with the Firebase usage page.</p>
         <div id="rd-body">${readsTableHtml()}</div>
         <div><button type="button" class="btn btn-sm" id="rd-refresh">Refresh</button></div>
     </div>`;

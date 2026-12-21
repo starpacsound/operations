@@ -169,18 +169,41 @@ const isUsernameEmail = email => String(email || "").toLowerCase().endsWith("@" 
 const loginLabel = (email, name) => isUsernameEmail(email) ? `Username: ${name || String(email).split("@")[0]}` : String(email || "");
 const myName = () => (profile && profile.displayName) || myEmail().split("@")[0];
 const appName = () => (settings.app && settings.app.appName) || window.APP_CONFIG.appName || "Showbase";
-const assetById = id => inventory.find(a => a.id === id) || null;
+// F3: ready-made look-ups, rebuilt only when their list changes. Every list is replaced (never changed in place) when
+// new data arrives, so "same array" means "same data".
+const lookupOn = build => { let src = null, map = null; return list => { if (list !== src) { src = list; map = build(list); } return map; }; };
+const firstBy = (list, keysOf) => { const m = new Map(); list.forEach(x => keysOf(x).forEach(k => { if (!m.has(k)) m.set(k, x); })); return m; };
+const invById = lookupOn(list => firstBy(list, a => [a.id]));
+const assetById = id => invById(inventory).get(id) || null;
+// open ticket / loan / check report per asset (inventory.js openTicketFor, openLoanFor, pendingDiscFor use these)
+const ticketByAsset = lookupOn(list => firstBy(list, t => [t.assetId]));
+const loanByAsset = lookupOn(list => firstBy(list, l => OPEN_LOAN.includes(l.status) ? (l.assigned || []).map(a => a.assetId) : []));
+const discByAsset = lookupOn(list => firstBy(list, d => d.status === "pending" ? [d.assetId] : []));
 
-function toast(msg, kind) {
+// ms: how long it stays (optional; most toasts use the default 3.4 s). ms = Infinity: it stays until the person clicks it or its
+// close button, and is not pushed out by newer toasts (only the 4 newest timed ones are kept). Used for warnings that may
+// arrive while the app is in the background (P3).
+function toast(msg, kind, ms) {
     let stack = $("toast-stack");
     if (!stack) { stack = document.createElement("div"); stack.id = "toast-stack"; document.body.appendChild(stack); }
     const t = document.createElement("div");
-    t.className = "toast" + (kind ? " " + kind : "");
-    t.setAttribute("role", "status");
-    t.textContent = msg;
+    const stay = ms === Infinity;
+    t.className = "toast" + (kind ? " " + kind : "") + (stay ? " stay" : "");
+    t.setAttribute("role", stay ? "alert" : "status");
+    if (stay) {
+        const m = document.createElement("span");
+        m.textContent = msg;
+        t.appendChild(m);
+        const x = document.createElement("button");
+        x.type = "button"; x.className = "toast-x"; x.setAttribute("aria-label", "Dismiss"); x.textContent = "×";
+        t.appendChild(x);
+        t.title = "Click to dismiss";
+        t.addEventListener("click", () => t.remove());
+    } else t.textContent = msg;
     stack.appendChild(t);
-    while (stack.children.length > 4) stack.firstChild.remove();
-    setTimeout(() => t.remove(), 3400);
+    const timed = [...stack.children].filter(x => !x.classList.contains("stay"));
+    timed.slice(0, Math.max(0, timed.length - 4)).forEach(x => x.remove());
+    if (!stay) setTimeout(() => t.remove(), ms > 0 ? ms : 3400);
 }
 
 // ---------- Free-plan limit ----------
@@ -218,6 +241,14 @@ async function quotaProbe() {
 }
 
 function friendlyError(err) {
+    const msg = plainError(err);
+    // B6: a big save that stopped part-way. The parts already sent are saved, each whole (assets with their paperwork).
+    const p = err && err.partial;
+    if (!p || !p.say) return msg;
+    const why = String(msg).replace(/^Not saved: /, "").replace(/[.\s]+$/, "");
+    return `Saved ${p.done} of ${p.total} assets, then stopped (${why}).` + (p.say === "resume" ? " Nothing is lost: press the same button again to save the rest." : "");
+}
+function plainError(err) {
     const code = err && err.code;
     if (isQuotaError(err)) {
         showQuotaBanner();
@@ -225,6 +256,7 @@ function friendlyError(err) {
     }
     const map = {
         "permission-denied": "Permission denied - your account isn't allowed to make that change.",
+        "unavailable": NO_CONNECTION,   // v6.5: a booking that reads the stored record needs a connection
         "auth/invalid-credential": "Invalid email or password.",
         "auth/wrong-password": "Invalid email or password.",
         "auth/user-not-found": "Invalid email or password.",
@@ -396,15 +428,54 @@ const LOG_SKIP = new Set([...LOG_SKIP_BOOKINGS,
     // v5.11 (MY's pick): asset detail edits (only condition / location changes are logged), show lists, crew ticks, templates, finished rounds
     "Asset updated", "Show signed out", "Show signed in", "Show gear added", "Crew roles changed", "Role template changed", "Auto sign-out changed", "Check round finished"]);
 const logWanted = action => !LOG_SKIP.has(String(action || ""));
+// (a read step has no col, so it always stays; log lines are plain "set" ops in the list, never built inside a read step)
 const keepUsefulLogs = ops => ops.filter(o => o.col !== "logs" || o.op !== "set" || logWanted(o.data && o.data.action));
 
+// v6.5: field changes the database works out from what is stored when the save lands (bundles.js), for bookings.
+// H11b: an older bundles.js from the browser's cache has none: then any attempt to make one is refused plainly.
+var CORE_KNOWS_FV = true;
+const Fv = (typeof Bundles !== "undefined" && Bundles.Fv) || (() => {
+    const no = () => { throw new Error("The app is updating on this device. Reload the page and try again."); };
+    return { add: no, union: no, remove: no, ready: () => false, is: () => false };
+})();
+
+// v6.5: a save with a read step has to reach the database (other saves wait on the device until it is back).
+const NO_CONNECTION = "No connection to the database right now. Check your signal and try again.";
+const plainlyOffline = () => typeof navigator !== "undefined" && navigator.onLine === false;
+
 // opts.onProgress(doneAssets, totalAssets): called after each saved chunk of a big inventory save (imports).
+//   Without it, a save that needs several parts shows "Saving… 8 of 24 assets done" (B6).
+// opts.resume: a name for the button (e.g. "loan-approve:<id>"). If the last save under that name stopped part-way,
+//   pressing it again sends exactly what was left (B6), so nothing is saved or logged twice. Kept in this tab's memory
+//   only, and dropped at sign-out; after a reload the workflow itself sees what is done (H1, fault reports).
+// A save that stops part-way throws an error with .partial; friendlyError() says what was saved.
+// An op may be a read step (store.js); it needs this load's store.js to know it, or the rest would be saved without it (H11b).
+// With the device plainly offline a read step is refused at once: the database library would take about 9 s to give up.
+const unfinishedSaves = new Map();
 async function commitOps(ops, opts) {
-    ops = keepUsefulLogs(ops);
+    opts = opts || {};
+    const left = opts.resume && unfinishedSaves.get(opts.resume);
+    if (left) unfinishedSaves.delete(opts.resume);
+    ops = left || keepUsefulLogs(ops);
     if (!ops.length) return;
-    const backupItems = Backup.fromOps(ops); // built before the snapshot listener replaces the cache
-    await store.commit(ops, opts);
-    Backup.push(backupItems);
+    const keep = () => { if (left) unfinishedSaves.set(opts.resume, left); };
+    if (ops.some(o => o.op === "read") && !Fv.ready()) { keep(); throw new Error("The app is updating on this device. Reload the page and try again."); }
+    if (ops.some(o => o.op === "read") && store.mode === "cloud" && plainlyOffline()) { keep(); throw Object.assign(new Error(NO_CONNECTION), { code: "unavailable" }); }
+    const items = ops.map(o => Backup.fromOps([o])); // built before the snapshot listener replaces the cache
+    const progress = opts.onProgress || ((done, total, part, parts) => { if (parts > 1 && part < parts) toast(`Saving… ${done} of ${total} assets done`); });
+    let res;
+    try { res = await store.commit(ops, { ...opts, onProgress: progress }); }
+    catch (err) {
+        if (err && err.partial) {
+            const saved = new Set(err.partial.saved);
+            Backup.push(items.filter((x, i) => saved.has(ops[i])).flat());   // what did reach the database
+            if (opts.resume) unfinishedSaves.set(opts.resume, err.partial.rest);
+            err.partial.say = opts.resume ? "resume" : opts.onProgress ? "" : "count";   // imports say it their own way
+        } else keep();                    // nothing of the rest went through: keep it for the next press
+        throw err;
+    }
+    Backup.push(items.flat());
+    if (res && res.built && res.built.length) Backup.push(Backup.fromOps(res.built));   // writes built inside the save (e.g. a show's sign-out crew)
 }
 
 function makeLog(action, asset, changes, note, extra) {
@@ -502,15 +573,19 @@ function spaceFor(inp) {
     return "";
 }
 
+// v6.8 (F4, Y3): each stock-built list is reused until the stock list, the person (their profile) or the other values it
+// reads change, instead of being rebuilt from every asset at each opening and each letter typed.
+const stockStamp = () => Combo.ver(inventory) + "|" + Combo.ver(profile);
+const inputVal = id => { const el = id && $(id); return el ? el.value.trim().toLowerCase() : ""; };
 function registerComboSources() {
     Combo.register("category", () => {
         const c = countBy(inventory, a => a.category);
         return uniq([...Object.keys(c), ...DEFAULT_CATEGORIES]).sort().map(v => ({ value: v, sub: c[v] ? plural(c[v], "asset") : "" }));
-    });
+    }, { stamp: stockStamp });
     Combo.register("brand", () => {
         const c = countBy(inventory, a => a.brand);
         return Object.keys(c).sort().map(v => ({ value: v, sub: plural(c[v], "asset") }));
-    });
+    }, { stamp: stockStamp });
     Combo.register("model", inp => {
         const brandEl = inp.dataset.comboBrand && $(inp.dataset.comboBrand);
         const brand = brandEl ? brandEl.value.trim().toLowerCase() : "";
@@ -521,11 +596,11 @@ function registerComboSources() {
         const rest = brand ? all.filter(([, m]) => lc(m.brand) !== brand) : all;
         const opt = (g) => ([k, m]) => ({ value: k, sub: `${m.brand || ""} · ${plural(m.n, "unit")}`, group: g });
         return [...(mine.length ? mine.map(opt(`${brandEl.value.trim()} models`)) : []), ...rest.map(opt(mine.length ? "Other models" : ""))];
-    });
+    }, { stamp: inp => stockStamp() + "|" + (inp.dataset.comboBrand && $(inp.dataset.comboBrand) ? $(inp.dataset.comboBrand).value.trim() : "") });
     Combo.register("space", () => {
         const c = countBy(inventory, a => dv(a.itemSpace));
         return Object.keys(c).sort().map(v => ({ value: v, sub: plural(c[v], "item") }));
-    });
+    }, { stamp: stockStamp });
     Combo.register("location", inp => {
         const space = spaceFor(inp).toLowerCase();
         const locs = {};
@@ -541,7 +616,7 @@ function registerComboSources() {
             ...inSpace.map(([k, v]) => ({ value: k, sub: plural(v.n, "item"), group: `In ${label}` })),
             ...other.map(([k, v]) => ({ value: k, sub: [...v.spaces].filter(Boolean).join(", "), group: inSpace.length ? "Other locations" : "" }))
         ];
-    });
+    }, { stamp: inp => stockStamp() + "|" + spaceFor(inp) });
     // v5.19: drawers already named. Ones in the same space + location come first, then drawers in other racks.
     Combo.register("drawer", inp => {
         const val = id => { const el = id && $(id); return el ? lc(el.value).trim() : ""; };
@@ -558,7 +633,7 @@ function registerComboSources() {
             ...[...here.values()].sort(byName).map(e => ({ value: e.name, sub: plural(e.n, "item"), group: lo ? "In this rack" : "" })),
             ...[...other.values()].sort(byName).map(e => ({ value: e.name, sub: [e.loc, plural(e.n, "item")].filter(Boolean).join(" · "), group: here.size ? "Other racks" : "" }))
         ];
-    });
+    }, { stamp: inp => stockStamp() + "|" + inputVal(inp.dataset.comboSpace) + "|" + inputVal(inp.dataset.comboLoc) });
     Combo.register("borrower", () => uniq([...loans.map(l => l.borrowerName), ...loans.map(l => l.requestedByName), ...users.filter(u => u.status === "active").map(u => u.displayName)]).sort());
     Combo.register("vendor", () => uniq([...tickets.map(t => t.vendor),
         ...logs.map(l => (String(l.note || "").match(/Vendor: ([^·]+)/) || [])[1]).map(v => v && v.trim())]).sort());
@@ -566,7 +641,7 @@ function registerComboSources() {
     Combo.register("equipment", () => equipmentList().map(e => ({
         value: e.name, sub: [e.description, e.loanable ? `${e.available} available` : null].filter(Boolean).join(" · "),
         search: `${e.category} ${e.model} ${e.brand}`, data: e
-    })));
+    })), { stamp: () => stockStamp() + "|" + Combo.ver(loans) + "|" + RETIRED.join() });   // Y5: the retired set too
     // Exact units for loan fulfilment (strict)
     Combo.register("loanAsset", inp => {
         const [brand, model] = (inp.dataset.model || "|").split("|");
@@ -578,11 +653,14 @@ function registerComboSources() {
             sub: [isGeneral(a) && `Bulk ×${a.qty}`, a.assetNo && `Asset ${a.assetNo}`, a.serialNo && `S/N ${a.serialNo}`, [dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" / ")].filter(Boolean).join(" · ") + (taken.has(a.id) ? " · picked" : ""),
             search: `${a.assetNo} ${a.serialNo} ${a.code} ${a.brand} ${a.model}`
         });
-        const avail = inventory.filter(a => a.condition === "Available" && !busy.has(a.id));
+        // H1: or already set aside for this loan by an approval that stopped part-way (loans.js; absent in an older cached copy)
+        const aside = a => typeof setAsideFor === "function" && setAsideFor(a, inp.dataset.loan);
+        const avail = inventory.filter(a => (a.condition === "Available" && !busy.has(a.id)) || aside(a));
         const same = avail.filter(a => lc(a.model) === lc(model) && (!brand || lc(a.brand) === lc(brand)));
         const others = avail.filter(a => !same.includes(a));
         return [...same.map(a => opt(a, `Available ${model || "units"}`)), ...others.map(a => opt(a, same.length ? "Other available units" : "Available units"))];
-    });
+    }, { stamp: inp => stockStamp() + "|" + Combo.ver(loans) + "|" + (inp.dataset.model || "")
+        + "|" + Array.from(document.querySelectorAll("input[data-combo='loanAsset']")).filter(x => x !== inp && x.dataset.assetId).map(x => x.dataset.assetId).sort().join(",") });
 }
 
 // Distinct equipment by brand + model, with how many units are free to lend.

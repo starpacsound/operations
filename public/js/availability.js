@@ -41,39 +41,135 @@ const canSeeAll = () => can("avail", "viewAll") || canBook();
 const crewRoles = () => (window.APP_CONFIG && window.APP_CONFIG.crewRoles) || [];
 const monthsAhead = () => (window.APP_CONFIG && window.APP_CONFIG.availMonthsAhead) || 6;
 
-// ---------- Roster Sheet sync ping ----------
+// The shows script's reply can say some booking emails were not sent. quotaOut counts those it held back
+// because Google's daily email limit was already used up; others failed for a reason it can't be sure of.
+// An older script's reply has no "emails" field, so nothing is shown.
+function bookingMailNotice(e) {
+    const n = e && Number(e.unsent);
+    if (!(n > 0)) return;
+    const names = (Array.isArray(e.unsentNames) ? e.unsentNames : []).filter(x => typeof x === "string" && x).slice(0, 5);
+    const who = names.length ? ` (${names.join(", ")}${n > names.length ? ` and ${n - names.length} more` : ""})` : "";
+    const why = Number(e.quotaOut) >= n ? "Today's email limit is used up" : "The daily email limit may be used up";
+    toast(`${n} booking ${n === 1 ? "email" : "emails"} could not be sent${who}. ${why}; they will not be re-sent automatically.`, "err", Infinity);   // stays until dismissed: the reply may arrive while the app is hidden
+}
+
+// ---------- Shows Sheet redraw ping ----------
+// Each redraw costs the Shows script about 5 reads plus one per show that month, so pushes for the same
+// months within a few seconds share one request (DELAY after the last push, at most MAX_WAIT after the first).
 const Roster = (() => {
     const url = () => String((window.APP_CONFIG && (window.APP_CONFIG.showsWebAppUrl || window.APP_CONFIG.rosterWebAppUrl)) || "").trim();
+    const DELAY = 5000, MAX_WAIT = 15000, RETRY = 30000;
+    // A booking notice still waiting at the next opening is emailed only if it is younger than this: the script
+    // remembers the notices it emailed for 6 hours, so an older one could email the same change twice, or long
+    // after the fact. Its month is still redrawn (always safe to repeat); the booker is told what was not emailed.
+    const NOTICE_MAX_AGE = 6 * 3600 * 1000;
     const pending = new Set();
     let notices = [];               // booking changes made by a booker, for the emails (the script checks each one)
-    let timer = null;
-    const enabled = () => !!store && store.mode === "cloud" && !!url();
-    function note(n) { if (enabled()) notices.push(n); }
-    function push(month) {
-        if (!enabled()) return;
-        pending.add(month);
-        clearTimeout(timer);
-        timer = setTimeout(flush, 1500);
+    const flights = new Set();      // sends on their way: kept in the copy on this device until answered
+    let timer = null, firstAt = 0;
+    let send = null, wait = DELAY;  // tests swap in a stub transport and a shorter wait (useTransport); normal use posts to the script
+    const enabled = () => !!send || (!!store && store.mode === "cloud" && !!url());
+    // What is waiting is also kept on this device, per person. A booking made just before the app is closed (the
+    // wait above has not run out yet), or a send that failed, then still reaches the Sheet, and its email still goes
+    // out, the next time that person opens the app (resume, called from startApp in shell.js). Apps before v6.6 ignore it.
+    const keyFor = uid => "sb_shows_pending_" + uid;
+    const curUid = () => typeof authUser !== "undefined" && authUser && authUser.uid ? authUser.uid : null;
+    // H4: what is in memory belongs to the person signed in when it was queued (owner); sign-out empties it (reset), and a
+    // send checks it is still that person, so one person's months or notices never go with the next person's sign-in.
+    let owner = null, gen = 0;
+    const claim = () => { const u = curUid(); if (!owner) owner = u; return !!u && owner === u; };
+    // One notice per person and day: a newer one replaces an older one, so a retried or resumed send never lists a day twice.
+    const sameDay = (a, b) => a.uid === b.uid && a.month === b.month && a.day === b.day;
+    const merge = (older, newer) => older.filter(x => !newer.some(n => sameDay(x, n))).concat(newer);
+    function remember() {
+        const k = owner && owner === curUid() ? keyFor(owner) : null;
+        if (!k) return;
+        const fl = [...flights];
+        const months = [...new Set([...fl.flatMap(f => f.months), ...pending])];
+        const ns = merge(fl.reduce((acc, f) => merge(acc, f.notices), []), notices);
+        try {
+            if (months.length || ns.length) localStorage.setItem(k, JSON.stringify({ months, notices: ns.slice(-200) }));
+            else localStorage.removeItem(k);
+        } catch (e) { /* storage full or blocked: only the safety net is lost */ }
     }
-    async function flush() {
-        const months = [...pending], sent = notices;
-        pending.clear(); notices = [];
+    // Take what was sent off a person's saved copy (used when they signed out while it was being sent).
+    function forgetSent(k, months, sent) {
+        try {
+            const v = JSON.parse(localStorage.getItem(k) || "null");
+            if (!v) return;
+            const done = new Set(sent.map(n => JSON.stringify(n)));
+            const m = (v.months || []).filter(x => !months.includes(x)), n = (v.notices || []).filter(x => !done.has(JSON.stringify(x)));
+            if (m.length || n.length) localStorage.setItem(k, JSON.stringify({ months: m, notices: n })); else localStorage.removeItem(k);
+        } catch (e) { /* unreadable: it is sent again next time, which only redraws again */ }
+    }
+    let resumedFor = null;
+    function resume(again) {
+        const uid = curUid();
+        if (!uid || !enabled() || (resumedFor === uid && !again)) return;
+        resumedFor = uid;
+        let v = null;
+        try { v = JSON.parse(localStorage.getItem(keyFor(uid)) || "null"); } catch (e) { /* unreadable: nothing to resume */ }
+        const months = v && Array.isArray(v.months) ? v.months.filter(m => /^\d{4}-\d{2}$/.test(m)) : [];
         if (!months.length) return;
+        const all = Array.isArray(v.notices) ? v.notices.filter(n => n && typeof n === "object") : [];
+        const now = Date.now(), fresh = all.filter(n => typeof n.t === "number" && now - n.t <= NOTICE_MAX_AGE);
+        if (!claim()) return;
+        notices = merge(fresh, notices);
+        months.forEach(push);
+        const old = all.length - fresh.length;
+        if (old) toast(`${old} booking ${old === 1 ? "change was" : "changes were"} not emailed: the app was closed before ${old === 1 ? "it" : "they"} went out. Please tell the crew yourself.`, "err", Infinity);
+    }
+    // t (when it was made) tells the script a re-send of this notice (reply lost: same t, not emailed again) from the same
+    // day booked again later (new t). Older scripts ignore it.
+    function note(n) {
+        if (!enabled() || !claim()) return;
+        notices = merge(notices, [{ ...n, t: Date.now() }]);
+        remember();
+    }
+    function schedule(ms) { clearTimeout(timer); timer = setTimeout(flush, ms); }
+    function push(month) {
+        if (!enabled() || !claim()) return;
+        const now = Date.now();
+        if (!pending.size) firstAt = now;
+        pending.add(month);
+        remember();
+        schedule(Math.max(0, Math.min(wait, firstAt + MAX_WAIT - now)));
+    }
+    const post = (payload, keepalive) => fetch(url(), { method: "POST", body: JSON.stringify(payload), keepalive: !!keepalive }).then(r => r.json());
+    async function flush(keepalive) {
+        clearTimeout(timer); timer = null;
+        if (!pending.size) return;
+        // The script redraws at most 6 months per request (doPost): send 6 at a time, so none is dropped.
+        const months = [...pending].slice(0, 6), sent = notices, uid = owner, g = gen, batch = { months, notices: sent };
+        months.forEach(m => pending.delete(m)); notices = [];
+        flights.add(batch);
         try {
             const idToken = await store.getIdToken();
-            if (!idToken) return;
-            const res = await fetch(url(), { method: "POST", body: JSON.stringify({ action: "sync", idToken, months, notices: sent }) });
-            const out = await res.json();
-            if (!out.ok) throw new Error(out.error || "Roster sync rejected");
+            if (g !== gen || !uid || uid !== curUid()) return;      // signed out meanwhile: that person's saved copy keeps it
+            if (!idToken) throw new Error("No sign-in token yet");
+            const out = await (send || post)({ action: "sync", idToken, months, notices: sent }, keepalive);
+            if (!out || !out.ok) throw new Error((out && out.error) || "Shows Sheet update rejected");
+            if (g !== gen) return forgetSent(keyFor(uid), months, sent);   // signed out while it was sending
+            flights.delete(batch);
+            bookingMailNotice(out.emails);
+            remember();                 // sent: forget it (or keep only what was pushed meanwhile)
+            if (pending.size && !timer) schedule(0);   // more than 6 months were waiting
         } catch (err) {
+            if (g !== gen) return;      // signed out while it was sending: the saved copy of that person keeps it
             console.warn("Shows Sheet update failed, will retry:", err);
+            flights.delete(batch);
             months.forEach(m => pending.add(m));
-            notices = sent.concat(notices);
-            clearTimeout(timer);
-            timer = setTimeout(flush, 30000);
-        }
+            notices = merge(sent, notices);
+            remember();
+            schedule(RETRY);
+        } finally { flights.delete(batch); }
     }
-    return { push, note, enabled };
+    // Leaving the page (or switching away on a phone) sends what is waiting rather than waiting for the timer.
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden" && pending.size && timer) flush(true); });
+    const useTransport = (fn, ms) => { send = fn || null; wait = (fn && ms) || DELAY; };
+    // Sign-out (shell.js teardown): forget what is in memory and its timer. The per-person copy on this device stays.
+    function reset() { clearTimeout(timer); timer = null; pending.clear(); notices = []; flights.clear(); owner = null; resumedFor = null; gen++; }
+    return { push, note, enabled, flush, resume, reset, useTransport, DELAY, MAX_WAIT };
 })();
 
 // ---------- New-booking notices (per browser) ----------
@@ -276,19 +372,75 @@ async function toggleCrewRole(uid, role) {
     const person = rosterPeople().find(r => r.uid === uid);
     const name = person ? person.name : uid;
     try {
-        await commitOps([{ op: "merge", col: "crewRoles", id: "all", data: { roles: { [uid]: next }, updatedAt: nowIso(), updatedBy: myEmail() } },
+        // B7: only this tick is added / removed on the stored record, so two bookers ticking at once both keep theirs
+        await commitOps([{ op: "merge", col: "crewRoles", id: "all", data: { roles: { [uid]: cur.includes(role) ? Fv.remove(role) : Fv.union(role) }, updatedAt: nowIso(), updatedBy: myEmail() } },
             makeLog("Crew roles changed", { label: name }, [{ field: "crewRoles", from: cur.join(" "), to: next.join(" ") }], "")]);
         crewRoleMap = { ...crewRoleMap, [uid]: next };      // the live record catches up a moment later
         renderAvailability();
     } catch (err) { toast(friendlyError(err), "err"); }
 }
 
-async function saveMine(m, next, logs) {
+// Month not loaded (v6.5): my own month records come from one live list (shell.js). Until it has answered (first paint,
+// a slow network, or a list that failed to load), "no record for this month" may only mean "not here yet", and a save
+// would write a fresh, empty month over the stored one (and its bookings). So my own saves wait for that answer.
+// availMineSeen is the list exactly as the listener handed it; sign-out puts a new empty list in availMine, which isn't it.
+// (Only the listener fills availMine, so a non-empty list has answered too: that keeps saves working on a device that
+// still runs an older shell.js from its cache for a moment after an upload.)
+let availMineSeen = null;
+function myMonthReady() {
+    if (availMineSeen === availMine || availMine.length > 0) return true;
+    toast("Still loading your availability. Please try again in a moment.", "err");
+    return false;
+}
+// B7: what one save changes in a stored list of days: the days added OR the days removed, as a field change (bundles.js Fv),
+// so a booking a booker saved a moment ago is not undone by this device's slightly older copy of the list.
+// undefined = no change (leave the field out); null = days both added and removed (send the whole list).
+const dayListChange = (was, now) => {
+    const add = now.filter(x => !was.includes(x)), del = was.filter(x => !now.includes(x));
+    return add.length && del.length ? null : add.length ? Fv.union(...add) : del.length ? Fv.remove(...del) : undefined;
+};
+// What the Shows Sheet prints for one person's month (apps-script/shows/Code.gs writeShowsSheet_): their soft and
+// confirmed days (only those put them on a show block or the week list), and their name and Casual ID next to
+// them. Free days, hours, "not available" and withdrawn days never appear there, so saving only those asks for no
+// redraw (R1).
+const sheetView = d => {
+    const soft = [...((d && d.soft) || [])].sort(), conf = [...((d && d.conf) || [])].sort();
+    const booked = soft.length + conf.length > 0;
+    return JSON.stringify([soft, conf, booked ? (d.name || "") : "", booked ? (d.casualId || "") : ""]);
+};
+// K1: base = the record as it was when the pop-up opened (next was built from it). What the member changed is worked
+// out against base, and applied to the newer record, so a day a booker added while the pop-up was open stays.
+async function saveMine(m, next, logs, base) {
+    if (!myMonthReady()) return;
     const doc = myAvailDoc(m);
+    const was = base === undefined ? doc : base;
     const stamp = { updatedAt: nowIso(), updatedBy: myEmail(), name: myName(), casualId: profile.casualId || "" };
-    const op = doc ? { op: "update", col: "avail", id: doc.id, data: { ...next, ...stamp } }
+    const data = { ...next };
+    try {
+        if (doc) ["avail", "soft", "withdrawn"].forEach(k => {
+            if (!(k in next)) return;
+            const w = (was && was[k]) || [], now = next[k] || [];
+            const ch = dayListChange(w, now);
+            if (ch === undefined) delete data[k];
+            else if (ch) data[k] = ch;
+            else data[k] = uniq([...(doc[k] || []).filter(x => !w.includes(x) || now.includes(x)), ...now.filter(x => !w.includes(x))]).sort();
+        });
+    } catch (err) { return toast(friendlyError(err), "err"); }
+    // times is written whole: only the days changed in the pop-up are changed on the newer record.
+    if (doc && next.times && was !== doc) {
+        const t0 = (was && was.times) || {}, t = { ...(doc.times || {}) };
+        uniq([...Object.keys(t0), ...Object.keys(next.times)]).forEach(day => {
+            if (t0[day] === next.times[day]) return;
+            if (next.times[day]) t[day] = next.times[day]; else delete t[day];
+        });
+        data.times = t;
+    }
+    const op = doc ? { op: "update", col: "avail", id: doc.id, data: { ...data, ...stamp } }
         : { op: "set", col: "avail", id: `${authUser.uid}_${m}`, data: { uid: authUser.uid, month: m, avail: [], soft: [], conf: [], withdrawn: [], ...next, ...stamp } };
-    try { await commitOps([op, ...(logs || [])]); Roster.push(m); }
+    // R1: a save that changes nothing the Shows Sheet prints asks for no redraw. Judged like the save itself: against the
+    // record the pop-up opened with (was), so a booking someone else added meanwhile doesn't look like this person's change.
+    const redraw = sheetView(was) !== sheetView({ ...(was || {}), ...next, ...stamp });
+    try { await commitOps([op, ...(logs || [])]); if (redraw) Roster.push(m); }
     catch (err) { toast(friendlyError(err), "err"); }
 }
 
@@ -341,7 +493,7 @@ function openHoursPicker({ title, sub, cur, allowNot, confirmText, onSave }) {
 
 async function toggleMyDay(day) {
     const m = availMonth, doc = myAvailDoc(m), st = dayState(doc, day);
-    if (isPastDay(m, day)) return;
+    if (isPastDay(m, day) || !myMonthReady()) return;
     if (st === "C") return toast(`${fmtDay(m, day)} is a confirmed booking - ask an Admin or Co-Admin to change it.`, "err");
     const next = { avail: [...((doc && doc.avail) || [])], soft: [...((doc && doc.soft) || [])], withdrawn: [...((doc && doc.withdrawn) || [])], times: { ...((doc && doc.times) || {}) } };
     if (st === "S") {
@@ -351,7 +503,7 @@ async function toggleMyDay(day) {
         next.soft = next.soft.filter(x => x !== day);
         next.withdrawn = uniq([...next.withdrawn, day]).sort();
         delete next.times[day];
-        return saveMine(m, next, [makeLog("Soft booking withdrawn", { label: `${myName()} · ${fmtDay(m, day)}` }, [], "Member withdrew from a soft booking")]);
+        return saveMine(m, next, [makeLog("Soft booking withdrawn", { label: `${myName()} · ${fmtDay(m, day)}` }, [], "Member withdrew from a soft booking")], doc || null);
     }
     openHoursPicker({
         title: fmtDay(m, day), cur: st === "A" ? dayTimes(doc, day) : null, allowNot: st === "A",
@@ -359,13 +511,14 @@ async function toggleMyDay(day) {
         onSave: v => {
             if (v === null) { next.avail = next.avail.filter(x => x !== day); delete next.times[day]; }
             else { next.avail = uniq([...next.avail, day]).sort(); if (v) next.times[day] = v; else delete next.times[day]; }
-            return saveMine(m, next, []);
+            return saveMine(m, next, [], doc || null);
         }
     });
 }
 
 async function bulkMine(kind) {
     const m = availMonth, doc = myAvailDoc(m), n = daysInMonth(m);
+    if (!myMonthReady()) return;
     const future = Array.from({ length: n }, (_, i) => dd(i + 1)).filter(day => !isPastDay(m, day));
     const cur = (doc && doc.avail) || [];
     const times = { ...((doc && doc.times) || {}) };
@@ -375,14 +528,14 @@ async function bulkMine(kind) {
         return openHoursPicker({
             title: `Mark ${plural(fresh.length, "day")} in ${monthTitle(m)}`, cur: "", allowNot: false, confirmText: "Mark days",
             sub: "Every remaining day you haven't marked yet. Days you already marked keep their hours.",
-            onSave: v => { fresh.forEach(day => { if (v) times[day] = v; }); return saveMine(m, { avail: uniq([...cur, ...fresh]).sort(), times }, []); }
+            onSave: v => { fresh.forEach(day => { if (v) times[day] = v; }); return saveMine(m, { avail: uniq([...cur, ...fresh]).sort(), times }, [], doc || null); }
         });
     }
     const keep = day => isPastDay(m, day) || ["S", "C"].includes(dayState(doc, day));
     if (!(await uiConfirm({ title: `Clear ${monthTitle(m)}?`, message: "Removes every future day you marked available. Booked days stay.", confirmText: "Clear days" }))) return;
     const avail = cur.filter(keep);
     Object.keys(times).forEach(day => { if (!avail.includes(day)) delete times[day]; });
-    await saveMine(m, { avail, times }, []);
+    await saveMine(m, { avail, times }, [], doc || null);
 }
 
 function openBookFor(cell) {
@@ -464,6 +617,7 @@ async function remindNow(kind, m = availMonth, grid = availGrid) {
 }
 
 async function setNoAvail(m, on) {
+    if (!myMonthReady()) return;
     const doc = myAvailDoc(m);
     if (on && doc && (doc.avail || []).length) return toast("You've already marked days in that month.", "err");
     if (on && !(await uiConfirm({ title: `Not available in ${monthTitle(m)}?`, confirmText: "I'm not available",

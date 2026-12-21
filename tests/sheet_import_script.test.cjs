@@ -38,7 +38,11 @@ const resetSheet = () => {
 };
 resetSheet();
 
-const users = { tAdmin: { uid: "a", role: "Admin" }, tCoOk: { uid: "c1", role: "Co-Admin", perm: { catalogue: { import: true, addDetailed: true, addGeneral: false } } }, tCo: { uid: "c2", role: "Co-Admin" }, tMem: { uid: "m", role: "Member" } };
+const users = { tAdmin: { uid: "a", role: "Admin" }, tCoOk: { uid: "c1", role: "Co-Admin", perm: { catalogue: { import: true, addDetailed: true, addGeneral: false } } }, tCo: { uid: "c2", role: "Co-Admin" }, tMem: { uid: "m", role: "Member" },
+  // v6.3: people whose ticks are only half right (the script must check the role and each tick, not just that ticks exist)
+  tMemTicked: { uid: "m2", role: "Member", perm: { catalogue: { import: true, addDetailed: true, addGeneral: true } } },
+  tCoNoAdd: { uid: "c3", role: "Co-Admin", perm: { catalogue: { import: true, addDetailed: false } } },
+  tCoNoImp: { uid: "c4", role: "Co-Admin", perm: { catalogue: { import: false, addDetailed: true } } } };
 const enc = v => typeof v === "boolean" ? { booleanValue: v } : typeof v === "object" ? { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)])) } } : { stringValue: String(v) };
 let lookups = 0;
 const resp = (code, body) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
@@ -63,6 +67,9 @@ check("a bad token is refused, with Google's reason", (r => r.ok === false && /4
 check("a Member is refused", call("tMem", { action: "check", sheet: SH }).ok === false);
 check("a Co-Admin with no import permission is refused", call("tCo", { action: "check", sheet: SH }).ok === false);
 check("a Co-Admin who may import can check detailed but not general", call("tCoOk", { action: "check", sheet: SH }).ok === true && call("tCoOk", { action: "check", sheet: SH, kind: "general" }).ok === false);
+check("a Member is refused even with the import ticks (Members never import)", call("tMemTicked", { action: "check", sheet: SH }).ok === false && call("tMemTicked", { action: "read", sheet: SH }).ok === false);
+check("a Co-Admin with the import tick but not the add tick is refused", call("tCoNoAdd", { action: "check", sheet: SH }).ok === false);
+check("a Co-Admin with the add tick but not the import tick is refused", call("tCoNoImp", { action: "check", sheet: SH }).ok === false);
 check("a bad link is refused", /does not look like/.test(call("tAdmin", { action: "check", sheet: "hello" }).error));
 check("a Sheet the script cannot open is refused", /cannot open/.test(call("tAdmin", { action: "check", sheet: "https://docs.google.com/spreadsheets/d/" + "B".repeat(30) }).error));
 const c1 = call("tAdmin", { action: "check", sheet: SH });

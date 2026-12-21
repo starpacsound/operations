@@ -48,10 +48,15 @@ async function loadOlderLogs() {
     if (logLoading || logNoMore || !logs.length) return;
     logLoading = true; renderLogs();
     try {
-        const oldest = logs[logs.length - 1].at;
-        const more = await store.getAll("logs", { where: [["at", "<", oldest]], orderBy: ["at", "desc"], limit: LOG_PAGE });
-        more.forEach(l => logOlder.set(l.id, l));
-        if (more.length < LOG_PAGE) logNoMore = true;
+        // v6.8 (H10): many entries can share one time (a big save writes them together), so ask from that time on (<=)
+        // and read past the ones already here: every page so far is the start of the same order, so those are the
+        // first `held` of the answer and the rest are up to LOG_PAGE new ones. Nothing is skipped and nothing shows
+        // twice. Costs `held` extra reads per press (usually 1).
+        const oldest = logs[logs.length - 1].at, held = logs.filter(l => l.at === oldest).length;
+        const more = await store.getAll("logs", { where: [["at", "<=", oldest]], orderBy: ["at", "desc"], limit: LOG_PAGE + held });
+        const had = new Set(logs.map(l => l.id)), fresh = more.filter(l => !had.has(l.id));
+        fresh.forEach(l => logOlder.set(l.id, l));
+        if (more.length < LOG_PAGE + held || !fresh.length) logNoMore = true;   // the end, and never a button that finds nothing new
         mergeLogs();
     } catch (err) { toast(friendlyError(err), "err"); }
     logLoading = false;
