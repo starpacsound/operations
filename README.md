@@ -1,4 +1,4 @@
-# Showbase / STAR Inventory - Gear, Shows & Crew (v7.0)
+# Showbase / STAR Inventory - Gear, Shows & Crew (v7.1)
 
 A live inventory app for a production / AV team. **Firebase Auth + Firestore** hold the data and logins,
 every change is also pushed **one-way to Google Sheets** as a backup, and the site is a static page hosted on **GitHub Pages**.

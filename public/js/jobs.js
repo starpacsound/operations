@@ -460,6 +460,7 @@ function openJobEditor(j, preset) {
     const isNew = !j;
     const kind0 = j ? j.kind : (preset && preset.kind) || "show";
     let manpower = j ? (j.manpower || []).map(x => ({ ...x })) : [{ role: "", qty: 1 }];
+    const showSt0 = j ? showStatusOf(j) : "S";
     let crew = j ? (j.crew || []).map(c => ({ ...c, _st: crewStatus(j, c.uid) === "C" ? "C" : "S", _ct: fmtCallTimes(c.ct) })) : [];
     const mpHtml = () => manpower.map((x, i) => `<div class="mp-row">
         <input type="text" data-combo="crewRole" value="${esc(x.role)}" data-mp-role="${i}" placeholder="Role" aria-label="Role">
@@ -488,6 +489,8 @@ function openJobEditor(j, preset) {
                 <div class="field span2"><label>Manpower needed *</label><div id="je-mp">${mpHtml()}</div><button type="button" class="link-btn" id="je-mp-add">+ Add role</button></div>
                 <div class="field span2"><label for="je-notes">Notes</label><input type="text" id="je-notes" maxlength="200" value="${esc(j ? j.notes || "" : "")}"></div>
                 <div class="field span2"><label for="je-gearplan">Gear pre-list <span class="muted small">(optional, one item per line, e.g. 4x SM58. The crew see it and add their own when they sign gear out)</span></label><textarea id="je-gearplan" rows="3" maxlength="1500" spellcheck="false">${esc(j ? (j.gearPlan || []).join("\n") : "")}</textarea></div>
+                <div class="field"><label for="je-showst">Show status</label><select id="je-showst"><option value="S" ${showSt0 === "S" ? "selected" : ""}>Not confirmed (everyone Soft)</option><option value="C" ${showSt0 === "C" ? "selected" : ""}>Confirmed (everyone Confirmed)</option></select></div>
+                <div class="field span2"><label class="switch-row"><input type="checkbox" id="je-ctok" ${j && j.ctOk ? "checked" : ""}><span>Call time confirmed<span class="muted small">Until ticked, the Shows Sheet shows TBC on the time line</span></span></label></div>
                 <div class="field span2"><label for="je-sheetnote">Line under the show in the Sheet <span class="muted small">(optional, e.g. musician bringing own KB)</span></label><input type="text" id="je-sheetnote" maxlength="80" value="${esc(j ? j.sheetNote || "" : "")}"></div>
             </div>
             ${isNew ? "" : `<div><h4 class="dm-h">Booked (${crew.length})</h4><div id="je-crew">${crewHtml()}</div></div>`}
@@ -530,6 +533,7 @@ function openJobEditor(j, preset) {
             });
             root.addEventListener("change", e => {
                 const c = e.target.dataset.crewRole; if (c !== undefined) crew[+c].role = e.target.value.trim().toUpperCase();
+                if (e.target.id === "je-showst") { crew.forEach(x => { x._st = e.target.value; }); const box = $r("#je-crew"); if (box) box.innerHTML = crewHtml(); return; }
                 const st = e.target.dataset.crewSt, iv = e.target.dataset.crewIntern;
                 if (st !== undefined) crew[+st]._st = e.target.value;
                 if (iv !== undefined) crew[+iv].intern = e.target.checked;
@@ -570,7 +574,7 @@ function openJobEditor(j, preset) {
                     if ((c.gear || "") !== (o.gear || "")) p.gear = c.gear || "";
                     if (Object.keys(p).length) crewPatch[c.uid] = p;
                 }
-                const data = { title, start, end, venue, venues, breakH: +$r("#je-break").value || 0, notes: $r("#je-notes").value.trim(), gearPlan: $r("#je-gearplan").value.split("\n").map(x => x.trim()).filter(Boolean).slice(0, 40).map(x => x.slice(0, 80)), sheetNote: $r("#je-sheetnote").value.trim(), manpower: manpower.filter(x => x.role).map(x => ({ role: x.role, qty: x.qty })),
+                const data = { title, start, end, venue, venues, breakH: +$r("#je-break").value || 0, notes: $r("#je-notes").value.trim(), gearPlan: $r("#je-gearplan").value.split("\n").map(x => x.trim()).filter(Boolean).slice(0, 40).map(x => x.slice(0, 80)), sheetNote: $r("#je-sheetnote").value.trim(), ctOk: !!$r("#je-ctok").checked, showSt: $r("#je-showst").value === "C" ? "C" : "S", manpower: manpower.filter(x => x.role).map(x => ({ role: x.role, qty: x.qty })),
                     updatedBy: myEmail(), updatedAt: nowIso() };
                 const ops = [];
                 if (isNew) ops.push({ op: "set", col: "jobs", id: store.newId("jobs"), data: { ...data, kind, date, month: date.slice(0, 7), crew: [], crewUids: [], createdBy: myEmail(), createdAt: nowIso() } });
@@ -579,6 +583,8 @@ function openJobEditor(j, preset) {
                     ["title", "start", "end", "venue", "notes", "sheetNote"].forEach(k => { if ((j[k] || "") !== data[k]) changes.push({ field: k, from: j[k] || "", to: data[k] }); });
                     if (JSON.stringify(j.manpower || []) !== JSON.stringify(data.manpower)) changes.push({ field: "manpower", from: (j.manpower || []).map(x => x.qty + x.role).join(" "), to: data.manpower.map(x => x.qty + x.role).join(" ") });
                     if ((j.gearPlan || []).join("\n") !== data.gearPlan.join("\n")) changes.push({ field: "gear pre-list", from: (j.gearPlan || []).length + " lines", to: data.gearPlan.length + " lines" });
+                    if (showSt0 !== data.showSt) changes.push({ field: "show status", from: showSt0 === "C" ? "Confirmed" : "Not confirmed", to: data.showSt === "C" ? "Confirmed" : "Not confirmed" });
+                    if (!!j.ctOk !== data.ctOk) changes.push({ field: "call time confirmed", from: j.ctOk ? "yes" : "no", to: data.ctOk ? "yes" : "no" });
                     if ((+j.breakH || 0) !== data.breakH) changes.push({ field: "break", from: (+j.breakH || 0) + "H", to: data.breakH + "H" });
                     const roleChanges = crew.filter(c => crewPatch[c.uid] && crewPatch[c.uid].role !== undefined);
                     const crewTouched = Object.keys(crewPatch).length > 0;
@@ -740,8 +746,28 @@ async function addPersonToJob(j, uid, role) {
     const person = rosterPeople().find(r => r.uid === uid) || { uid, name: (doc && doc.name) || "?", casualId: (doc && doc.casualId) || "", doc };
     if (j.kind === "show" && jobsOfPerson(uid, j.date).some(x => x.kind === "show")) return toast(`${person.name} is already on a show that day.`, "err");
     const st = dayState(person.doc, jobDay(j));
-    return saveDay(person, jobDay(j), st === "C" ? "C" : "S", { job: j, role: role.toUpperCase() }, jobsOfPerson(uid, j.date));
+    // v7.1: a show marked Confirmed / Not confirmed gives its status to anyone added to it
+    const state = j.showSt === "C" ? "C" : j.showSt === "S" ? "S" : (st === "C" ? "C" : "S");
+    return saveDay(person, jobDay(j), state, { job: j, role: role.toUpperCase() }, jobsOfPerson(uid, j.date));
 }
+
+// v7.1: one tap on the show: every booked person becomes Confirmed ("C") or Soft ("S"), and the show remembers it, so people added later
+// get the same status. The job is rewritten once (read inside the save) and each person's day follows, like the Edit window does.
+async function setShowStatus(j, st) {
+    const live = (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid)));
+    const ops = [{ op: "read", reads: [["jobs", j.id]], build: ([d]) => { if (!d) throw new Error(SHOW_GONE);
+        return [{ op: "update", col: "jobs", id: j.id, data: { showSt: st, crew: (d.crew || []).map(c => live.some(x => x.uid === c.uid) ? { ...c, st } : c), updatedBy: myEmail(), updatedAt: nowIso() } }]; } }];
+    live.forEach(c => {
+        const others = jobsOfPerson(c.uid, j.date).filter(x => x.id !== j.id);
+        const kind = st === "C" || others.some(x => crewStatus(x, c.uid) === "C") ? "C" : "S";
+        const row = { uid: c.uid, name: c.name, casualId: c.casualId || "", doc: availGrid.find(d => d.uid === c.uid && d.month === j.month) || null };
+        if (dayState(row.doc, jobDay(j)) !== kind) ops.push(dayStateOp(row, jobDay(j), kind, j.month));
+    });
+    ops.push(makeLog(st === "C" ? "Show confirmed" : "Show set to not confirmed", { label: `${j.title} · ${fmtDay(j.month, jobDay(j))}` }, [{ field: "status", from: showConfirmed(j) ? "Confirmed" : "Not confirmed", to: st === "C" ? "Confirmed" : "Not confirmed" }], `${plural(live.length, "person")} now ${st === "C" ? "Confirmed" : "Soft"}`));
+    try { await commitOps(ops); sendNotes(ops); Roster.push(j.month); toast(st === "C" ? `${j.title}: everyone is Confirmed` : `${j.title}: everyone is Soft`); }
+    catch (er) { toast(friendlyError(er), "err"); }
+}
+const showStatusOf = j => (j.crew || []).some(c => ["S", "C"].includes(crewStatus(j, c.uid))) ? (showConfirmed(j) ? "C" : "S") : (j.showSt === "C" ? "C" : "S");
 
 // ---------- compiled list: Shows tab (Admin / Co-Admin) ----------
 function jobsHtml() {
@@ -775,13 +801,17 @@ function jobsHtml() {
                 <span class="mp-chips">${fillChips(j) || `<span class="muted small">no manpower set</span>`}</span>
                 <span class="job-count">${(j.crew || []).length} booked</span>
             </button>
+            ${j.kind === "show" ? (() => { const sc = showStatusOf(j), n = (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid))).length;
+                return `<div class="job-status"><span class="chip cs-${sc}">${sc === "C" ? "Show confirmed" : "Not confirmed"}</span>
+                    ${canBook() ? (sc === "C" ? `<button type="button" class="link-btn" data-jb-setst="S" data-jb-id="${esc(j.id)}">Set to not confirmed</button>`
+                        : `<button type="button" class="btn btn-sm btn-primary" data-jb-setst="C" data-jb-id="${esc(j.id)}">${n ? `Confirm all (${n})` : "Mark confirmed"}</button>`) : ""}</div>`; })() : ""}
             ${open ? `<div class="job-body">
                 <table class="data-table compact"><thead><tr><th>Person</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>${crewRows || `<tr><td colspan="4" class="empty-cell">Nobody booked yet</td></tr>`}</tbody></table>
                 ${canBook() ? `<div class="job-actions">
                     <form class="job-add" data-jb-add="${esc(j.id)}">
                         <select data-jb-person aria-label="Person to add"><option value="">+ Add someone free that day…</option>${free.map(r => `<option value="${esc(r.uid)}">${esc(r.name)}${r.roles.length ? " (" + r.roles.join(" ") + ")" : ""} · ${esc(fmtWindow(dayTimes(r.doc, jobDay(j))))}</option>`).join("")}</select>
                         <input type="text" data-combo="crewRole" data-jb-role placeholder="Role" aria-label="Role" autocomplete="off">
-                        <button type="submit" class="btn btn-sm">Add (soft)</button>
+                        <button type="submit" class="btn btn-sm">${j.showSt === "C" ? "Add (confirmed)" : "Add (soft)"}</button>
                     </form>
                     <span class="acc-spacer"></span>
                     <button type="button" class="btn btn-sm" data-jb-repeat="${esc(j.id)}">Repeat…</button>
@@ -815,6 +845,8 @@ function jobsHtml() {
         if (tg) { const id = tg.dataset.jbToggle; jobOpen.has(id) ? jobOpen.delete(id) : jobOpen.add(id); return renderAvailability(); }
         const nw = t.closest("[data-jb-new]");
         if (nw) return openJobEditor(null, { kind: nw.dataset.jbNew, date: availMonth === thisMonth() ? today() : `${availMonth}-01` });
+        const ss = t.closest("[data-jb-setst]");
+        if (ss) { const j = monthJobs.find(x => x.id === ss.dataset.jbId); if (j) { ss.disabled = true; await setShowStatus(j, ss.dataset.jbSetst); } return; }
         const ed = t.closest("[data-jb-edit]");
         if (ed) return openJobEditor(monthJobs.find(j => j.id === ed.dataset.jbEdit));
         const rp = t.closest("[data-jb-repeat]");

@@ -700,29 +700,44 @@ function bindSheetPanel() {
 }
 // v7.0: colours an Admin can change: the roster in the app, and the Shows Google Sheet. Saved only when Save colours is pressed.
 const APP_COLOUR_KEYS = [["A", "Free (available)", "#3fbf6f"], ["S", "Soft booked", "#f08a24"], ["C", "Confirmed", "#e5484d"]];
-const SHEET_COLOUR_KEYS = [["THT", "Theatre", "#e06666"], ["TERRACE", "Terrace", "#f6b26b"], ["LOFT", "Loft", "#93c47d"], ["GAL/STU", "Gallery / Studio", "#6d9eeb"], ["OTHER", "Other venues", "#b4a7d6"],
-    ["CONFIRMED", "Crew confirmed", "#00ffff"], ["SOFT", "Crew soft booked", "#ffff00"], ["TBC", "Show not confirmed (TBC)", "#ff9900"]];
+// Shows Sheet colours: per venue a faint Background band (always there), the Show block and its Text; then the crew names and TBC text.
+const SHEET_VENUES = [["THT", "Theatre", "#e06666", "#f4cccc"], ["TERRACE", "Terrace", "#f6b26b", "#fce5cd"], ["LOFT", "Loft", "#93c47d", "#d9ead3"], ["GAL/STU", "Gallery / Studio", "#6d9eeb", "#c9daf8"], ["OTHER", "Other venues", "#b4a7d6", "#d9d2e9"], ["MAINT", "Maintenance", "#ffffff", "#ffffff"]];
+const SHEET_CREW_KEYS = [["CONFIRMED", "Confirmed: cell", "#00ffff"], ["CONFIRMED_TX", "Confirmed: text", "#000000"], ["SOFT", "Soft booked: cell", "#ffff00"], ["SOFT_TX", "Soft booked: text", "#000000"], ["TBC_TX", "TBC lines: text", "#ffff00"]];
+const colourHex = (v, d) => /^#[0-9a-fA-F]{6}$/.test(v || "") ? v : d;
 function coloursPanelHtml() {
     const ac = (settings.app && settings.app.appColors) || {}, sc = (settings.app && settings.app.sheetColors) || {};
-    const pick = (grp, [k, label, dflt], cur) => `<label class="colour-pick"><input type="color" data-col-grp="${grp}" data-col-key="${esc(k)}" value="${/^#[0-9a-fA-F]{6}$/.test(cur[k] || "") ? cur[k] : dflt}"> <span>${esc(label)}</span></label>`;
+    const pick = (grp, k, label, dflt, cur) => `<label class="colour-pick"><input type="color" data-col-grp="${grp}" data-col-key="${esc(k)}" value="${colourHex(cur[k], dflt)}"> <span>${esc(label)}</span></label>`;
+    const card = ([k, label, block, band]) => `<div class="col-card" data-col-card="${esc(k)}"><h5>${esc(label)}</h5>
+        <div class="col-prev" style="background:${colourHex(sc[k + "_BG"], band)}"><span style="background:${colourHex(sc[k], block)};color:${colourHex(sc[k + "_TX"], "#000000")}">Show name 1900 - 2200</span></div>
+        <div class="cat-list">${pick("sheet", k + "_BG", "Background band", band, sc)}${pick("sheet", k, "Show block", block, sc)}${pick("sheet", k + "_TX", "Text", "#000000", sc)}</div></div>`;
     return `<h2 class="section-title">Colours</h2>
     <div class="panel form-stack" id="col-panel">
-        <p class="muted small">The roster colours in the app, and the colours in the Shows Google Sheet (next time a month is sent). Pick, then press Save colours.</p>
-        <h4 class="dm-h">App roster</h4><div class="cat-list">${APP_COLOUR_KEYS.map(x => pick("app", x, ac)).join("")}</div>
-        <h4 class="dm-h">Shows Google Sheet</h4><div class="cat-list">${SHEET_COLOUR_KEYS.map(x => pick("sheet", x, sc)).join("")}</div>
+        <p class="muted small">The roster colours in the app, and the colours in the Shows Google Sheet. Pick, then press Save colours: the Sheet is redrawn for every published month right away.</p>
+        <h4 class="dm-h">App roster</h4><div class="cat-list">${APP_COLOUR_KEYS.map(([k, label, d]) => pick("app", k, label, d, ac)).join("")}</div>
+        <h4 class="dm-h">Shows Google Sheet: venues</h4><div class="col-cards">${SHEET_VENUES.map(card).join("")}</div>
+        <h4 class="dm-h">Shows Google Sheet: crew names and TBC</h4><div class="col-card"><div class="cat-list">${SHEET_CREW_KEYS.map(([k, label, d]) => pick("sheet", k, label, d, sc)).join("")}</div></div>
         <div class="form-actions"><button type="button" class="btn" id="col-reset">Back to the standard colours</button><button type="button" class="btn btn-primary" id="col-save">Save colours</button></div>
     </div>`;
 }
 function bindColoursPanel() {
     const read = grp => { const o = {}; document.querySelectorAll(`#col-panel [data-col-grp="${grp}"]`).forEach(i => { o[i.dataset.colKey] = i.value.toLowerCase(); }); return o; };
+    // the little preview on each venue card follows the three colour boxes
+    document.querySelectorAll("#col-panel [data-col-card]").forEach(card => {
+        const k = card.dataset.colCard, v = key => card.querySelector(`[data-col-key="${key}"]`).value;
+        const upd = () => { const prev = card.querySelector(".col-prev"); prev.style.background = v(k + "_BG"); const sp = prev.firstElementChild; sp.style.background = v(k); sp.style.color = v(k + "_TX"); };
+        card.addEventListener("input", upd);
+    });
     const save = async (appColors, sheetColors, msg) => {
         try {
             await commitOps([{ op: "update", col: "settings", id: "app", data: { appColors, sheetColors, updatedBy: myEmail(), updatedAt: nowIso() } }, makeLog("Colours changed", null, [], "Roster and Shows Sheet colours")]);
-            toast(msg);
+            // the Sheet is redrawn for every published month from Jan 2027 on, so the new colours show at once
+            const months = ((settings.app && settings.app.publishedMonths) || []).filter(m => /^\d{4}-\d{2}$/.test(m) && m >= PUBLISH_FROM);
+            months.forEach(m => Roster.push(m));
+            toast(msg + (months.length ? ` The Shows Sheet is updating (${months.length} ${months.length === 1 ? "month" : "months"}).` : ""));
         } catch (er) { toast(friendlyError(er), "err"); }
     };
-    $("col-save").addEventListener("click", () => save(read("app"), read("sheet"), "Colours saved. The Sheet uses them the next time a month is sent."));
-    $("col-reset").addEventListener("click", () => save({}, {}, "Standard colours restored"));
+    $("col-save").addEventListener("click", () => save(read("app"), read("sheet"), "Colours saved."));
+    $("col-reset").addEventListener("click", () => save({}, {}, "Standard colours restored."));
 }
 function venuesPanelHtml() {
     const list = savedVenues();

@@ -35,7 +35,7 @@ const CFG = {
   MAINT_COLOR: { color: '#ffffff', tint: '#ffffff' },   // maintenance calls: no colour
   CONFIRMED_COLOR: '#00ffff',         // crew row: confirmed booking (cyan)
   SOFT_COLOR: '#ffff00',              // crew row: soft booking (yellow)
-  TBC_COLOR: '#ff9900',               // show title row while the show is not confirmed (TBC)
+  TBC_COLOR: '#ffff00',               // text colour of the time line / manpower line that is still TBC
   APP_START_MONTH: '2027-01',         // the app only writes month tabs from here; earlier tabs are never touched
   PUSH_ENABLED: false                 // v7.0: true = also send a phone notification to a booked person (needs the one-time Firebase set-up in STEPS-v7.0)
 };
@@ -169,7 +169,8 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
   // v7.0: colours and hidden months come from the app's Settings (settings/app: sheetColors, publishedMonths); 1 read.
   const sc = appSet.sheetColors || {};
   const hexOf = (k, dflt) => /^#[0-9a-fA-F]{6}$/.test(sc[k] || '') ? sc[k] : dflt;
-  const COL_CONFIRMED = hexOf('CONFIRMED', CFG.CONFIRMED_COLOR), COL_SOFT = hexOf('SOFT', CFG.SOFT_COLOR), COL_TBC = hexOf('TBC', CFG.TBC_COLOR);
+  const COL_CONFIRMED = hexOf('CONFIRMED', CFG.CONFIRMED_COLOR), COL_SOFT = hexOf('SOFT', CFG.SOFT_COLOR), COL_TBC = hexOf('TBC_TX', CFG.TBC_COLOR);
+  const TX_CONFIRMED = hexOf('CONFIRMED_TX', '#000000'), TX_SOFT = hexOf('SOFT_TX', '#000000');
   const hiddenMonth = m >= CFG.APP_START_MONTH && (appSet.publishedMonths || []).indexOf(m) < 0;   // hidden until an Admin presses Publish in the app
   const COLS = 9;                                                   // A name, B ID, C..I Sun..Sat
   const dd = d => (d < 10 ? '0' : '') + d;
@@ -182,8 +183,11 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
     return hit ? hit.name : 'OTHER';
   };
   const baseVenueCfg = k => k === 'MAINT' ? CFG.MAINT_COLOR : k === 'OTHER' ? CFG.OTHER_VENUE : CFG.VENUES.filter(function (x) { return x.name === k; })[0];
-  // the app's Settings can override a venue group's colour (the tint, used for spacer rows, is lightened from it)
-  const venueCfg = k => { const b = baseVenueCfg(k), c = sc[k]; return /^#[0-9a-fA-F]{6}$/.test(c || '') ? { color: c, tint: lighten_(c) } : b; };
+  // the app's Settings can set each venue group's show block (K), faint background band (K_BG) and text (K_TX)
+  const venueCfg = k => {
+    const b = baseVenueCfg(k), c = sc[k], bg = sc[k + '_BG'], ok = x => /^#[0-9a-fA-F]{6}$/.test(x || '');
+    return { color: ok(c) ? c : b.color, tint: ok(bg) ? bg : ok(c) ? lighten_(c) : b.tint, tx: hexOf(k + '_TX', '#000000') };
+  };
   const shortVenue = v => String(v || '').replace(/\bStudio\b\s*/gi, 'STU ').replace(/\bGallery\b\s*/gi, 'GAL ').replace(/\s+/g, ' ').trim();   // "Studio 1-3, 4" -> "STU 1-3, 4"
   // v7.0: each show keeps its own Soft / Confirmed per person (crew entry st); older entries follow the day
   const effOf = (c, day) => { const d = stateOf(c.uid, day); return d === 'S' || d === 'C' ? (c.st === 'S' || c.st === 'C' ? c.st : d) : d; };
@@ -199,20 +203,22 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
     const vc = venueCfg(venueOf(j));
     const lines = [];
     if (j.kind === 'maint') {
-      lines.push([j.title || 'Maintenance', vc.color, '#000000', true]);
-      if (j.start) lines.push([hhmm(j.start) + ' - ' + hhmm(j.end), vc.color, '#000000', false]);
+      lines.push([j.title || 'Maintenance', vc.color, vc.tx, true]);
+      if (j.start) lines.push([hhmm(j.start) + ' - ' + hhmm(j.end), vc.color, vc.tx, false]);
     } else {
+      // v7.1: the title is plain. "TBC" goes on the time line until the show's "Call time confirmed" is ticked, and on the manpower
+      // line until every booked crew member is confirmed; a TBC line is written in the TBC text colour.
       const numbered = venueOf(j) === 'GAL/STU' && j.venue ? ' (' + shortVenue(j.venue) + ')' : '';
-      lines.push([j.title + numbered + (confirmed ? '' : ' TBC'), confirmed ? vc.color : COL_TBC, '#000000', true]);
-      lines.push([hhmm(j.start) + ' - ' + hhmm(j.end) + (+j.breakH > 0 ? ' (' + (+j.breakH) + 'H)' : (j.notes && /^\(?\d+(\.\d+)?h\)?$/i.test(j.notes) ? ' (' + j.notes.replace(/[()]/g, '').toUpperCase() + ')' : '')), vc.color, '#000000', false]);
-      if ((j.manpower || []).length) lines.push([j.manpower.map(function (x) { return x.qty + x.role; }).join(', '), vc.color, '#000000', false]);
-      if (j.sheetNote) lines.push([(String(j.sheetNote).charAt(0) === '*' ? '' : '*') + j.sheetNote, vc.color, '#000000', false]);
+      lines.push([j.title + numbered, vc.color, vc.tx, true]);
+      lines.push([hhmm(j.start) + ' - ' + hhmm(j.end) + (+j.breakH > 0 ? ' (' + (+j.breakH) + 'H)' : (j.notes && /^\(?\d+(\.\d+)?h\)?$/i.test(j.notes) ? ' (' + j.notes.replace(/[()]/g, '').toUpperCase() + ')' : '')) + (j.ctOk ? '' : ' TBC'), vc.color, j.ctOk ? vc.tx : COL_TBC, false]);
+      if ((j.manpower || []).length) lines.push([j.manpower.map(function (x) { return x.qty + x.role; }).join(', ') + (confirmed ? '' : ' TBC'), vc.color, confirmed ? vc.tx : COL_TBC, false]);
+      if (j.sheetNote) lines.push([(String(j.sheetNote).charAt(0) === '*' ? '' : '*') + j.sheetNote, vc.color, vc.tx, false]);
     }
     // "Name ROLE" - cyan when confirmed, yellow when soft booked.
     crew.forEach(function (c) {
-      lines.push([[(c.name || nameOf(c.uid)) + (c.role ? ' ' + c.role : ''), c.intern ? '(Intern)' : '', callTimes(c), c.gear || ''].filter(Boolean).join(' '), effOf(c, day) === 'C' ? COL_CONFIRMED : COL_SOFT, '#000000', false]);
+      lines.push([[(c.name || nameOf(c.uid)) + (c.role ? ' ' + c.role : ''), c.intern ? '(Intern)' : '', callTimes(c), c.gear || ''].filter(Boolean).join(' '), effOf(c, day) === 'C' ? COL_CONFIRMED : COL_SOFT, effOf(c, day) === 'C' ? TX_CONFIRMED : TX_SOFT, false]);
     });
-    lines.push(['', vc.tint, '#000000', false]);                   // spacer
+    lines.push(['', vc.tint, vc.tx, false]);                       // spacer
     return { band: venueOf(j), lines: lines };
   }
   const blocksByDate = {};
@@ -226,10 +232,10 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
   // Rows 1-3: legend, title, weekday names
   const leg = CFG.VENUES.concat([]);
   row([leg[0] ? leg[0].name : '', leg[1] ? leg[1].name : '', y && Utilities.formatDate(new Date(y, mo, 1), Session.getScriptTimeZone(), 'MMMM yyyy'), '', '', '', '', '', ''],
-    [leg[0] ? leg[0].color : null, leg[1] ? leg[1].color : null, '#000000', '#000000', '#000000', '#000000', '#000000', '#000000', '#000000'],
+    [leg[0] ? venueCfg(leg[0].name).color : null, leg[1] ? venueCfg(leg[1].name).color : null, '#000000', '#000000', '#000000', '#000000', '#000000', '#000000', '#000000'],
     ['#000000', '#000000', '#ffffff', '#ffffff', '#ffffff', '#ffffff', '#ffffff', '#ffffff', '#ffffff'], blank('bold'));
   row([leg[2] ? leg[2].name : '', leg[3] ? leg[3].name : '', '', '', '', '', '', '', ''],
-    [leg[2] ? leg[2].color : null, leg[3] ? leg[3].color : null, '#000000', '#000000', '#000000', '#000000', '#000000', '#000000', '#000000'], blank('#000000'), blank('normal'));
+    [leg[2] ? venueCfg(leg[2].name).color : null, leg[3] ? venueCfg(leg[3].name).color : null, '#000000', '#000000', '#000000', '#000000', '#000000', '#000000', '#000000'], blank('#000000'), blank('normal'));
   merges.push([1, 3, 2, 7]);
   row(['Name', 'ID No.', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'], blank('#fce5cd'), blank('#000000'), blank('normal'));
 

@@ -969,3 +969,10 @@ html.gd-lock, html.gd-lock body { overflow: hidden; }
 
 /* R2: a page waiting for the first answer of its lists shows "Loading…" instead of an empty-looking page */
 .view.lists-wait > :not(.view-head):not(.view-top):not(.lists-wait-note) { display: none !important; }
+/* v7.1 Colours panel: one card per venue (background band, show block, text) with a small preview */
+.col-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: .6rem; }
+.col-card { border: 1px solid var(--border, rgba(128,128,128,.3)); border-radius: 10px; padding: .6rem .7rem; }
+.col-card h5 { margin: 0 0 .4rem; font-size: .9rem; }
+.col-prev { border-radius: 6px; padding: .35rem; margin-bottom: .5rem; }
+.col-prev span { display: block; padding: .2rem .4rem; border-radius: 4px; font-size: .8rem; }
+.job-status { display: flex; align-items: center; gap: .6rem; padding: .3rem .8rem .5rem 2.2rem; }
