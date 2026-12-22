@@ -80,6 +80,7 @@ function nextShowHtml() {
         ${j.notes ? `<p class="muted">${esc(j.notes)}</p>` : ""}
         <div><span class="u-sub">Team (${(j.crew || []).length})</span>
             <ul class="ev-crew today-crew">${(j.crew || []).map(c => `<li><b>${esc(c.name)}</b> <span class="role-pill">${esc(c.role)}</span>${c.uid === authUser.uid ? ` <span class="muted small">(you)</span>` : ""}</li>`).join("")}</ul></div>
+        ${typeof gearPlanHtml === "function" ? gearPlanHtml(j) : ""}
         <div class="today-gear">${gear}
             <button type="button" class="btn ${g ? "" : "btn-primary"}" data-today-gear="${esc(j.id)}">${g ? "Open gear list" : "Sign out gear"}</button></div>
         ${later.length ? `<p class="muted small today-later">Then: ${later.map(x => `${esc(fmtDay(x.month, jobDay(x)))} ${esc(x.title)}`).join(" · ")}</p>` : ""}
@@ -125,14 +126,44 @@ function todayTiles() {
     return tiles;
 }
 
+// v7.0: softbook change alerts. Shown to Admins and to Co-Admins ticked for it. Each person closes them with the X for themselves only:
+// the closed ones are remembered in their own small record (1 write per close), so a closed alert never comes back on any device.
+const myDismissed = () => (myPrefs && myPrefs.dismissed) || [];
+function softAlertsHtml() {
+    if (!can("avail", "softAlert")) return "";
+    const gone = new Set(myDismissed());
+    const list = softAlerts.filter(a => !gone.has(a.id) && `${a.month}-${a.day}` >= today()).sort((a, b) => String(b.at).localeCompare(String(a.at)));
+    if (!list.length) return "";
+    return `<h2 class="section-title">Softbook changes</h2><div class="today-tiles">${list.map(a => `<div class="av-banner warn" data-softalert="${esc(a.id)}">⚠ <b>${esc(a.name)}</b> is no longer available on <b>${esc(fmtDay(a.month, a.day))}</b>${a.titles ? ` (soft booked on ${esc(a.titles)})` : ""}.
+        <button type="button" class="toast-x" data-softalert-x="${esc(a.id)}" aria-label="Close this alert">✕</button></div>`).join("")}</div>`;
+}
+async function closeSoftAlert(id) {
+    const keep = new Set(softAlerts.map(a => a.id));
+    const next = uniq([...myDismissed().filter(x => keep.has(x)), id]);     // forget closed ones that have aged out
+    myPrefs = { ...(myPrefs || {}), dismissed: next };                       // gone at once, saved in a moment
+    requestRender(true);
+    try { await commitOps([{ op: "merge", col: "prefs", id: authUser.uid, data: { dismissed: next } }]); }
+    catch (er) { toast(friendlyError(er), "err"); }
+}
+// v7.0: phone notifications card (only once an Admin has done the one-time set-up; see push.js)
+const pushKey = () => "sb_push_" + (authUser ? authUser.uid : "");
+const pushOn = () => { try { return localStorage.getItem(pushKey()) === "1"; } catch (e) { return false; } };
+function pushCardHtml() {
+    if (!can("avail", "edit") || !Push.configured()) return "";
+    if (!Push.supported()) return `<div class="panel today-install"><b>🔔 Phone notifications</b><p class="small muted">Not available here. On iPhone / iPad, add the app to the Home Screen first (iOS 16.4 or newer), then open it from there.</p></div>`;
+    return pushOn()
+        ? `<div class="panel today-install"><b>🔔 Notifications are on for this phone.</b> You get a message when you are booked. <button type="button" class="link-btn" data-push="off">Turn off</button></div>`
+        : `<div class="panel today-install"><b>🔔 Get a message on this phone when you are booked</b> <button type="button" class="btn btn-sm btn-primary" data-push="on">Turn on</button></div>`;
+}
 function renderToday() {
     const host = $("today-container");
     if (!host || !profile) return;
     syncToday();
     const tiles = todayTiles();
-    host.innerHTML = `${nextShowHtml()}
+    host.innerHTML = `${softAlertsHtml()}${nextShowHtml()}
         <h2 class="section-title">Needs you</h2>
         ${tiles.length ? `<div class="today-tiles">${tiles.join("")}</div>` : `<div class="empty-state">Nothing waiting on you right now. ✓</div>`}
+        ${pushCardHtml()}
         ${installHelpHtml()}`;
 }
 
@@ -159,6 +190,16 @@ function installHelpHtml() {
     const v = $("view-today");
     if (!v) return;
     v.addEventListener("click", async e => {
+        const pb = e.target.closest("[data-push]");
+        if (pb) {
+            try {
+                if (pb.dataset.push === "on") { await Push.enable(); try { localStorage.setItem(pushKey(), "1"); } catch (er) { /* ignore */ } toast("Notifications are on for this phone"); }
+                else { await Push.disable(); try { localStorage.removeItem(pushKey()); } catch (er) { /* ignore */ } toast("Notifications are off for this phone"); }
+            } catch (er) { toast(friendlyError(er), "err"); }
+            return requestRender(true);
+        }
+        const sx = e.target.closest("[data-softalert-x]");
+        if (sx) return closeSoftAlert(sx.dataset.softalertX);
         const g = e.target.closest("[data-today-gear]");
         if (g) return openJobGear(myJobs.find(j => j.id === g.dataset.todayGear));
         const go = e.target.closest("[data-today-go]");

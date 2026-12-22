@@ -39,3 +39,19 @@ self.addEventListener("fetch", e => {
         }
     })());
 });
+
+// v7.0: phone notifications (Firebase Cloud Messaging). The Shows script sends a short message ({title, body, url}) to the phone of a person who was booked.
+self.addEventListener("push", e => {
+    let d = {};
+    try { d = e.data ? e.data.json() : {}; } catch (err) { d = {}; }
+    const m = d.data || d.notification || d;
+    e.waitUntil(self.registration.showNotification(m.title || "Your bookings were updated", { body: m.body || "", icon: "icons/icon-192.png", badge: "icons/icon-192.png", data: { url: m.url || "./" } }));
+});
+self.addEventListener("notificationclick", e => {
+    e.notification.close();
+    const url = (e.notification.data && e.notification.data.url) || "./";
+    e.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(list => {
+        const open = list.find(c => "focus" in c);
+        return open ? open.focus() : self.clients.openWindow(url);
+    }));
+});

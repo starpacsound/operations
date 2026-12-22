@@ -407,6 +407,31 @@ service cloud.firestore {
       allow update: if false;
       allow delete: if isAdmin();
     }
+    // v7.0: a member withdrawing from a soft booking leaves one short note. Admins always read these; a Co-Admin only when
+    // ticked "See softbook change alerts" (My Availability) for them. Notes are never edited; only an Admin removes them.
+    match /alerts/{alertId} {
+      allow read: if can('avail', 'softAlert');
+      allow create: if active() && can('avail', 'edit')
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'month', 'day', 'titles', 'at'])
+        && request.resource.data.uid == uid()
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80
+        && request.resource.data.month is string && request.resource.data.month.matches('^[0-9]{4}-[0-9]{2}$')
+        && request.resource.data.day is string && request.resource.data.day.matches('^[0-9]{2}$')
+        && request.resource.data.titles is string && request.resource.data.titles.size() <= 200
+        && request.resource.data.at is string && request.resource.data.at.size() <= 40;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+    // v7.0: one small private record per person (alerts they closed, their phone's notification address). Only they can read or write it.
+    match /prefs/{userId} {
+      allow read: if signedIn() && uid() == userId;
+      allow create, update: if active() && uid() == userId
+        && request.resource.data.keys().hasOnly(['dismissed', 'pushToken', 'pushAt'])
+        && request.resource.data.get('dismissed', []) is list && request.resource.data.get('dismissed', []).size() <= 200
+        && request.resource.data.get('pushToken', '') is string && request.resource.data.get('pushToken', '').size() <= 400
+        && request.resource.data.get('pushAt', '') is string && request.resource.data.get('pushAt', '').size() <= 40;
+      allow delete: if false;
+    }
     match /settings/availability {
       allow read: if active();
       allow write: if isAdmin();   // e.g. emailOnBooking on / off

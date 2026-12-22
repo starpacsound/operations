@@ -46,7 +46,7 @@ function watchMonthJobs() {
     stopMonthJobs();
     jobsKey = key;
     jobsUnsub = store.watchCol("jobs", { where: [["month", "==", key]] }, rows => {
-        monthJobs = rows; jobsAnswered = key;
+        monthJobs = memberBlind(key) ? [] : rows; jobsAnswered = key;
         if (["availability", "events"].includes(currentView)) requestRender(true);
     }, err => { console.error(err); toast(`Couldn't load shows: ${friendlyError(err)}`, "err"); });
 }
@@ -91,11 +91,29 @@ const availDocOf = (uid, m) => availGrid.find(d => d.uid === uid && d.month === 
 function crewStatus(j, uid) {
     const d = availDocOf(uid, j.month), day = jobDay(j);
     const st = dayState(d, day);
-    if (st === "S" || st === "C") return st;
+    // v7.0: each show keeps its own Soft / Confirmed for the person (crew entry "st"); entries saved before v7.0 have none and follow the day.
+    if (st === "S" || st === "C") { const e = (j.crew || []).find(c => c.uid === uid); return e && (e.st === "S" || e.st === "C") ? e.st : st; }
     if (d && (d.withdrawn || []).includes(day)) return "W";
     return "R"; // released: booking cleared (e.g. in the Sheet)
 }
 const CREW_STATUS = { S: "Soft", C: "Confirmed", W: "Withdrew", R: "Released" };
+// v7.0: a show is confirmed when it has crew and every one of them is confirmed; otherwise it is "Not confirmed" (TBC in the Shows Sheet).
+const showConfirmed = j => { const live = (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid))); return live.length > 0 && live.every(c => crewStatus(j, c.uid) === "C"); };
+
+// v7.0: custom call times per person per show: up to 2 windows, each "[Label/]HHMM-HHMM", e.g. "0330-1200" or "Setup/1430-1830, Strike/2200-0000".
+function parseCallTimes(text) {
+    const out = [], parts = String(text || "").split(/[,;]+/).map(x => x.trim()).filter(Boolean);
+    if (parts.length > 2) return { error: "At most 2 call-time windows per person." };
+    for (const p of parts) {
+        const m = /^(?:([^/]{1,12})\/)?\s*(\d{1,2}:?\d{2})\s*[-–]\s*(\d{1,2}:?\d{2})$/.exec(p);
+        if (!m) return { error: `"${p}" is not a call time. Use 0330-1200, or Setup/1430-1830.` };
+        const a = parseTime(m[2]), b = parseTime(m[3]);
+        if (!a || !b) return { error: `"${p}" has a time that is not valid.` };
+        out.push({ ...(m[1] ? { label: m[1].trim() } : {}), from: a, to: b });
+    }
+    return { list: out };
+}
+const fmtCallTimes = ct => (ct || []).map(w => `${w.label ? w.label + "/" : ""}${fmtTime(w.from)}-${fmtTime(w.to)}`).join(", ");
 
 function manpowerFill(j) {
     const live = (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid)));
@@ -112,10 +130,10 @@ const BREAK_OPTIONS = [0, 0.5, 1, 1.5, 2];
 const fmtBreak = h => h > 0 ? "(" + (+h) + "H)" : "";
 const breakSelectHtml = (id, cur) => `<div class="field"><label for="${id}">Break</label><select id="${id}">${BREAK_OPTIONS.map(h => `<option value="${h}" ${(+cur || 0) === h ? "selected" : ""}>${h ? h + " hour" + (h === 1 ? "" : "s") : "No break"}</option>`).join("")}</select></div>`;
 // v6.9: manpower is compulsory on every show and maintenance call: at least one role from the crew role list, with how many people (pax).
-function manpowerProblem(list) {
+function manpowerProblem(list, kept) {   // kept = roles the show being edited already had (still allowed even if removed from the list since)
     const rows = (list || []).filter(x => x.role);
     if (!rows.length) return "Add the manpower needed: pick a role and how many people.";
-    const ok = crewRoleChoices().map(r => r.toUpperCase());
+    const ok = [...crewRoleChoices(), ...(kept || [])].map(r => String(r).toUpperCase());
     const bad = rows.find(x => !ok.includes(String(x.role).toUpperCase()));
     if (bad) return `"${bad.role}" is not a crew role. Pick one from the list (roles are edited in Settings).`;
     if (rows.some(x => !(+x.qty >= 1))) return "Every manpower role needs a number of people (1 or more).";
@@ -334,7 +352,7 @@ async function saveDay(row, day, state, draft, currentJobs) {
     const m = availMonth, date = jobDate(m, day), d = row.doc;
     const ops = [], logs = [];
     let jobsAfter = currentJobs.slice();
-    const crewEntry = role => ({ uid: row.uid, name: row.name, casualId: row.casualId || "", role });
+    const crewEntry = role => ({ uid: row.uid, name: row.name, casualId: row.casualId || "", role, ...(state === "S" || state === "C" ? { st: state } : {}) });
     if (draft && draft.fresh) {
         const id = store.newId("jobs");
         const j = { ...draft.fresh, date, month: m, crew: [crewEntry(draft.role)], crewUids: [row.uid], createdBy: myEmail(), createdAt: nowIso(), updatedBy: myEmail(), updatedAt: nowIso() };
@@ -349,6 +367,11 @@ async function saveDay(row, day, state, draft, currentJobs) {
         ops.push(...listAddOps({ roles: [draft.role] }));
         jobsAfter.push(j);
     }
+    // v7.0: the day-level Soft / Confirmed set here also becomes the status of each other show they are already on that day.
+    if (state === "S" || state === "C") currentJobs.filter(x => !(draft && draft.job && draft.job.id === x.id)).forEach(x => {
+        const e = (x.crew || []).find(c => c.uid === row.uid);
+        if (e && crewStatus(x, row.uid) !== state) ops.push(jobCrewOp(x.id, row.uid, { ...e, st: state }));
+    });
     if (!state) {
         // Clearing: take them off every job that day.
         currentJobs.forEach(j => ops.push(jobCrewOp(j.id, row.uid, null)));
@@ -437,15 +460,20 @@ function openJobEditor(j, preset) {
     const isNew = !j;
     const kind0 = j ? j.kind : (preset && preset.kind) || "show";
     let manpower = j ? (j.manpower || []).map(x => ({ ...x })) : [{ role: "", qty: 1 }];
-    let crew = j ? (j.crew || []).map(c => ({ ...c })) : [];
+    let crew = j ? (j.crew || []).map(c => ({ ...c, _st: crewStatus(j, c.uid) === "C" ? "C" : "S", _ct: fmtCallTimes(c.ct) })) : [];
     const mpHtml = () => manpower.map((x, i) => `<div class="mp-row">
         <input type="text" data-combo="crewRole" value="${esc(x.role)}" data-mp-role="${i}" placeholder="Role" aria-label="Role">
         <input type="number" min="1" max="99" value="${x.qty}" data-mp-qty="${i}" aria-label="How many">
         <button type="button" class="icon-btn" data-mp-rm="${i}" aria-label="Remove">✕</button></div>`).join("");
-    const crewHtml = () => crew.length ? `<table class="data-table compact"><thead><tr><th>Person</th><th>Role</th><th>Status</th></tr></thead><tbody>${crew.map((c, i) => `<tr>
+    // v7.0: per person on THIS show: status (Soft / Confirmed), own call times, Intern tick and a gear note ("x2 HH"); they print in the Shows Sheet.
+    const crewHtml = () => crew.length ? `<div class="table-wrap"><table class="data-table compact"><thead><tr><th>Person</th><th>Role</th><th>Status</th><th>Call times <span class="muted small">(optional)</span></th><th>Intern</th><th>Gear note</th></tr></thead><tbody>${crew.map((c, i) => `<tr>
         <td>${esc(c.name)} <span class="u-sub mono">${esc(c.casualId || "")}</span></td>
         <td><input type="text" class="cell-input" data-combo="crewRole" data-crew-role="${i}" value="${esc(c.role)}" aria-label="Role of ${esc(c.name)}"></td>
-        <td>${j ? `<span class="chip cs-${crewStatus(j, c.uid)}">${CREW_STATUS[crewStatus(j, c.uid)]}</span>` : ""}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">Nobody booked yet - book people from the roster grid or with “Add person” in the Shows list.</p>`;
+        <td>${j ? `<select class="cell-input" data-crew-st="${i}" aria-label="Status of ${esc(c.name)}"><option value="S" ${c._st === "S" ? "selected" : ""}>Soft</option><option value="C" ${c._st === "C" ? "selected" : ""}>Confirmed</option></select>` : ""}</td>
+        <td><input type="text" class="cell-input" data-crew-ct="${i}" value="${esc(c._ct)}" placeholder="e.g. 0330-1200" aria-label="Call times of ${esc(c.name)}"></td>
+        <td><input type="checkbox" data-crew-intern="${i}" ${c.intern ? "checked" : ""} aria-label="${esc(c.name)} is an intern"></td>
+        <td><input type="text" class="cell-input" data-crew-gear="${i}" maxlength="40" value="${esc(c.gear || "")}" placeholder="e.g. x2 HH" aria-label="Gear note for ${esc(c.name)}"></td></tr>`).join("")}</tbody></table></div>
+        ${j ? `<div class="form-actions" style="justify-content:flex-start"><button type="button" class="btn btn-sm" id="je-confirm-all">Confirm all</button></div>` : ""}` : `<p class="muted small">Nobody booked yet - book people from the roster grid or with “Add person” in the Shows list.</p>`;
     showModal({
         title: isNew ? `New ${JOB_KIND[kind0].toLowerCase()}` : `${esc(j.title)} · ${esc(fmtDay(j.month, jobDay(j)))}`, size: "lg", body: `
         <form id="je-form" class="form-stack" novalidate>
@@ -459,6 +487,8 @@ function openJobEditor(j, preset) {
                 ${venuePickerHtml("je-venue", "Venue", kind0 === "show")}
                 <div class="field span2"><label>Manpower needed *</label><div id="je-mp">${mpHtml()}</div><button type="button" class="link-btn" id="je-mp-add">+ Add role</button></div>
                 <div class="field span2"><label for="je-notes">Notes</label><input type="text" id="je-notes" maxlength="200" value="${esc(j ? j.notes || "" : "")}"></div>
+                <div class="field span2"><label for="je-gearplan">Gear pre-list <span class="muted small">(optional, one item per line, e.g. 4x SM58. The crew see it and add their own when they sign gear out)</span></label><textarea id="je-gearplan" rows="3" maxlength="1500" spellcheck="false">${esc(j ? (j.gearPlan || []).join("\n") : "")}</textarea></div>
+                <div class="field span2"><label for="je-sheetnote">Line under the show in the Sheet <span class="muted small">(optional, e.g. musician bringing own KB)</span></label><input type="text" id="je-sheetnote" maxlength="80" value="${esc(j ? j.sheetNote || "" : "")}"></div>
             </div>
             ${isNew ? "" : `<div><h4 class="dm-h">Booked (${crew.length})</h4><div id="je-crew">${crewHtml()}</div></div>`}
             <p id="je-error" class="error-msg hidden"></p>
@@ -481,7 +511,8 @@ function openJobEditor(j, preset) {
                 if (e.target.id === "je-mp-add") { manpower.push({ role: "", qty: 1 }); $r("#je-mp").innerHTML = mpHtml(); return; }
                 const rm = e.target.closest("[data-mp-rm]");
                 if (rm) { manpower.splice(+rm.dataset.mpRm, 1); $r("#je-mp").innerHTML = mpHtml(); return; }
-                if (e.target.id === "je-repeat") { closeDynModal(); return openRepeatJob(j); }
+                if (e.target.id === "je-confirm-all") { crew.forEach(c => { c._st = "C"; }); $r("#je-crew").innerHTML = crewHtml(); return; }
+                                if (e.target.id === "je-repeat") { closeDynModal(); return openRepeatJob(j); }
                 if (e.target.id === "je-delete") {
                     if (!(await uiConfirm({ title: `Delete ${j.title}?`, danger: true, confirmText: "Delete",
                         message: crew.length ? `${plural(crew.length, "person")} come off it. Anyone with nothing else that day goes back to "available".` : "Nobody is booked on it." }))) return;
@@ -493,8 +524,16 @@ function openJobEditor(j, preset) {
                 if (r !== undefined) manpower[+r].role = e.target.value.trim().toUpperCase();
                 if (q !== undefined) manpower[+q].qty = Math.max(1, parseInt(e.target.value, 10) || 1);
                 if (c !== undefined) crew[+c].role = e.target.value.trim().toUpperCase();
+                const ct = e.target.dataset.crewCt, gear = e.target.dataset.crewGear;
+                if (ct !== undefined) crew[+ct]._ct = e.target.value;
+                if (gear !== undefined) crew[+gear].gear = e.target.value.trim();
             });
-            root.addEventListener("change", e => { const c = e.target.dataset.crewRole; if (c !== undefined) crew[+c].role = e.target.value.trim().toUpperCase(); });
+            root.addEventListener("change", e => {
+                const c = e.target.dataset.crewRole; if (c !== undefined) crew[+c].role = e.target.value.trim().toUpperCase();
+                const st = e.target.dataset.crewSt, iv = e.target.dataset.crewIntern;
+                if (st !== undefined) crew[+st]._st = e.target.value;
+                if (iv !== undefined) crew[+iv].intern = e.target.checked;
+            });
             // v5.4: picking a name used before fills in its last times, venue, manpower and notes (change any of them, e.g. the date).
             if (isNew) root.addEventListener("combo:pick", e => {
                 if (e.target.id !== "je-title") return;
@@ -516,33 +555,57 @@ function openJobEditor(j, preset) {
                 if (!end) return err("End time: e.g. 1700 (0000 = midnight).");
                 if (kind === "show" && !venue) return err("Choose the venue.");
                 if (crew.some(c => !c.role)) return err("Every booked person needs a role.");
-                { const mpErr = manpowerProblem(manpower); if (mpErr) return err(mpErr); }
+                { const mpErr = manpowerProblem(manpower, j ? (j.manpower || []).map(x => x.role) : []); if (mpErr) return err(mpErr); }
                 if (!isNew && date !== j.date) return err("To move a show to another date, create it on the new date and book people there.");
-                const data = { title, start, end, venue, venues, breakH: +$r("#je-break").value || 0, notes: $r("#je-notes").value.trim(), manpower: manpower.filter(x => x.role).map(x => ({ role: x.role, qty: x.qty })),
+                // v7.0: what changed per person on this show (role, status, own call times, intern, gear note)
+                const crewPatch = {};
+                if (!isNew) for (let i = 0; i < crew.length; i++) {
+                    const c = crew[i], o = (j.crew || []).find(x => x.uid === c.uid) || {}, p = {};
+                    if (c.role !== o.role) p.role = c.role;
+                    if (c._st !== (crewStatus(j, c.uid) === "C" ? "C" : "S") || !["S", "C"].includes(o.st)) p.st = c._st;   // an older entry gets its own status written the first time the show is saved
+                    const ct = parseCallTimes(c._ct);
+                    if (ct.error) return err(`${c.name}: ${ct.error}`);
+                    if (JSON.stringify(ct.list) !== JSON.stringify(o.ct || [])) p.ct = ct.list;
+                    if (!!c.intern !== !!o.intern) p.intern = !!c.intern;
+                    if ((c.gear || "") !== (o.gear || "")) p.gear = c.gear || "";
+                    if (Object.keys(p).length) crewPatch[c.uid] = p;
+                }
+                const data = { title, start, end, venue, venues, breakH: +$r("#je-break").value || 0, notes: $r("#je-notes").value.trim(), gearPlan: $r("#je-gearplan").value.split("\n").map(x => x.trim()).filter(Boolean).slice(0, 40).map(x => x.slice(0, 80)), sheetNote: $r("#je-sheetnote").value.trim(), manpower: manpower.filter(x => x.role).map(x => ({ role: x.role, qty: x.qty })),
                     updatedBy: myEmail(), updatedAt: nowIso() };
                 const ops = [];
                 if (isNew) ops.push({ op: "set", col: "jobs", id: store.newId("jobs"), data: { ...data, kind, date, month: date.slice(0, 7), crew: [], crewUids: [], createdBy: myEmail(), createdAt: nowIso() } });
                 else {
                     const changes = [];
-                    ["title", "start", "end", "venue", "notes"].forEach(k => { if ((j[k] || "") !== data[k]) changes.push({ field: k, from: j[k] || "", to: data[k] }); });
+                    ["title", "start", "end", "venue", "notes", "sheetNote"].forEach(k => { if ((j[k] || "") !== data[k]) changes.push({ field: k, from: j[k] || "", to: data[k] }); });
                     if (JSON.stringify(j.manpower || []) !== JSON.stringify(data.manpower)) changes.push({ field: "manpower", from: (j.manpower || []).map(x => x.qty + x.role).join(" "), to: data.manpower.map(x => x.qty + x.role).join(" ") });
-                    const roleChanges = crew.filter((c, i) => c.role !== (j.crew[i] || {}).role);
-                    if (!changes.length && !roleChanges.length) return closeDynModal();
+                    if ((j.gearPlan || []).join("\n") !== data.gearPlan.join("\n")) changes.push({ field: "gear pre-list", from: (j.gearPlan || []).length + " lines", to: data.gearPlan.length + " lines" });
+                    if ((+j.breakH || 0) !== data.breakH) changes.push({ field: "break", from: (+j.breakH || 0) + "H", to: data.breakH + "H" });
+                    const roleChanges = crew.filter(c => crewPatch[c.uid] && crewPatch[c.uid].role !== undefined);
+                    const crewTouched = Object.keys(crewPatch).length > 0;
+                    if (!changes.length && !crewTouched) return closeDynModal();
                     if (changes.length && crew.length > 1 && !(await uiConfirm({ title: `Update ${j.title} for everyone?`, confirmText: `Update all ${crew.length}`,
                         message: `${changes.map(c => `${c.field}: ${c.field === "start" || c.field === "end" ? fmtTime(c.from) : c.from || "(blank)"} → ${c.field === "start" || c.field === "end" ? fmtTime(c.to) : c.to || "(blank)"}`).join("\n")}\n\nEveryone booked sees the new details:\n${crew.map(c => "• " + c.name).join("\n")}` }))) return;
                     // B7: crew roles changed here are applied to the stored crew (read inside the save), so someone booked or
                     // taken off meanwhile isn't undone; with no role change the crew isn't written at all.
-                    if (roleChanges.length) ops.push({ op: "read", reads: [["jobs", j.id]], build: ([d]) => { if (!d) throw new Error(SHOW_GONE); return [{ op: "update", col: "jobs", id: j.id,
-                        data: { ...data, crew: (d.crew || []).map(c => { const r = roleChanges.find(x => x.uid === c.uid); return r ? { ...c, role: r.role } : c; }) } }]; } });
+                    if (crewTouched) ops.push({ op: "read", reads: [["jobs", j.id]], build: ([d]) => { if (!d) throw new Error(SHOW_GONE); return [{ op: "update", col: "jobs", id: j.id,
+                        data: { ...data, crew: (d.crew || []).map(c => crewPatch[c.uid] ? { ...c, ...crewPatch[c.uid] } : c) } }]; } });
                     else ops.push({ op: "update", col: "jobs", id: j.id, data });
+                    // a person's day is Confirmed when any of their shows that day is, otherwise Soft
+                    Object.keys(crewPatch).filter(u => crewPatch[u].st).forEach(uid => {
+                        const c = crew.find(x => x.uid === uid), others = jobsOfPerson(uid, j.date).filter(x => x.id !== j.id);
+                        const kind = crewPatch[uid].st === "C" || others.some(x => crewStatus(x, uid) === "C") ? "C" : "S";
+                        const row = { uid, name: c.name, casualId: c.casualId || "", doc: availGrid.find(d => d.uid === uid && d.month === j.month) || null };
+                        if (dayState(row.doc, jobDay(j)) !== kind) ops.push(dayStateOp(row, jobDay(j), kind, j.month));
+                    });
                     ops.push(makeLog("Show details changed", { label: `${title} · ${fmtDay(j.month, jobDay(j))}` }, changes.map(c => ({ field: c.field, from: String(c.from), to: String(c.to) })),
-                        `${plural(crew.length, "person")} updated${roleChanges.length ? ` · roles: ${roleChanges.map(c => `${c.name} ${c.role}`).join(", ")}` : ""}`));
+                        `${plural(crew.length, "person")} updated${roleChanges.length ? ` · roles: ${roleChanges.map(c => `${c.name} ${c.role}`).join(", ")}` : ""}${Object.values(crewPatch).some(p => p.st) ? " · status changed" : ""}`));
                 }
                 ops.push(...listAddOps({ [kind === "show" ? "titles" : "maintTitles"]: [title], roles: [...data.manpower.map(x => x.role), ...crew.map(c => c.role)], times: [start, end] }));
                 if (venue && typeof venuesAddOps === "function") ops.push(...venuesAddOps(venues));
                 if (isNew) ops.push(makeLog(kind === "show" ? "Show created" : "Maintenance call created", { label: `${title} · ${fmtDay(date.slice(0, 7), date.slice(8))}` }, [], `${fmtTime(start)}–${fmtTime(end)}${venue ? " @ " + venue : ""}`));
                 try {
                     await commitOps(ops);
+                    sendNotes(ops);
                     Roster.push(isNew ? date.slice(0, 7) : j.month);
                     closeDynModal();
                     toast(isNew ? `${title} created` : `${title} updated${crew.length > 1 ? ` for ${plural(crew.length, "person")}` : ""}`);
@@ -631,7 +694,7 @@ function openRepeatJob(j) {
                 const clash = new Set(existing.filter(x => x.kind === j.kind && lc(x.title) === lc(j.title)).map(x => x.date));
                 const todo = ds.filter(d => !clash.has(d));
                 if (!todo.length) return err(`Every one of those dates already has ${j.title}.`);
-                const base = { kind: j.kind, title: j.title, start: j.start, end: j.end, venue: j.venue || "", venues: jobVenueList(j), notes: j.notes || "", breakH: +j.breakH || 0, manpower: (j.manpower || []).map(x => ({ role: x.role, qty: x.qty })) };
+                const base = { kind: j.kind, title: j.title, start: j.start, end: j.end, venue: j.venue || "", venues: jobVenueList(j), notes: j.notes || "", breakH: +j.breakH || 0, gearPlan: (j.gearPlan || []).slice(), manpower: (j.manpower || []).map(x => ({ role: x.role, qty: x.qty })) };
                 const ops = todo.map(d => ({ op: "set", col: "jobs", id: store.newId("jobs"), data: { ...base, date: d, month: d.slice(0, 7), crew: [], crewUids: [],
                     createdBy: myEmail(), createdAt: nowIso(), updatedBy: myEmail(), updatedAt: nowIso() } }));
                 ops.push(makeLog(j.kind === "show" ? "Show repeated" : "Maintenance call repeated", { label: j.title }, [], `${plural(todo.length, "copy")}: ${todo.join(", ")}`));

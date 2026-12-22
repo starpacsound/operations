@@ -53,6 +53,8 @@ function renderEvents() {
 
 // The job's shared gear list (shows.js): missing items, or still out after the show, get a ⚠ on the calendar.
 const gearAlert = j => { const g = jobShowOf(j); return !!g && (g.missingCount > 0 || (g.status === "out" && j.date < today())); };
+// v7.0: the gear the Admin planned for this show (a pre-list); the crew add what they actually sign out below it.
+const gearPlanHtml = j => (j.gearPlan || []).length ? `<div class="ev-gear"><h4 class="dm-h">Gear pre-list</h4><ul class="small">${j.gearPlan.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : "";
 function gearSummaryHtml(j) {
     const g = jobShowOf(j), canGear = isAdmin() || onCrew(j);
     if (!g && !canGear) return "";
@@ -112,7 +114,7 @@ function openEventModal(j) {
             ${j.notes ? `<p class="muted">${esc(j.notes)}</p>` : ""}
             <div><h4 class="dm-h">Crew (${crew.length})</h4>
                 ${crew.length ? `<ul class="ev-crew">${crew.map(c => `<li><b>${esc(c.name)}</b> <span class="role-pill">${esc(c.role)}</span>${canSeeAll() ? ` <span class="chip cs-${crewStatus(j, c.uid)}">${CREW_STATUS[crewStatus(j, c.uid)]}</span>` : c.uid === authUser.uid ? ` <span class="muted small">(you)</span>` : ""}</li>`).join("")}</ul>` : `<p class="muted small">Nobody booked yet.</p>`}</div>
-            ${gearSummaryHtml(j)}
+            ${gearPlanHtml(j)}${gearSummaryHtml(j)}
             <div class="form-actions">
                 ${canBook() ? `<button type="button" class="btn" data-ev-edit="${esc(j.id)}">Edit details</button>` : ""}
                 <button type="button" class="btn btn-primary" data-close>Close</button>

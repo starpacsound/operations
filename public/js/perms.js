@@ -91,7 +91,8 @@ const PERM_MODULES = [
         { key: "view", label: "See the tab" },
         { key: "edit", label: "Mark own available days", srv: true, hint: "People with this are listed in the Team roster" },
         { key: "viewAll", label: "See everyone's availability", srv: true },
-        { key: "book", label: "Book people (soft / confirmed)", srv: true, hint: "Also lets them see everyone" }
+        { key: "book", label: "Book people (soft / confirmed)", srv: true, hint: "Also lets them see everyone" },
+        { key: "softAlert", label: "See softbook change alerts (Today page)", srv: true, hint: "When a soft-booked person marks themselves unavailable. Admins always see them; off for Co-Admins until ticked" }
     ] },
     { key: "events", label: "Show Calendar", features: [
         { key: "view", label: "See the tab", hint: "Untick to hide the Show Calendar tab. Ticked alone: only shows they're booked on" },
@@ -109,7 +110,7 @@ const PERM_MODULES = [
 ];
 const ROLES = ["Admin", "Co-Admin", "Member"];
 // Features a role can never have, whatever the matrix says (also enforced in firestore.rules).
-const ROLE_LOCKS = { Member: { shows: ["viewAll"], admin: ["conditions", "resetPw"], guides: ["manage"] } };
+const ROLE_LOCKS = { Member: { shows: ["viewAll"], avail: ["softAlert"], admin: ["conditions", "resetPw"], guides: ["manage"] } };
 const isLocked = (role, mod, feat) => !!(ROLE_LOCKS[role] && (ROLE_LOCKS[role][mod] || []).includes(feat));
 function applyLocks(role, perm) {
     Object.entries(ROLE_LOCKS[role] || {}).forEach(([m, fs]) => fs.forEach(f => { if (perm[m]) perm[m][f] = false; }));
@@ -126,7 +127,7 @@ const permWith = (base, overrides) => {
 
 const BUILTIN_TEMPLATES = {
     "Co-Admin": {
-        perm: permWith(permAll(true), { catalogue: { delete: false }, net: { manage: false }, guides: { manage: false }, admin: { conditions: false, resetPw: false } }),
+        perm: permWith(permAll(true), { catalogue: { delete: false }, net: { manage: false }, guides: { manage: false }, avail: { softAlert: false }, admin: { conditions: false, resetPw: false } }),
         viewCols: [...ROW_KEYS], editCols: [...ALL_FIELD_KEYS], viewCats: [], editCats: []
     },
     "Member": {

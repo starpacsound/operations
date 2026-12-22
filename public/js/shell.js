@@ -234,7 +234,7 @@ idleTick = setInterval(checkIdle, 5000);
 function teardown() {
     stopData();
     if (profileUnsub) { profileUnsub(); profileUnsub = null; }
-    profile = null; inventory = []; tickets = []; loans = []; liveLoans = []; oldLoans = []; oldLoansAt = 0; shows = []; showsOld = []; showsOldAt = 0; availMine = []; reminders = []; askToastShown = false; availMonth = ""; availTab = "mine"; crewRoleMap = {}; myJobs = []; showOpen.clear(); stopAvailGrid(); stopMonthJobs(); settings.rosterLists = null; settings.availability = null; checks = {}; audits = []; discrepancies = []; logs = []; users = [];
+    profile = null; inventory = []; tickets = []; loans = []; liveLoans = []; oldLoans = []; oldLoansAt = 0; shows = []; showsOld = []; showsOldAt = 0; availMine = []; softAlerts = []; bookingBannerShown = false; { const bb = document.getElementById("booking-bar"); if (bb) bb.remove(); } myPrefs = {}; reminders = []; askToastShown = false; availMonth = ""; availTab = "mine"; crewRoleMap = {}; myJobs = []; showOpen.clear(); stopAvailGrid(); stopMonthJobs(); settings.rosterLists = null; settings.availability = null; checks = {}; audits = []; discrepancies = []; logs = []; users = [];
     settings.roles = null; settings.venues = null; settings.conditions = null; netReset(); gdReset(); applyConditions(null); selectedRound = null;
     auditsLive = []; resetRoundHistory();   // R3 (rack.js): the finished rounds loaded for History are this person's
     Roster.reset();   // H4: the Shows Sheet queue in memory is this person's; their copy on the device waits for their next sign-in
@@ -533,7 +533,7 @@ function startData() {
     });
     if (tabOn("avail")) {
         lazy("settings.availability", () => doc("settings.availability", "availability", d => { settings.availability = d; if (currentView === "availability") requestRender(); }));
-        if (can("avail", "edit")) lazy("availMine", () => live("availMine", "avail", { where: [["uid", "==", uid]] }, rows => { availMine = rows; availMineSeen = rows; dataChanged("availMine"); maybeAskToast(); }, "your availability"));
+        if (can("avail", "edit")) lazy("availMine", () => live("availMine", "avail", { where: [["uid", "==", uid]] }, rows => { availMine = rows; availMineSeen = rows; dataChanged("availMine"); maybeAskToast(); maybeBookingBanner(); }, "your availability"));
         // Availability reminders: bookers see all (to track who was reminded); members only their own.
         if (canBook()) lazy("reminders", () => live("reminders", "reminders", { orderBy: ["at", "desc"], limit: 500 }, rows => { reminders = rows; dataChanged("reminders"); maybeAskToast(); }, "reminders"));
         // R4: members only need this month's and later ones (pendingAsks).
@@ -542,8 +542,14 @@ function startData() {
         // Bookers who aren't Admin need the active people list to see who hasn't filled in yet.
         if (canBook() && !isAdmin()) lazy("users", people(false, "people"));
     }
+    // v7.0: softbook change alerts (a soft-booked person marked themselves unavailable): only for people allowed to see them (Admins, or Co-Admins ticked
+    // for it), last 14 days. The alerts they closed are one small record of their own.
+    if (can("avail", "softAlert")) {
+        lazy("softAlerts", () => live("softAlerts", "alerts", { where: [["at", ">=", addDays(-14)]] }, rows => { softAlerts = rows; if (currentView === "today") requestRender(true); }, "softbook alerts"));
+        lazy("prefs", () => { const done = listPart("prefs"); dataUnsubs.push(store.watchDoc("prefs", uid, d => { myPrefs = d || {}; if (currentView === "today") requestRender(true); done(); }, () => done())); });
+    }
     // Shows / maintenance calls I'm booked on (with teammates): Availability, Calendar and the Today card.
-    lazy("myJobs", () => live("myJobs", "jobs", { where: [["crewUids", "array-contains", uid]] }, rows => { myJobs = rows; if (["availability", "events", "today", "shows"].includes(currentView)) requestRender(true); }, "your shows"));
+    lazy("myJobs", () => live("myJobs", "jobs", { where: [["crewUids", "array-contains", uid]] }, rows => { myJobs = rows.filter(j => !memberBlind(j.month)); if (["availability", "events", "today", "shows"].includes(currentView)) requestRender(true); }, "your shows"));
     // Crew role ticks: Admins / Co-Admins only (the rules refuse everyone else).
     if (canBook()) lazy("settings.rosterLists", () => doc("settings.rosterLists", "rosterLists", d => { settings.rosterLists = d; }));
     if (canSeeAll()) {
@@ -576,7 +582,7 @@ const STOCK_LISTS = ["inventory", "tickets", "loans", "discrepancies", "users"];
 const VIEW_LISTS = {
     app: ["settings.conditions", "settings.venues"],
     nav: ["tickets", "loans", "discrepancies", "shows", "availMine", "reminders", "users"],
-    today: ["inventory", "myJobs", "availMine", "shows", "loans", "tickets", "users", "crewRoleMap"],
+    today: ["inventory", "myJobs", "availMine", "shows", "loans", "tickets", "users", "crewRoleMap", "softAlerts", "prefs"],
     catalogue: STOCK_LISTS,
     rack: STOCK_LISTS,
     check: STOCK_LISTS,
@@ -601,7 +607,9 @@ const VIEW_LIST_IF = {
     "nav:reminders": () => can("avail", "edit") && !isAdmin() && !!profile && profile.role !== "Co-Admin",   // = pendingAsks()
     "nav:users": () => isAdmin(),
     "today:tickets": () => can("maintenance", "verify"),
-    "today:users": () => canBook()
+    "today:users": () => canBook(),
+    "today:softAlerts": () => can("avail", "softAlert"),
+    "today:prefs": () => can("avail", "softAlert")
 };
 // Does this view (or "app" / "nav") use this list?
 const viewUses = (view, list) => (VIEW_LISTS.app.includes(list) && view !== "nav") || ((VIEW_LISTS[view] || []).includes(list) && (!VIEW_LIST_IF[view + ":" + list] || VIEW_LIST_IF[view + ":" + list]()));
@@ -885,6 +893,9 @@ function applyBranding() {
         ini.classList.toggle("hidden", !!logo);
         ini.textContent = initials(name);
     });
+    // v7.0: the roster colours (free / soft-booked / confirmed) can be changed by an Admin in Settings > Colours.
+    { const ac = (settings.app && settings.app.appColors) || {}, root = document.documentElement.style;
+      [["A", "--av-a"], ["S", "--av-s"], ["C", "--av-c"]].forEach(([k, v]) => { if (/^#[0-9a-fA-F]{6}$/.test(ac[k] || "")) root.setProperty(v, ac[k]); else root.removeProperty(v); }); }
     document.title = `${name} · Gear, Shows & Crew`;
     // iPhone "Add to Home Screen" uses these at the moment it's added: the branded logo and name.
     if ($("apple-icon")) $("apple-icon").href = logo || "icons/apple-touch-icon.png";

@@ -428,7 +428,7 @@ with sync_playwright() as p:
     page.fill("#sh-search", "Gaffer tape"); page.press("#sh-search", "Enter")
     try: page.wait_for_selector("#sh-lines .line-item", timeout=3000)
     except Exception: page.press("#sh-search", "Enter"); page.wait_for_selector("#sh-lines .line-item", timeout=3000)
-    page.locator("#sh-form").evaluate("f => f.requestSubmit()"); page.wait_for_timeout(100)
+    page.locator("#sh-form").evaluate("f => f.requestSubmit()"); page.wait_for_timeout(300)
     check("venue is compulsory", page.is_visible("#sh-form") and "venue" in page.inner_text("#sh-error"))
     combo_pick(page, "#sh-venue", "nanyang", "Nanyang Auditorium")
     check("venue picked from the shared searchable list", page.input_value("#sh-venue") == "Nanyang Auditorium")
@@ -1952,6 +1952,7 @@ with sync_playwright() as p:
     ctx, pg = fresh_page(browser, "bookings")
     login(pg, "coadmin@showbase.com", stay=True); pg.wait_for_timeout(300)
     fm = ev(pg, "addMonths(thisMonth(), 3)"); fm2 = ev(pg, "addMonths(thisMonth(), 4)")
+    ev(pg, f"store.commitPlain([{{ op: 'merge', col: 'settings', id: 'app', data: {{ publishedMonths: ['{fm}', '{fm2}'] }} }}])"); pg.wait_for_timeout(200)   # v7.0: months from Jan 2027 start hidden for members; these tests need them visible
     ev(pg, f"""store.commitPlain([['u-crew', 'Priya (restricted crew)'], ['u-member', 'Marcus']].map(([u, n]) => ({{ op: 'set', col: 'avail', id: u + '_{fm}', data: {{ uid: u, month: '{fm}', name: n,
         casualId: '', avail: ['15', '16', '17', '18'], soft: [], conf: [], withdrawn: [], times: {{}}, updatedAt: nowIso(), updatedBy: 'x' }} }})).concat([
         {{ op: 'set', col: 'jobs', id: 'v65-1', data: {{ kind: 'show', title: 'V65 Show', date: '{fm}-15', month: '{fm}', start: '10:00', end: '12:00', venue: 'LT2', venues: ['LT2'], notes: '', manpower: [{{ role: 'ST', qty: 3 }}], crew: [], crewUids: [] }} }},

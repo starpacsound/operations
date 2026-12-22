@@ -69,7 +69,7 @@ function session(role, opts = {}) {
         let prevLiveLoanIds = new Set();
         ${KEEP_CLOSED}
         const mergeLoans = () => { const live = new Set(liveLoans.map(l => l.id)); loans = [...liveLoans, ...oldLoans.filter(l => !live.has(l.id))]; dataChanged(); };
-        const maybeAskToast = () => {};
+        const maybeAskToast = () => {}; const maybeBookingBanner = () => {}; const memberBlind = () => false; let softAlerts = [], myPrefs = {};
         const resetLogPages = () => {}, onLiveLogs = () => {}, renderLogs = () => {};
         var auditsLive = []; const keepJustFinished = () => {}, mergeAudits = () => {};
         const syncTicks = () => {}, stopTicks = () => {}, stopToday = () => {}, stopAvailGrid = () => {}, stopMonthJobs = () => {};

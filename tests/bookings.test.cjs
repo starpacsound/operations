@@ -112,6 +112,7 @@ function device(db, who, opts) {
         const esc = s => String(s === undefined || s === null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
         const lc = v => String(v === undefined || v === null ? "" : v).toLowerCase();
         const uniq = arr => Array.from(new Set(arr.filter(Boolean)));
+        const memberBlind = () => false, monthPublished = () => true;
         const crewRoles = () => window.APP_CONFIG.crewRoles, crewRoleChoices = () => crewRoles();
         const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
         const nowIso = () => new Date().toISOString(), today = () => "2026-12-01";

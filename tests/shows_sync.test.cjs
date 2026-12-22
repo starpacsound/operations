@@ -1,14 +1,15 @@
 const fs = require("fs");
 // Offline test of apps-script/shows/Code.gs (Shows Sheet + booking emails) against a mock Sheet + Firestore.
 // Run: node tests/shows_sync.test.cjs
-const src = fs.readFileSync(require("path").join(__dirname, "../apps-script/shows/Code.gs"), "utf8");
+const src = fs.readFileSync(require("path").join(__dirname, "../apps-script/shows/Code.gs"), "utf8").replace("APP_START_MONTH: '2027-01'", "APP_START_MONTH: '2000-01'");   // v7.0: the real script starts at 2027-01; the old checks use Nov 26
+const srcReal = fs.readFileSync(require("path").join(__dirname, "../apps-script/shows/Code.gs"), "utf8");
 // ---------- mock Sheets ----------
 const colNum = s => s.split("").reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
 function a1(s) { const [p, q] = s.split(":"); const f = x => { const m = /^([A-Z]+)(\d+)$/.exec(x); return [+m[2], colNum(m[1])]; };
   const [r1, c1] = f(p), [r2, c2] = q ? f(q) : [r1, c1]; return [r1, c1, r2 - r1 + 1, c2 - c1 + 1]; }
 class Sheet {
   constructor(name) { this.name = name; this.v = {}; this.bg = {}; this.fc = {}; this.notes = {}; this.maxCols = 26; this.maxRows = 1000; }
-  clear() { this.v = {}; this.bg = {}; this.fc = {}; } hideSheet() { this.hidden = true; } getMaxRows() { return this.maxRows; } insertRowsAfter(a, n) { this.maxRows += n; }
+  clear() { this.v = {}; this.bg = {}; this.fc = {}; } hideSheet() { this.hidden = true; } showSheet() { this.hidden = false; } isSheetHidden() { return !!this.hidden; } getMaxRows() { return this.maxRows; } insertRowsAfter(a, n) { this.maxRows += n; }
   getName() { return this.name; }
   key(r, c) { return r + "," + c; }
   getRange(r, c, nr, nc) { if (typeof r === "string") [r, c, nr, nc] = a1(r); return new Range(this, r, c, nr || 1, nc || 1); }
@@ -33,7 +34,7 @@ class Range {
   getRow() { return this.r; } getColumn() { return this.c; } getLastRow() { return this.r + this.nr - 1; } getLastColumn() { return this.c + this.nc - 1; }
 }
 const showSheets = [];
-const SHOWS = { getSheetByName: n => showSheets.find(s => s.name === n) || null, insertSheet: n => { const s = new Sheet(n); showSheets.push(s); return s; } };
+const SHOWS = { getSheets: () => showSheets, getSheetByName: n => showSheets.find(s => s.name === n) || null, insertSheet: n => { const s = new Sheet(n); showSheets.push(s); return s; } };
 // ---------- mock Firestore over UrlFetchApp ----------
 const db = { users: {}, avail: {}, settings: {}, jobs: {}, peopleCopy: {}, availMonths: {} };
 const enc = v => v === null || v === undefined ? { nullValue: null } : Array.isArray(v) ? { arrayValue: { values: v.map(enc) } } : typeof v === "boolean" ? { booleanValue: v }
@@ -42,7 +43,9 @@ const resp = (code, body) => ({ getResponseCode: () => code, getContentText: () 
 const docOut = (col, id, d) => ({ name: `projects/p/databases/(default)/documents/${col}/${id}`, fields: Object.fromEntries(Object.entries(d).map(([k, v]) => [k, enc(v)])) });
 let reads = 0;
 const tokens = { tBoss: "co", tMember: "m1" };
+const fcmSent = [];
 const UrlFetchApp = { fetch(url, opt = {}) {
+  if (url.includes("fcm.googleapis.com")) { fcmSent.push({ url, auth: (opt.headers || {}).Authorization, body: JSON.parse(opt.payload) }); return resp(200, { name: "ok" }); }
   if (url.includes("accounts:lookup")) { const uid = tokens[JSON.parse(opt.payload).idToken]; return uid ? resp(200, { users: [{ localId: uid, emailVerified: true }] }) : resp(400, {}); }
   const path = url.split("/documents")[1] || "";
   if (path.startsWith(":runQuery")) { const q = JSON.parse(opt.payload).structuredQuery; const col = q.from[0].collectionId;
@@ -61,7 +64,7 @@ const ctx = { SpreadsheetApp: { openById: () => SHOWS, getActiveSpreadsheet: () 
   UrlFetchApp, LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) }, ScriptApp: { getOAuthToken: () => "t" },
   Session: { getScriptTimeZone: () => "Asia/Singapore" }, Utilities: { formatDate: (d) => d.toDateString() },
   MailApp: { getRemainingDailyQuota: () => 100, sendEmail: m => mails.push(m) },
-  CacheService: { getScriptCache: () => ({ getAll: ks => Object.fromEntries(ks.filter(k => scriptCache.has(k)).map(k => [k, scriptCache.get(k)])),
+  CacheService: { getScriptCache: () => ({ get: k => scriptCache.has(k) ? scriptCache.get(k) : null, put: (k, v) => { scriptCache.set(k, v); }, getAll: ks => Object.fromEntries(ks.filter(k => scriptCache.has(k)).map(k => [k, scriptCache.get(k)])),
     putAll: o => { Object.entries(o).forEach(([k, v]) => { if (k.length > 250) throw new Error("Key too long"); scriptCache.set(k, v); }); } }) },
   ContentService: { createTextOutput: t => ({ setMimeType: () => JSON.parse(t) }), MimeType: {} }, console };
 const load = () => new Function(...Object.keys(ctx), src + "\nreturn { doPost };")(...Object.values(ctx));
@@ -93,9 +96,10 @@ ok("a save in the app rebuilds that month's Shows Sheet tab ('Nov 26')", out.ok 
 const cellsOf = sht => Object.entries(sht.v).filter(([, v]) => v !== "" && v !== null);
 const find = (sht, text) => (cellsOf(sht).find(([k, v]) => v === text && +k.split(",")[1] >= 3) || cellsOf(sht).find(([, v]) => v === text) || [])[0];
 const findDay = (sht, text) => (cellsOf(sht).find(([k, v]) => v === text && +k.split(",")[1] >= 3) || [])[0];
-const t = find(ss2, "XLOV");
+const t = find(ss2, "XLOV TBC");   // v7.0: not confirmed (a soft booking) -> "TBC" after the name
 ok("show block: name, time, manpower", t && (() => { const [r, c] = t.split(",").map(Number); return ss2.v[(r + 1) + "," + c] === "0800 - 0000" && ss2.v[(r + 2) + "," + c] === "2ST, 4CRS"; })());
-ok("show block coloured by venue (THT red)", t && ss2.bg[t] === "#e06666");
+ok("show block coloured by venue (THT red)", t && (() => { const [r, c] = t.split(",").map(Number); return ss2.bg[(r + 1) + "," + c] === "#e06666"; })());
+ok("not-confirmed show title takes the TBC colour", t && ss2.bg[t] === "#ff9900");
 const mk = findDay(ss2, "Marcus ST"), fa = findDay(ss2, "Farah CRS");
 ok("crew listed as 'Name ROLE' under the show", !!mk && !!fa);
 ok("confirmed crew cyan, soft crew yellow", ss2.bg[mk] === "#00ffff" && ss2.bg[fa] === "#ffff00");
@@ -118,7 +122,7 @@ const vjob = (id, title, venue) => { db.jobs[id] = { kind: "show", date: "2026-1
 vjob("v1", "Studio Gig", "Black Box Studio"); vjob("v2", "Art Talk", "Main Gallery"); vjob("v3", "Big Play", "Drama Theater");
 vjob("v4", "Sunset Set", "Rooftop Terrance"); vjob("v5", "Loft Jam", "The Loft"); vjob("v6", "Offsite", "Town Hall");
 post("tMember", [M]);
-const bgOf = title => ss2.bg[find(ss2, title)];
+const bgOf = title => { const k = cellsOf(ss2).find(([kk, v]) => typeof v === "string" && v.startsWith(title) && +kk.split(",")[1] >= 3)[0]; const [r, c] = k.split(",").map(Number); return ss2.bg[(r + 1) + "," + c]; };   // colour of the time line under the title
 ok("venue groups: studio/gallery blue, theatre/theater red, terrace/terrance orange, loft green, others purple",
   bgOf("Studio Gig") === "#6d9eeb" && bgOf("Art Talk") === "#6d9eeb" && bgOf("Big Play") === "#e06666" && bgOf("Sunset Set") === "#f6b26b"
   && bgOf("Loft Jam") === "#93c47d" && bgOf("Offsite") === "#b4a7d6");
@@ -262,5 +266,66 @@ ok("old app: a notice with no t (or t not a number) is still emailed, and its re
 resave(); r = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "C" }]);
 ok("old app: ...the same day saved again later is emailed again", E(r).sent === 1 && mails.length === n0 + 2);
 db.avail[`m1_${M}`] = avail0;
+
+// ---------- v7.0: per-show status, TBC, call times, extras, short venue, colours, hidden months, start month ----------
+{
+  const day = "2026-11-20";
+  db.settings.app = { sheetColors: { CONFIRMED: "#00ff00", TBC: "#ff00ff" }, publishedMonths: [M] };
+  db.jobs.s1 = { kind: "show", date: day, month: M, title: "JAZZ NIGHT", start: "19:00", end: "22:00", venue: "Studio 1-3, 4", breakH: 1, sheetNote: "musician bringing own KB", manpower: [{ role: "ST", qty: 1 }],
+    crew: [{ uid: "m1", name: "Marcus", role: "ST", st: "C", intern: true, gear: "x2 HH", ct: [{ label: "Setup", from: "14:30", to: "18:30" }, { label: "Strike", from: "22:00", to: "00:00" }] }], crewUids: ["m1"] };
+  const a = db.avail[`m1_${M}`]; const keep = JSON.stringify(a);
+  a.soft = (a.soft || []).filter(d => d !== "20"); a.conf = [...(a.conf || []).filter(d => d !== "20"), "20"]; a.avail = [...new Set([...(a.avail || []), "20"])];
+  post("tMember", [M]);
+  const g = text => cellsOf(ss2).find(([k, v]) => typeof v === "string" && v.startsWith(text) && +k.split(",")[1] >= 3);
+  const ttl = g("JAZZ NIGHT");
+  ok("v7.0: a fully confirmed show has no TBC and shows its numbered venue as STU", ttl && ttl[1] === "JAZZ NIGHT (STU 1-3, 4)");
+  const [tr, tc] = ttl[0].split(",").map(Number);
+  ok("v7.0: break per show prints (1H) on the time line", ss2.v[(tr + 1) + "," + tc] === "1900 - 2200 (1H)");
+  ok("v7.0: the show note prints as *line under the manpower", ss2.v[(tr + 3) + "," + tc] === "*musician bringing own KB");
+  const crewCell = g("Marcus ST (Intern)");
+  ok("v7.0: crew line carries (Intern), the two labelled call times and the gear note", crewCell && crewCell[1] === "Marcus ST (Intern) (Setup/1430-1830) (Strike/2200-0000) x2 HH");
+  ok("v7.0: confirmed colour comes from the app's Settings", crewCell && ss2.bg[crewCell[0]] === "#00ff00");
+  db.jobs.s1.crew[0].st = "S"; post("tMember", [M]);
+  const t2 = g("JAZZ NIGHT");
+  ok("v7.0: a person set to Soft on this show makes it TBC with the Settings TBC colour (even if the day is Confirmed)", t2 && t2[1] === "JAZZ NIGHT (STU 1-3, 4) TBC" && ss2.bg[t2[0]] === "#ff00ff" && ss2.bg[g("Marcus ST (Intern)")[0]] === "#ffff00");
+  db.jobs.s2 = { kind: "show", date: "2026-11-21", month: M, title: "NO CREW", start: "10:00", end: "11:00", venue: "LT1", manpower: [], crew: [], crewUids: [] };
+  post("tMember", [M]);
+  ok("v7.0: a show with nobody booked is TBC", !!g("NO CREW TBC"));
+  if (showSheets.filter(x => !x.hidden).length < 2) SHOWS.insertSheet("Another tab");
+  db.settings.app.publishedMonths = []; ss2.hidden = false; post("tMember", [M]);
+  ok("v7.0: a month that is not published yet has its Sheet tab hidden", ss2.hidden === true);
+  db.settings.app.publishedMonths = [M]; post("tMember", [M]);
+  ok("v7.0: ...and Publish shows the tab again", ss2.hidden === false);
+  delete db.jobs.s1; delete db.jobs.s2; db.settings.app = {}; db.avail[`m1_${M}`] = JSON.parse(keep);
+  // the real script only writes from APP_START_MONTH (2027-01): Oct-Dec 26 and older tabs are never touched
+  const before = showSheets.length;
+  const realPost = (months) => new Function(...Object.keys(ctx), srcReal + "\nreturn { doPost };")(...Object.values(ctx)).doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: "tMember", months }) } });
+  realPost([M, "2026-12"]);
+  ok("v7.0: the app never writes a tab for a month before Jan 27", showSheets.length === before);
+  realPost(["2027-01"]);
+  ok("v7.0: ...and does write Jan 27", showSheets.some(x => x.name === "Jan 27"));
+}
+
+// ---------- v7.0: phone notification to the booked person only ----------
+{
+  const pushPost = (notices) => new Function(...Object.keys(ctx), src.replace("PUSH_ENABLED: false", "PUSH_ENABLED: true") + "\nreturn { doPost };")(...Object.values(ctx))
+    .doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: "tBoss", months: [M], notices }) } });
+  db.avail[`m1_${M}`].conf = ["03", "05", "09"]; db.avail[`m1_${M}`].avail = ["03", "05", "09", "10"]; resave();
+  db.prefs = { m1: { pushToken: "TOKEN-M1", pushAt: "x" } };
+  scriptCache.clear(); fcmSent.length = 0;
+  let r = pushPost([{ uid: "m1", month: M, day: 9, now: "C", t: 111 }]);
+  ok("v7.0 push: the booked person's phone gets one message", r.ok && fcmSent.length === 1 && fcmSent[0].body.message.token === "TOKEN-M1" && /Confirmed/.test(fcmSent[0].body.message.data.body));
+  ok("v7.0 push: it is sent with the script owner's sign-in to the project's FCM address", /\/v1\/projects\/starpac-audio\/messages:send$/.test(fcmSent[0].url) && fcmSent[0].auth === "Bearer t");
+  r = pushPost([{ uid: "m1", month: M, day: 9, now: "C", t: 111 }]);
+  ok("v7.0 push: the same notice sent again is not pushed twice", fcmSent.length === 1);
+  fcmSent.length = 0; scriptCache.clear(); db.prefs = {};
+  pushPost([{ uid: "m1", month: M, day: 9, now: "C", t: 112 }]);
+  ok("v7.0 push: a person who never turned notifications on gets nothing", fcmSent.length === 0);
+  db.prefs = { co: { pushToken: "TOKEN-CO" } };
+  pushPost([{ uid: "co", month: M, day: 9, now: "C", t: 113 }]);
+  ok("v7.0 push: a booker's own change is never pushed to themselves", fcmSent.length === 0);
+  const off = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "C", t: 114 }]);
+  ok("v7.0 push: nothing is sent while PUSH_ENABLED is false", off.ok && fcmSent.length === 0);
+}
 
 console.log(`\n${pass}/${pass + fail} shows Sheet checks passed`); process.exit(fail ? 1 : 0);

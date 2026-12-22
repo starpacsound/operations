@@ -59,6 +59,7 @@ await env.withSecurityRulesDisabled(async ctx => {
     await put("users/coNoArr", prof("conoarr@x.com", "Co-Admin", { editCols: [], perm: permWith(CO, { rack: { arrange: false } }) }));
     await put("users/coCond", prof("cocond@x.com", "Co-Admin", { perm: { ...CO, admin: { conditions: true, resetPw: false } } }));
     await put("users/coPw", prof("copw@x.com", "Co-Admin", { perm: { ...CO, avail: { view: true, edit: true, viewAll: false, book: false }, admin: { conditions: false, resetPw: true } } }));
+    await put("users/coAlert", prof("coalert@x.com", "Co-Admin", { perm: { ...CO, avail: { ...CO.avail, softAlert: true } } }));   // v7.0
     await put("users/memTool", prof("memtool@x.com", "Member", { perm: { ...MEM, admin: { conditions: true, resetPw: true } } }));
     await put("users/mem3", prof("mem3@x.com", "Member"));
     await put("settings/app", { appName: "Showbase", logo: "" });
@@ -817,6 +818,27 @@ await t("v6.8 B1: an older Co-Admin (no arrange tick stored) may arrange racks",
 await t("v6.8 B1: ...but a missing Delete tick is off", assertFails(deleteDoc(doc(coOldProf, "inventory/spk1"))));
 await t("v6.8 B1: ...and a missing Networks tick is off", assertFails(setDoc(doc(coOldProf, "settings/networks"), netDoc)));
 // ----- end of the v6.8d rules checks -----
+
+// ----- v7.0 rules checks: softbook change alerts and each person's own small record -----
+const alertDoc = (u, extra = {}) => ({ uid: u, name: "M", month: "2027-01", day: "05", titles: "ABC", at: "2027-01-01T10:00:00.000Z", ...extra });
+await t("v7.0: a member can leave a softbook-change note under their own name", assertSucceeds(setDoc(doc(as("mem"), "alerts/a1"), alertDoc("mem"))));
+await t("v7.0: ...but not under someone else's name", assertFails(setDoc(doc(as("mem"), "alerts/a2"), alertDoc("mem2"))));
+await t("v7.0: ...nor with extra fields", assertFails(setDoc(doc(as("mem"), "alerts/a3"), alertDoc("mem", { sneaky: 1 }))));
+await t("v7.0: ...nor with a bad month", assertFails(setDoc(doc(as("mem"), "alerts/a4"), alertDoc("mem", { month: "next" }))));
+await t("v7.0: a member cannot read the notes", assertFails(getDoc(doc(as("mem"), "alerts/a1"))));
+await t("v7.0: an Admin reads them", assertSucceeds(getDoc(doc(as("primary"), "alerts/a1"))));
+await t("v7.0: a Co-Admin without the tick cannot read them", assertFails(getDoc(doc(as("co"), "alerts/a1"))));
+await t("v7.0: a Co-Admin with the tick can", assertSucceeds(getDoc(doc(as("coAlert"), "alerts/a1"))));
+await t("v7.0: ...and can list the recent ones", assertSucceeds(getDocs(query(collection(as("coAlert"), "alerts"), where("at", ">=", "2026-12-01")))));
+await t("v7.0: notes are never edited", assertFails(updateDoc(doc(as("mem"), "alerts/a1"), { titles: "x" })));
+await t("v7.0: only an Admin removes a note", assertFails(deleteDoc(doc(as("coAlert"), "alerts/a1"))) );
+await t("v7.0: ...an Admin can", assertSucceeds(deleteDoc(doc(as("primary"), "alerts/a1"))));
+await t("v7.0: a person writes and reads their own small record", assertSucceeds(setDoc(doc(as("co"), "prefs/co"), { dismissed: ["a1"] })) .then(() => assertSucceeds(getDoc(doc(as("co"), "prefs/co")))));
+await t("v7.0: ...not someone else's", assertFails(setDoc(doc(as("co"), "prefs/coAlert"), { dismissed: [] })));
+await t("v7.0: ...nor anything beyond its three fields", assertFails(setDoc(doc(as("co"), "prefs/co"), { dismissed: [], role: "Admin" })));
+await t("v7.0: ...nor a list longer than 200", assertFails(setDoc(doc(as("co"), "prefs/co"), { dismissed: Array.from({ length: 201 }, (_, i) => "x" + i) })));
+await t("v7.0: nobody else can read someone's record", assertFails(getDoc(doc(as("primary"), "prefs/co"))));
+// ----- end of the v7.0 rules checks -----
 
 await t("disabled user loses access", (async () => {
     await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "users/co"), { status: "disabled" }));

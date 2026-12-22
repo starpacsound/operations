@@ -521,6 +521,8 @@ function renderBranding() {
         </div></div>
         ${idlePanelHtml()}
         ${crewRolesPanelHtml()}
+        ${sheetPanelHtml()}
+        ${coloursPanelHtml()}
         ${venuesPanelHtml()}
         ${conditionsPanelHtml()}
         ${bundlesPanelHtml()}
@@ -529,6 +531,8 @@ function renderBranding() {
     bindVenuesPanel();
     bindConditionsPanel();
     bindCrewRolesPanel();
+    bindColoursPanel();
+    bindSheetPanel();
     $("br-idle").addEventListener("change", async e => {
         const m = +e.target.value;
         try {
@@ -670,6 +674,55 @@ function bindCrewRolesPanel() {
             toast("Crew roles saved");
         } catch (er) { toast(friendlyError(er), "err"); }
     });
+}
+// v7.0: which Google Sheet the Shows script writes the crew schedule to (settings/app.showsSheetId). Blank = the Sheet the script is attached to.
+const sheetIdOf = v => { const t = String(v || "").trim(); const m = /\/d\/([A-Za-z0-9_-]{20,100})/.exec(t); const id = m ? m[1] : t; return /^[A-Za-z0-9_-]{20,100}$/.test(id) ? id : ""; };
+function sheetPanelHtml() {
+    const id = (settings.app && settings.app.showsSheetId) || "";
+    return `<h2 class="section-title">Shows Google Sheet</h2>
+    <div class="panel form-stack">
+        <p class="muted small">The Google Sheet the crew schedule is written to (new month tabs from Jan 2027; existing tabs are never touched). Paste its link. The Google account that owns the Shows script needs edit access to it. Leave empty to use the Sheet the script is attached to.</p>
+        <div class="field"><label for="shs-url">Sheet link</label><input type="text" id="shs-url" class="mono" autocomplete="off" placeholder="https://docs.google.com/spreadsheets/d/…/edit" value="${id ? esc("https://docs.google.com/spreadsheets/d/" + id + "/edit") : ""}"></div>
+        <p id="shs-error" class="error-msg hidden"></p>
+        <div class="form-actions"><button type="button" class="btn btn-primary" id="shs-save">Save Sheet</button></div>
+    </div>`;
+}
+function bindSheetPanel() {
+    $("shs-save").addEventListener("click", async () => {
+        const raw = $("shs-url").value.trim(), id = raw ? sheetIdOf(raw) : "", bad = $("shs-error");
+        bad.classList.add("hidden");
+        if (raw && !id) { bad.textContent = "That doesn't look like a Google Sheet link."; bad.classList.remove("hidden"); return; }
+        try {
+            await commitOps([{ op: "merge", col: "settings", id: "app", data: { showsSheetId: id, updatedBy: myEmail(), updatedAt: nowIso() } }, makeLog("Shows Sheet changed", null, [], id ? "A different Google Sheet" : "Back to the script's own Sheet")]);
+            toast(id ? "Saved. The next month sent goes to that Sheet." : "Saved. Using the script's own Sheet.");
+        } catch (er) { toast(friendlyError(er), "err"); }
+    });
+}
+// v7.0: colours an Admin can change: the roster in the app, and the Shows Google Sheet. Saved only when Save colours is pressed.
+const APP_COLOUR_KEYS = [["A", "Free (available)", "#3fbf6f"], ["S", "Soft booked", "#f08a24"], ["C", "Confirmed", "#e5484d"]];
+const SHEET_COLOUR_KEYS = [["THT", "Theatre", "#e06666"], ["TERRACE", "Terrace", "#f6b26b"], ["LOFT", "Loft", "#93c47d"], ["GAL/STU", "Gallery / Studio", "#6d9eeb"], ["OTHER", "Other venues", "#b4a7d6"],
+    ["CONFIRMED", "Crew confirmed", "#00ffff"], ["SOFT", "Crew soft booked", "#ffff00"], ["TBC", "Show not confirmed (TBC)", "#ff9900"]];
+function coloursPanelHtml() {
+    const ac = (settings.app && settings.app.appColors) || {}, sc = (settings.app && settings.app.sheetColors) || {};
+    const pick = (grp, [k, label, dflt], cur) => `<label class="colour-pick"><input type="color" data-col-grp="${grp}" data-col-key="${esc(k)}" value="${/^#[0-9a-fA-F]{6}$/.test(cur[k] || "") ? cur[k] : dflt}"> <span>${esc(label)}</span></label>`;
+    return `<h2 class="section-title">Colours</h2>
+    <div class="panel form-stack" id="col-panel">
+        <p class="muted small">The roster colours in the app, and the colours in the Shows Google Sheet (next time a month is sent). Pick, then press Save colours.</p>
+        <h4 class="dm-h">App roster</h4><div class="cat-list">${APP_COLOUR_KEYS.map(x => pick("app", x, ac)).join("")}</div>
+        <h4 class="dm-h">Shows Google Sheet</h4><div class="cat-list">${SHEET_COLOUR_KEYS.map(x => pick("sheet", x, sc)).join("")}</div>
+        <div class="form-actions"><button type="button" class="btn" id="col-reset">Back to the standard colours</button><button type="button" class="btn btn-primary" id="col-save">Save colours</button></div>
+    </div>`;
+}
+function bindColoursPanel() {
+    const read = grp => { const o = {}; document.querySelectorAll(`#col-panel [data-col-grp="${grp}"]`).forEach(i => { o[i.dataset.colKey] = i.value.toLowerCase(); }); return o; };
+    const save = async (appColors, sheetColors, msg) => {
+        try {
+            await commitOps([{ op: "update", col: "settings", id: "app", data: { appColors, sheetColors, updatedBy: myEmail(), updatedAt: nowIso() } }, makeLog("Colours changed", null, [], "Roster and Shows Sheet colours")]);
+            toast(msg);
+        } catch (er) { toast(friendlyError(er), "err"); }
+    };
+    $("col-save").addEventListener("click", () => save(read("app"), read("sheet"), "Colours saved. The Sheet uses them the next time a month is sent."));
+    $("col-reset").addEventListener("click", () => save({}, {}, "Standard colours restored"));
 }
 function venuesPanelHtml() {
     const list = savedVenues();

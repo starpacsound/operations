@@ -34,7 +34,10 @@ const CFG = {
   OTHER_VENUE: { name: 'Other', color: '#b4a7d6', tint: '#d9d2e9' },
   MAINT_COLOR: { color: '#ffffff', tint: '#ffffff' },   // maintenance calls: no colour
   CONFIRMED_COLOR: '#00ffff',         // crew row: confirmed booking (cyan)
-  SOFT_COLOR: '#ffff00'               // crew row: soft booking (yellow)
+  SOFT_COLOR: '#ffff00',              // crew row: soft booking (yellow)
+  TBC_COLOR: '#ff9900',               // show title row while the show is not confirmed (TBC)
+  APP_START_MONTH: '2027-01',         // the app only writes month tabs from here; earlier tabs are never touched
+  PUSH_ENABLED: false                 // v7.0: true = also send a phone notification to a booked person (needs the one-time Firebase set-up in STEPS-v7.0)
 };
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -49,7 +52,7 @@ function doPost(e) {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     const me = verifyUser_(body.idToken);
     if (body.action !== 'sync') throw new Error('Unknown action');
-    const months = (Array.isArray(body.months) ? body.months : []).filter(function (m) { return /^\d{4}-\d{2}$/.test(m); }).slice(0, 6);
+    const months = (Array.isArray(body.months) ? body.months : []).filter(function (m) { return /^\d{4}-\d{2}$/.test(m) && m >= CFG.APP_START_MONTH; }).slice(0, 6);   // v7.0: earlier tabs (Oct-Dec 26 and older) are never touched
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
@@ -60,6 +63,8 @@ function doPost(e) {
     // Only bookers' changes are emailed (members changing their own days never are).
     const canBook = me.role === 'Admin' || !!(me.perm && me.perm.avail && me.perm.avail.book === true);
     const emails = canBook && Array.isArray(body.notices) && body.notices.length ? emailNotices_(body.notices.slice(0, 200), me) : null;
+    // v7.0: phone notification to the booked person (only when PUSH_ENABLED); never blocks the reply
+    if (CFG.PUSH_ENABLED && canBook && Array.isArray(body.notices) && body.notices.length) { try { pushNotices_(body.notices.slice(0, 200), me); } catch (e) { console.warn('Push not sent: ' + ((e && e.message) || e)); } }
     // emails: { sent, unsent, unsentNames } when booking emails were due, so the booker hears about any not sent.
     // Older apps ignore it.
     return json_(emails ? { ok: true, months: months, emails: emails } : { ok: true, months: months });
@@ -138,6 +143,12 @@ function cell_(v) {
   return /^[=+\-@]/.test(v) && v !== '-' ? "'" + v : v;
 }
 
+// a lighter version of a colour, for the spacer rows under a show
+function lighten_(hex) {
+  const n = parseInt(hex.slice(1), 16), mix = function (c) { return Math.round(c + (255 - c) * 0.7); };
+  return '#' + [mix((n >> 16) & 255), mix((n >> 8) & 255), mix(n & 255)].map(function (c) { return ('0' + c.toString(16)).slice(-2); }).join('');
+}
+
 const hm_ = t => !t ? '' : t === '23:59' ? '0000' : String(t).replace(':', '');   // 24-hour like the team's sheet; midnight = 0000
 
 // ------------------------------------------------------------------ 3rd Sheet: compiled shows (one-way)
@@ -146,12 +157,20 @@ const hm_ = t => !t ? '' : t === '23:59' ? '0000' : String(t).replace(':', ''); 
 // week blocks (Sunday-Saturday), names + IDs on the left, each show as a venue-coloured block
 // (name / time / manpower) with the booked crew underneath, maintenance calls at the bottom.
 function writeShowsSheet_(m, mergedByUid, users, docs) {
-  const book = CFG.SHOWS_SHEET_ID ? SpreadsheetApp.openById(CFG.SHOWS_SHEET_ID) : SpreadsheetApp.getActiveSpreadsheet();
+  // v7.0: an Admin chooses the Sheet in the app's Settings (settings/app.showsSheetId); else CFG.SHOWS_SHEET_ID; else the Sheet this script is bound to.
+  const appSet = fsGet_('settings/app') || {};
+  const pickedId = /^[A-Za-z0-9_-]{20,100}$/.test(appSet.showsSheetId || '') ? appSet.showsSheetId : '';
+  const book = pickedId || CFG.SHOWS_SHEET_ID ? SpreadsheetApp.openById(pickedId || CFG.SHOWS_SHEET_ID) : SpreadsheetApp.getActiveSpreadsheet();
   const y = +m.slice(0, 4), mo = +m.slice(5, 7) - 1, n = daysIn_(m);
   const tab = MONTHS[mo] + ' ' + String(y).slice(2);              // e.g. "Oct 26"
   let sh = book.getSheetByName(tab);
   if (!sh) sh = book.insertSheet(tab);
   const jobs = queryCol_('jobs', 'month', m);
+  // v7.0: colours and hidden months come from the app's Settings (settings/app: sheetColors, publishedMonths); 1 read.
+  const sc = appSet.sheetColors || {};
+  const hexOf = (k, dflt) => /^#[0-9a-fA-F]{6}$/.test(sc[k] || '') ? sc[k] : dflt;
+  const COL_CONFIRMED = hexOf('CONFIRMED', CFG.CONFIRMED_COLOR), COL_SOFT = hexOf('SOFT', CFG.SOFT_COLOR), COL_TBC = hexOf('TBC', CFG.TBC_COLOR);
+  const hiddenMonth = m >= CFG.APP_START_MONTH && (appSet.publishedMonths || []).indexOf(m) < 0;   // hidden until an Admin presses Publish in the app
   const COLS = 9;                                                   // A name, B ID, C..I Sun..Sat
   const dd = d => (d < 10 ? '0' : '') + d;
   const stateOf = (uid, d) => ((mergedByUid[uid] || '')[d - 1]) || '-';
@@ -162,27 +181,36 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
     const hit = CFG.VENUES.filter(function (x) { return x.name.toLowerCase() === v || x.match.some(function (k) { return v.indexOf(k) >= 0; }); })[0];
     return hit ? hit.name : 'OTHER';
   };
-  const venueCfg = k => k === 'MAINT' ? CFG.MAINT_COLOR : k === 'OTHER' ? CFG.OTHER_VENUE : CFG.VENUES.filter(function (x) { return x.name === k; })[0];
+  const baseVenueCfg = k => k === 'MAINT' ? CFG.MAINT_COLOR : k === 'OTHER' ? CFG.OTHER_VENUE : CFG.VENUES.filter(function (x) { return x.name === k; })[0];
+  // the app's Settings can override a venue group's colour (the tint, used for spacer rows, is lightened from it)
+  const venueCfg = k => { const b = baseVenueCfg(k), c = sc[k]; return /^#[0-9a-fA-F]{6}$/.test(c || '') ? { color: c, tint: lighten_(c) } : b; };
+  const shortVenue = v => String(v || '').replace(/\bStudio\b\s*/gi, 'STU ').replace(/\bGallery\b\s*/gi, 'GAL ').replace(/\s+/g, ' ').trim();   // "Studio 1-3, 4" -> "STU 1-3, 4"
+  // v7.0: each show keeps its own Soft / Confirmed per person (crew entry st); older entries follow the day
+  const effOf = (c, day) => { const d = stateOf(c.uid, day); return d === 'S' || d === 'C' ? (c.st === 'S' || c.st === 'C' ? c.st : d) : d; };
+  const callTimes = c => (c.ct || []).map(function (w) { return '(' + (w.label ? w.label + '/' : '') + hhmm(w.from) + '-' + hhmm(w.to) + ')'; }).join(' ');
   const bands = CFG.VENUES.map(function (x) { return x.name; }).concat(['OTHER', 'MAINT']);
   const hhmm = t => t === '23:59' ? '0000' : String(t || '').replace(':', '');   // midnight shown as 0000 like the team's sheet
 
   // Each job -> a list of [text, background, fontColour, bold] lines.
   function block(j) {
     const day = +j.date.slice(8, 10);
-    const crew = (j.crew || []).filter(function (c) { return ['S', 'C'].indexOf(stateOf(c.uid, day)) >= 0; });
+    const crew = (j.crew || []).filter(function (c) { return ['S', 'C'].indexOf(effOf(c, day)) >= 0; });
+    const confirmed = crew.length > 0 && crew.every(function (c) { return effOf(c, day) === 'C'; });
     const vc = venueCfg(venueOf(j));
     const lines = [];
     if (j.kind === 'maint') {
       lines.push([j.title || 'Maintenance', vc.color, '#000000', true]);
       if (j.start) lines.push([hhmm(j.start) + ' - ' + hhmm(j.end), vc.color, '#000000', false]);
     } else {
-      lines.push([j.title, vc.color, '#000000', true]);
+      const numbered = venueOf(j) === 'GAL/STU' && j.venue ? ' (' + shortVenue(j.venue) + ')' : '';
+      lines.push([j.title + numbered + (confirmed ? '' : ' TBC'), confirmed ? vc.color : COL_TBC, '#000000', true]);
       lines.push([hhmm(j.start) + ' - ' + hhmm(j.end) + (+j.breakH > 0 ? ' (' + (+j.breakH) + 'H)' : (j.notes && /^\(?\d+(\.\d+)?h\)?$/i.test(j.notes) ? ' (' + j.notes.replace(/[()]/g, '').toUpperCase() + ')' : '')), vc.color, '#000000', false]);
       if ((j.manpower || []).length) lines.push([j.manpower.map(function (x) { return x.qty + x.role; }).join(', '), vc.color, '#000000', false]);
+      if (j.sheetNote) lines.push([(String(j.sheetNote).charAt(0) === '*' ? '' : '*') + j.sheetNote, vc.color, '#000000', false]);
     }
     // "Name ROLE" - cyan when confirmed, yellow when soft booked.
     crew.forEach(function (c) {
-      lines.push([(c.name || nameOf(c.uid)) + (c.role ? ' ' + c.role : ''), stateOf(c.uid, day) === 'C' ? CFG.CONFIRMED_COLOR : CFG.SOFT_COLOR, '#000000', false]);
+      lines.push([[(c.name || nameOf(c.uid)) + (c.role ? ' ' + c.role : ''), c.intern ? '(Intern)' : '', callTimes(c), c.gear || ''].filter(Boolean).join(' '), effOf(c, day) === 'C' ? COL_CONFIRMED : COL_SOFT, '#000000', false]);
     });
     lines.push(['', vc.tint, '#000000', false]);                   // spacer
     return { band: venueOf(j), lines: lines };
@@ -221,7 +249,7 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
         const d = +j.date.slice(8, 10);
         if (days.indexOf(d) < 0 || !inMonth(d)) return;
         (j.crew || []).forEach(function (c) {
-          if (stateOf(c.uid, d) === 'C' && !(c.uid in firstShow)) firstShow[c.uid] = Object.keys(firstShow).length;
+          if (effOf(c, d) === 'C' && !(c.uid in firstShow)) firstShow[c.uid] = Object.keys(firstShow).length;
         });
       });
     const idOf = uid => casualOf_(users[uid], docs[uid]);
@@ -273,9 +301,53 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
   sh.setColumnWidth(1, 110); sh.setColumnWidth(2, 75); sh.setColumnWidths(3, 7, 150);
   sh.setFrozenRows(3);
   rg.setBorder(true, true, true, true, true, false, '#bbbbbb', SpreadsheetApp.BorderStyle.SOLID);
+  // v7.0: a month that is not published yet stays hidden in the Sheet too (never the only visible tab)
+  try { if (hiddenMonth) { if (book.getSheets().filter(function (x) { return !x.isSheetHidden(); }).length > 1) sh.hideSheet(); } else if (sh.isSheetHidden()) sh.showSheet(); } catch (e) { /* leave as it is */ }
   sh.getRange(1, 1).setNote('Generated by Showbase from the app - edits here are overwritten. Updated ' + new Date().toLocaleString());
 }
 
+
+// ------------------------------------------------------------------ phone notifications (v7.0, Firebase Cloud Messaging, free)
+// Each person opts in once on their phone (the app saves a notification address in prefs/{uid}, 1 write). When a booker changes someone's
+// booking the notice is checked against the saved state like the email is, and ONLY that person gets a short message (about 1 read each).
+// Repeated notices are skipped for 6 hours (script cache) like emails. Nothing is ever written back to the app.
+function pushNotices_(notices, booker) {
+  const byUid = {}, docs = {};
+  let cache = null;
+  try { cache = CacheService.getScriptCache(); } catch (e) { /* no cache: duplicates possible */ }
+  notices.forEach(function (x) {
+    if (!x || !/^[A-Za-z0-9_-]{1,128}$/.test(String(x.uid)) || !/^\d{4}-\d{2}$/.test(String(x.month)) || !(x.day >= 1 && x.day <= 31)) return;
+    if (x.uid === booker.uid) return;
+    const key = x.uid + '_' + x.month;
+    if (!(key in docs)) docs[key] = fsGet_('avail/' + key);
+    const now = docStates_(docs[key], daysIn_(x.month))[x.day - 1];
+    if (now !== (x.now === 'S' || x.now === 'C' ? x.now : '-') && !(x.now === '-' && now === 'A')) return;
+    (byUid[x.uid] = byUid[x.uid] || []).push({ month: x.month, day: +x.day, now: now, t: typeof x.t === 'number' ? Math.floor(x.t) : (docs[key] && docs[key].updatedAt) || '' });
+  });
+  const out = { sent: 0, noPhone: 0, failed: 0 };
+  Object.keys(byUid).forEach(function (uid) {
+    const prefs = fsGet_('prefs/' + uid);
+    if (!prefs || !prefs.pushToken) { out.noPhone++; return; }
+    const mark = 'pk_' + uid + '|' + byUid[uid].map(function (x) { return [x.month, x.day, x.now, x.t].join(':'); }).join(',');
+    const markKey = mark.length > 240 ? mark.slice(0, 240) : mark;
+    try { if (cache && cache.get(markKey)) return; } catch (e) { /* ignore */ }
+    const m = byUid[uid][0].month, date = m + '-' + ('0' + byUid[uid][0].day).slice(-2);
+    const when = Utilities.formatDate(new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, byUid[uid][0].day), Session.getScriptTimeZone(), 'EEE d MMM');
+    const what = byUid[uid][0].now === 'S' ? 'Soft booked' : byUid[uid][0].now === 'C' ? 'Confirmed' : 'Booking cancelled';
+    const jobs = byUid[uid][0].now === '-' ? [] : queryCol_('jobs', 'month', m).filter(function (j) { return j.date === date && (j.crewUids || []).indexOf(uid) >= 0; });
+    const body = what + ': ' + when + (jobs.length ? ' - ' + jobs.map(function (j) { return j.title; }).join(' + ') : '') + (byUid[uid].length > 1 ? ' (+' + (byUid[uid].length - 1) + ' more)' : '');
+    try {
+      const r = UrlFetchApp.fetch('https://fcm.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID + '/messages:send', {
+        method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+        headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+        payload: JSON.stringify({ message: { token: prefs.pushToken, data: { title: 'Your bookings were updated', body: body.slice(0, 160), url: CFG.APP_URL ? CFG.APP_URL + '#availability' : '' }, webpush: { headers: { Urgency: 'high', TTL: '3600' } } } })
+      });
+      if (r.getResponseCode() >= 200 && r.getResponseCode() < 300) { out.sent++; try { if (cache) cache.put(markKey, '1', 21600); } catch (e) { /* ignore */ } }
+      else { out.failed++; console.warn('Push refused (' + r.getResponseCode() + '): ' + r.getContentText().slice(0, 200)); }
+    } catch (e) { out.failed++; console.warn('Push failed: ' + ((e && e.message) || e)); }
+  });
+  return out;
+}
 
 // ------------------------------------------------------------------ email (only when switched on in the app)
 // notices come from the booker's app; each is checked against the person's saved availability first.

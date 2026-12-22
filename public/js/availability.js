@@ -31,6 +31,8 @@ const dayDate = (m, day) => new Date(`${m}-${day}T00:00:00`);
 const fmtDay = (m, day) => dayDate(m, day).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
 const isPastDay = (m, day) => `${m}-${day}` < today();
 const dayState = (doc, day) => !doc ? "" : (doc.conf || []).includes(day) ? "C" : (doc.soft || []).includes(day) ? "S" : (doc.avail || []).includes(day) ? "A" : "";
+// v7.0: in a month not yet published a member's own calendar shows a booked day as plain "available".
+const memberDayState = (doc, day, m) => { const s = dayState(doc, day); return (s === "S" || s === "C") && memberBlind(m) ? ((doc.avail || []).includes(day) ? "A" : "") : s; };
 const myAvailDoc = m => availMine.find(d => d.month === m);
 // Availability time window for a day ("" = all day)
 const dayTimes = (doc, day) => (doc && doc.times && doc.times[day]) || "";
@@ -177,6 +179,7 @@ function myBookings(fromToday) {
     const t = today();
     const out = [];
     availMine.forEach(d => {
+        if (memberBlind(d.month)) return;
         [...(d.soft || []), ...(d.conf || [])].forEach(day => {
             const date = `${d.month}-${day}`;
             if (!fromToday || date >= t) out.push({ month: d.month, day, date, state: dayState(d, day) });
@@ -230,7 +233,7 @@ function mineHtml() {
     const cells = [];
     for (let i = 0; i < first; i++) cells.push(`<div class="av-cell blank"></div>`);
     for (let i = 1; i <= n; i++) {
-        const day = dd(i), st = dayState(doc, day), past = isPastDay(m, day);
+        const day = dd(i), st = memberDayState(doc, day, m), past = isPastDay(m, day);
         const wd = (doc && (doc.withdrawn || []).includes(day) && !st);
         const sun = dayDate(m, day).getDay() === 0;
         const jt = ["S", "C"].includes(st) ? myJobsOn(`${m}-${day}`).map(j => j.title).join(" + ") : "";
@@ -349,10 +352,28 @@ function teamHtml() {
         <tbody>${body || `<tr><td colspan="${n + 1 + roleCols.length}" class="empty-cell">${availGrid.length ? "Nobody matches the filters." : "No availability for this month yet."}</td></tr>`}</tbody>
         <tfoot><tr><th class="av-person"><span class="u-sub"><b>free</b> / booked</span></th>${roleCols.map(role => `<td class="av-count">${rows.filter(r => r.roles.includes(role)).length || ""}</td>`).join("")}${counts}</tr></tfoot></table>
     </div></div>
+    ${publishBarHtml(m)}
     ${remindPanelHtml()}
     <p class="muted small">Colours show each person\'s state (free, soft-booked, confirmed); <b>!</b> = withdrew from a soft booking. Role ticks (${roleCols.map(esc).join(" / ")}) are only seen by Admins / Co-Admins${canBook() ? "; click one to tick or untick it" : ""}. ${canBook() ? "Click a day cell to book someone onto a show or maintenance call. " : ""}${Roster.enabled() ? "Bookings also update the Shows Google Sheet." : store.mode === "cloud" ? "Shows Google Sheet not connected (set showsWebAppUrl in config.js)." : "Demo: the Shows Google Sheet isn't connected."}</p>`;
 }
 
+// v7.0: Publish / Hide a month (Admins). Months before Jan 2027 are always visible.
+function publishBarHtml(m) {
+    if (m < PUBLISH_FROM) return "";
+    const pub = monthPublished(m);
+    return `<div class="av-banner ${pub ? "" : "warn"}">${pub ? `✅ <b>${esc(monthTitle(m))} is published.</b> Members can see their shows and bookings.` : `🙈 <b>${esc(monthTitle(m))} is hidden.</b> Members see no shows or bookings in it until you publish.`}
+        ${isAdmin() ? `<button type="button" class="btn btn-sm ${pub ? "" : "btn-primary"}" data-av-publish="${esc(m)}" data-av-to="${pub ? "hide" : "publish"}">${pub ? "Hide again" : "Publish"}</button>` : `<span class="muted small">An Admin publishes it.</span>`}</div>`;
+}
+async function setMonthPublished(m, on) {
+    const cur = (settings.app && settings.app.publishedMonths) || [];
+    const next = on ? uniq([...cur, m]).sort() : cur.filter(x => x !== m);
+    try {
+        await commitOps([{ op: "merge", col: "settings", id: "app", data: { publishedMonths: next, updatedBy: myEmail(), updatedAt: nowIso() } },
+            makeLog(on ? "Month published" : "Month hidden", { label: monthTitle(m) }, [], on ? "Members can now see it" : "Members no longer see it")]);
+        Roster.push(m);        // the Shows Sheet tab is shown or hidden to match
+        toast(on ? `${monthTitle(m)} published` : `${monthTitle(m)} hidden from members`);
+    } catch (er) { toast(friendlyError(er), "err"); }
+}
 function availSettingsHtml() {
     const on = !!(settings.availability && settings.availability.emailOnBooking);
     return `<div class="panel av-settings">
@@ -493,6 +514,7 @@ function openHoursPicker({ title, sub, cur, allowNot, confirmText, onSave }) {
 async function toggleMyDay(day) {
     const m = availMonth, doc = myAvailDoc(m), st = dayState(doc, day);
     if (isPastDay(m, day) || !myMonthReady()) return;
+    if (memberBlind(m) && ["S", "C"].includes(st)) return toast(`${fmtDay(m, day)} can't be changed right now. Ask an Admin or Co-Admin.`, "err");
     if (st === "C") return toast(`${fmtDay(m, day)} is a confirmed booking - ask an Admin or Co-Admin to change it.`, "err");
     const next = { avail: [...((doc && doc.avail) || [])], soft: [...((doc && doc.soft) || [])], withdrawn: [...((doc && doc.withdrawn) || [])], times: { ...((doc && doc.times) || {}) } };
     if (st === "S") {
@@ -502,7 +524,9 @@ async function toggleMyDay(day) {
         next.soft = next.soft.filter(x => x !== day);
         next.withdrawn = uniq([...next.withdrawn, day]).sort();
         delete next.times[day];
-        return saveMine(m, next, [makeLog("Soft booking withdrawn", { label: `${myName()} · ${fmtDay(m, day)}` }, [], "Member withdrew from a soft booking")], doc || null);
+        // v7.0: one short note for the people who may see softbook changes (their Today page)
+        const note = { op: "set", col: "alerts", id: store.newId("alerts"), data: { uid: authUser.uid, name: myName(), month: m, day, titles: myJobsOn(`${m}-${day}`).map(j => j.title).join(" + ").slice(0, 200), at: nowIso() } };
+        return saveMine(m, next, [makeLog("Soft booking withdrawn", { label: `${myName()} · ${fmtDay(m, day)}` }, [], "Member withdrew from a soft booking"), note], doc || null);
     }
     openHoursPicker({
         title: fmtDay(m, day), cur: st === "A" ? dayTimes(doc, day) : null, allowNot: st === "A",
@@ -562,6 +586,23 @@ function pendingAsks() {
         return { month: m, last: mine[0] || null, count: mine.length };
     });
 }
+// v7.0: new bookings are announced once when the person opens the app: a bar with an X. It remembers on this device which bookings were already
+// announced (nothing is read or written for it), and it never comes back for the same bookings.
+let bookingBannerShown = false;
+function maybeBookingBanner() {
+    if (bookingBannerShown || !profile || !can("avail", "edit")) return;
+    const fresh = unseenBookings();
+    if (!fresh.length) return;
+    bookingBannerShown = true;
+    const el = document.createElement("div");
+    el.id = "booking-bar"; el.className = "idle-warn"; el.setAttribute("role", "status");
+    el.style.cssText = "bottom:auto;top:1.2rem;border-color:var(--accent)";
+    const first = fresh.slice(0, 3).map(b => `${fmtDay(b.month, b.day)}${myJobsOn(b.date).length ? " · " + myJobsOn(b.date).map(j => j.title).join(" + ") : ""} (${AV_STATE[b.state]})`).join("; ");
+    el.innerHTML = `<span>🔔 <b>New booking${fresh.length > 1 ? "s" : ""}:</b> ${esc(first)}${fresh.length > 3 ? ` and ${fresh.length - 3} more` : ""}</span><button type="button" class="toast-x" id="booking-bar-x" aria-label="Close">✕</button>`;
+    document.body.appendChild(el);
+    $("booking-bar-x").addEventListener("click", () => { markBookingsSeen(); el.remove(); renderNavBadgesSafe(); });
+}
+const renderNavBadgesSafe = () => { try { renderNavBadges(); } catch (e) { /* not ready */ } };
 let askToastShown = false;
 function maybeAskToast() {
     if (askToastShown || !profile) return;
@@ -637,6 +678,8 @@ async function setNoAvail(m, on) {
         if (mv) { const k = +mv.dataset.avMonth; availMonth = k ? addMonths(availMonth, k) : thisMonth(); availDay = ""; return renderAvailability(); }
         const day = t.closest("[data-av-day]");
         if (day && can("avail", "edit")) return toggleMyDay(day.dataset.avDay);
+        const pb = t.closest("[data-av-publish]");
+        if (pb) return setMonthPublished(pb.dataset.avPublish, pb.dataset.avTo === "publish");
         const go = t.closest("[data-av-goto]");
         if (go) { availMonth = go.dataset.avGoto; availTab = "mine"; return renderAvailability(); }
         const none = t.closest("[data-av-none]");
