@@ -559,12 +559,14 @@ const Bundles = (() => {
                 } catch (e) { /* ignore */ }
             },
             // Everything kept on this device (sign-out on a shared one, v7.3).
-            async clear() {
-                mem.clear();
+            // keep(key): which records stay. The app hands over the stock copy: gear only, nothing about people, and big to download again.
+            async clear(keep) {
+                [...mem.keys()].forEach(k => { if (!(keep && keep(k))) mem.delete(k); });
                 if (!persist) return;
                 try {
                     const db = await open();
-                    await new Promise((res, rej) => { const tx = db.transaction(OS, "readwrite"); tx.objectStore(OS).clear(); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+                    await new Promise((res, rej) => { const tx = db.transaction(OS, "readwrite"), box = tx.objectStore(OS); tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+                        if (!keep) box.clear(); else { const q = box.getAllKeys(); q.onsuccess = () => q.result.forEach(k => { if (!keep(k)) box.delete(k); }); } });
                 } catch (e) { /* storage blocked: nothing was kept */ }
             }
         };
@@ -926,7 +928,7 @@ const Bundles = (() => {
         timing,
         clock, watchKept, chgOf, withChg, KEPT_COLS, setStamp(on) { stampOn = !!on; }, stamping: () => stampOn,
         // Takes everything kept in this browser away (stock, people, lists). The next sign-in downloads it again.
-        async wipe(persist) { if (!cache) cache = makeCache(persist); await cache.clear(); },
+        async wipe(persist, keepStock) { if (!cache) cache = makeCache(persist); await cache.clear(keepStock ? k => String(k).startsWith("inv:") : null); },
         resetCache() { cache = null; }
     };
 })();

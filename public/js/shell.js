@@ -171,15 +171,17 @@ async function handleForgot(e) {
 // v6.6: a booking saved a moment ago may still be waiting to go to the Shows Sheet (with its email). It is sent before
 // signing out, waiting at most 2.5 s for the answer. What is still on its way then finishes by itself, and what could
 // not be sent stays in this person's copy on the device for their next sign-in here (Roster in availability.js).
-// v7.3 (S9): what stays on a device after someone signs out. On a shared computer nothing: the stock and people copies, older loans and
+// v7.3 (S9): what stays on a device after someone signs out. On a shared computer only the stock copy: the people copies, older loans and
 // shows, guide PDFs, what was typed in the search boxes, and phone alerts. On their own phone (ticked on the sign-in screen) the copies
 // stay, so the next opening is quick. The same clean-up runs for Sign out, the automatic sign-out and a sign-out in another tab.
 const OWN_KEY = "sb_own_device", LAST_KEY = "sb_last_uid";
 const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
 const lsSet = (k, v) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) { /* storage blocked */ } };
 const ownDevice = () => lsGet(OWN_KEY) === "1";
-async function wipeDevice() {
-    await Promise.all([gdWipe(), Bundles.wipe(!!store && store.mode === "cloud")].map(p => Promise.resolve(p).catch(() => {})));
+// The stock copy (gear only) stays for the same person's next sign-in, or every automatic sign-out would cost a full download of the
+// stock. It goes when someone else signs in here.
+async function wipeDevice(keepStock) {
+    await Promise.all([gdWipe(), Bundles.wipe(!!store && store.mode === "cloud", keepStock)].map(p => Promise.resolve(p).catch(() => {})));
 }
 // Before the sign-out itself: alerts for this person stop coming to this phone (1 write, only if they were on).
 async function leaveDevice() {
@@ -1352,9 +1354,9 @@ function boot() {
         teardown();
         authUser = user;
         // Nobody signed in, or someone else than last time: what the last person's app kept here goes, unless it is their own phone.
-        if (!user ? !ownDevice() && lsGet(LAST_KEY) : lsGet(LAST_KEY) && lsGet(LAST_KEY) !== user.uid) await wipeDevice();
+        if (!user ? !ownDevice() && lsGet(LAST_KEY) : lsGet(LAST_KEY) && lsGet(LAST_KEY) !== user.uid) await wipeDevice(!user);
         if (user) dayStore.keepOnly(user.uid);
-        if (user) lsSet(LAST_KEY, user.uid); else if (!ownDevice()) lsSet(LAST_KEY, null);
+        if (user) lsSet(LAST_KEY, user.uid);        // stays after a sign-out, so the next person is known to be someone else
         if (authUser !== user) return;
         if (!user) { currentView = "today"; history.replaceState(null, "", location.pathname + location.search); showScreen("login"); return; }
         showScreen("loading");

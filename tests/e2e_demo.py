@@ -748,9 +748,13 @@ with sync_playwright() as p:
     page.click(".nav-item[data-view=catalogue]"); page.wait_for_timeout(300)
     check("bundles: restricted person only gets their categories' bundles",
           ev(page, "Array.from(new Set(inventory.map(a => a.category))).sort()") == ["Wired Mics", "Wireless Mics"])
-    # v7.3 (S9): a shared computer keeps nothing after sign-out; a device marked as one's own keeps the copy
-    s0 = stats(); logout(page); crew_login(); s1 = stats()
-    check("bundles: on a shared computer the stock copy is gone after sign-out", s1["bundleDownloads"] > s0["bundleDownloads"])
+    # v7.3.3: a shared computer keeps only the stock copy after sign-out (a full download at every automatic sign-out cost too many reads)
+    ev(page, "Bundles.cachedList(store, 'old:private', async () => [{ id: 1 }]).then(() => true)")
+    s0 = stats(); logout(page); page.wait_for_timeout(200); crew_login(); s1 = stats()
+    check("bundles: the same person signing in again downloads no stock, also on a shared computer", s1["bundleDownloads"] == s0["bundleDownloads"] and s1["fromCache"] > s0["fromCache"])
+    check("...and the other saved lists are gone after sign-out", ev(page, "Bundles.cachedList(store, 'old:private', async () => [{ id: 2 }]).then(r => r.rows[0].id)") == 2)
+    s0 = stats(); logout(page); login(page, "admin@showbase.com"); page.wait_for_timeout(200); logout(page); page.wait_for_timeout(200); crew_login(); s1 = stats()
+    check("...and the stock copy is gone once someone else has signed in", s1["bundleDownloads"] - s0["bundleDownloads"] > 1)
     logout(page); check("sign-in screen: the own-device tick is there and off", page.is_visible("#auth-own") and not page.is_checked("#auth-own")); page.check("#auth-own"); crew_login()
     s0 = stats(); logout(page); crew_login(); s1 = stats()
     check("bundles: signing in again uses this browser's copy (no downloads, 1 read)",
