@@ -1375,8 +1375,9 @@ with sync_playwright() as p:
     ev(page, "document.getElementById('spacer57b').remove(); setScrollY(0)")
     ev(page, "(() => { const a = inventory.find(x => !isGeneral(x)); a.serialNo = 'SDQ2QN6DWMXYZ123456789'; a.assetNo = 'AUD-2024-9-LONGASSETNUMBER'; openDrawers.add(groupKeyOf(a)); renderCatalogue(); })()"); page.wait_for_timeout(300)
     cut = ev(page, "[...document.querySelectorAll('#inventory-container .asset-table .cell-input[readonly]')].filter(i => i.scrollWidth > i.clientWidth + 2).length")
-    sideways = ev(page, "[...document.querySelectorAll('#inventory-container .table-scroll')].some(t => t.scrollWidth > t.clientWidth + 2)")
-    check("v5.7 phone: asset / serial numbers aren't cut off, the table scrolls sideways", cut == 0 and sideways)
+    over = ev(page, "[...document.querySelectorAll('#inventory-container .asset-table.as-cards .cell-input[readonly]')].filter(i => i.offsetParent && i.getBoundingClientRect().right > i.closest('td').getBoundingClientRect().right + 1).length")
+    cards = ev(page, "document.querySelectorAll('#inventory-container .asset-table.as-cards').length")
+    check("v5.7 phone: asset / serial numbers aren't cut off and don't run over each other on a card", cut == 0 and over == 0 and cards > 0)
     page.set_viewport_size({"width": 1440, "height": 950})
 
     # v5.10: a fault report marks the asset Faulty at once; reject puts the old condition back; confirm keeps it

@@ -43,7 +43,8 @@ function cardTables() {
                 if (!title) { title = true; c.classList.add("c-title"); return; }
                 if (!status && c.querySelector(".cond-select, .pill, .st, .chip")) { status = true; c.classList.add("c-status"); return; }
                 if (heads[i]) c.dataset.l = heads[i];
-                if (text.length > 34) c.classList.add("c-wide");
+                // a long asset number or serial gets the whole width of the card, so it can't run over the value beside it
+                if (text.length > 34 || (f && f.length === 1 && f[0].matches("input.cell-input") && f[0].value.length > 12)) c.classList.add("c-wide");
             });
         }));
     });
