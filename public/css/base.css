@@ -44,7 +44,7 @@
     /* type */
     --font: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    --fs-xs: .74rem;
+    --fs-xs: max(11px, .74rem);
     --fs-sm: .82rem;
     --fs: .875rem;
     --fs-md: .95rem;
@@ -188,7 +188,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
     display: grid; place-items: center; background: var(--accent); color: var(--on-accent);
     font: 700 .82rem var(--font); letter-spacing: .02em;
 }
-.brand-mark.sm { width: 28px; height: 28px; border-radius: 7px; font-size: .7rem; }
+.brand-mark.sm { width: 28px; height: 28px; border-radius: 7px; font-size: max(11px, .7rem); }
 .brand-mark.lg { width: 54px; height: 54px; border-radius: 13px; font-size: 1.1rem; }
 .brand-mark.has-logo { background: var(--surface-2); }
 .brand-mark img { width: 100%; height: 100%; object-fit: contain; }
@@ -205,7 +205,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 .brand-sub { font-size: var(--fs-xs); color: var(--muted); }
 .nav { flex: 1; overflow-y: auto; padding: .6rem .6rem 1rem; }
 .nav-group { margin-top: .7rem; }
-.nav-heading { font-size: .66rem; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--faint); padding: .35rem .65rem; }
+.nav-heading { font-size: max(11px, .66rem); font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--faint); padding: .35rem .65rem; }
 .nav-item {
     display: flex; align-items: center; gap: .6rem; padding: .48rem .65rem; border-radius: 7px;
     color: var(--text-2); text-decoration: none; font-size: var(--fs); font-weight: 500;
@@ -214,15 +214,15 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 .nav-item:hover { background: var(--surface); color: var(--text); }
 .nav-item.active { background: var(--surface-2); color: var(--text); box-shadow: inset 3px 0 0 var(--accent); }
 .nav-item.active .ni { color: var(--accent); }
-.nav-badge { margin-left: auto; background: var(--bad); color: #fff; border-radius: 999px; font-size: .66rem; font-weight: 700; padding: .05rem .45rem; min-width: 1.3rem; text-align: center; }
+.nav-badge { margin-left: auto; background: var(--bad); color: #fff; border-radius: 999px; font-size: max(11px, .66rem); font-weight: 700; padding: .05rem .45rem; min-width: 1.3rem; text-align: center; }
 .nav-badge.info { background: var(--accent); color: var(--on-accent); }
-.soon { margin-left: auto; font-size: .62rem; color: var(--faint); border: 1px solid var(--border-soft); border-radius: 999px; padding: 0 .4rem; }
+.soon { margin-left: auto; font-size: max(11px, .62rem); color: var(--faint); border: 1px solid var(--border-soft); border-radius: 999px; padding: 0 .4rem; }
 .sidebar-foot { padding: .85rem 1rem 1rem; border-top: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: .5rem; }
 .badge-row { display: flex; flex-wrap: wrap; gap: .35rem; }
 .user-tag { font-size: var(--fs-xs); color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
 .user-tag b { color: var(--text); font-weight: 600; }
 
-.status-dot { display: inline-flex; align-items: center; gap: .35rem; font-size: .68rem; font-weight: 600; padding: .15rem .55rem; border-radius: 999px; border: 1px solid; }
+.status-dot { display: inline-flex; align-items: center; gap: .35rem; font-size: max(11px, .68rem); font-weight: 600; padding: .15rem .55rem; border-radius: 999px; border: 1px solid; }
 .status-dot::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .status-dot.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 64%, var(--surface)); }
 .status-dot.ok::before { animation: pulse 1.8s infinite; }
@@ -264,7 +264,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 .table-scroll { overflow-x: auto; }
 .data-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
 .data-table th {
-    background: var(--surface-2); color: var(--muted); font-size: .68rem; font-weight: 600; text-transform: uppercase;
+    background: var(--surface-2); color: var(--muted); font-size: max(11px, .68rem); font-weight: 600; text-transform: uppercase;
     letter-spacing: .06em; text-align: left; padding: .6rem .85rem; border-bottom: 1px solid var(--border-soft); white-space: nowrap;
 }
 .data-table td { padding: .7rem .85rem; border-bottom: 1px solid var(--border-soft); vertical-align: top; color: var(--text-2); }

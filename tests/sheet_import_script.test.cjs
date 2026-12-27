@@ -42,20 +42,28 @@ const users = { tAdmin: { uid: "a", role: "Admin" }, tCoOk: { uid: "c1", role: "
   // v6.3: people whose ticks are only half right (the script must check the role and each tick, not just that ticks exist)
   tMemTicked: { uid: "m2", role: "Member", perm: { catalogue: { import: true, addDetailed: true, addGeneral: true } } },
   tCoNoAdd: { uid: "c3", role: "Co-Admin", perm: { catalogue: { import: true, addDetailed: false } } },
-  tCoNoImp: { uid: "c4", role: "Co-Admin", perm: { catalogue: { import: false, addDetailed: true } } } };
+  tCoNoImp: { uid: "c4", role: "Co-Admin", perm: { catalogue: { import: false, addDetailed: true } } },
+  // v7.3
+  tCoNoSheet: { uid: "c5", role: "Co-Admin", perm: { catalogue: { import: true, addDetailed: true, importSheet: false } } },
+  tCoEnded: { uid: "c6", role: "Co-Admin", until: "2026-01-01", perm: { catalogue: { import: true, addDetailed: true } } } };
 const enc = v => typeof v === "boolean" ? { booleanValue: v } : typeof v === "object" ? { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)])) } } : { stringValue: String(v) };
-let lookups = 0;
+let lookups = 0, stopAtFlush = false;
+const cache = {}, props = {};
+const saved = { sheetImportDetailed: "https://docs.google.com/spreadsheets/d/" + "A".repeat(30) + "/edit", sheetImportGeneral: "https://docs.google.com/spreadsheets/d/" + "A".repeat(30) + "/edit" };
 const resp = (code, body) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
 const ctx = {
-  console, JSON, Math, Date, Object, Array, Number, String, Error, Buffer, RegExp,
+  console: { ...console, error: () => {} }, JSON, Math, Date, Object, Array, Number, String, Error, Buffer, RegExp,
   UrlFetchApp: { fetch(url, opt) {
     if (url.includes("accounts:lookup")) { lookups++; const t = JSON.parse(opt.payload).idToken; return users[t] ? resp(200, { users: [{ localId: users[t].uid, emailVerified: true }] }) : resp(403, { error: { message: "Requests from referer <empty> are blocked." } }); }
+    if (url.includes("/settings/app")) return resp(200, { fields: Object.fromEntries(Object.entries(saved).map(([k, v]) => [k, enc(v)])) });
     const uid = url.split("/users/")[1]; const u = Object.values(users).find(x => x.uid === uid);
-    return u ? resp(200, { fields: { role: enc(u.role), status: enc("active"), perm: enc(u.perm || {}) } }) : resp(404, {});
+    return u ? resp(200, { fields: { role: enc(u.role), status: enc("active"), ...(u.until ? { accessUntil: enc(u.until) } : {}), perm: enc(u.perm || {}) } }) : resp(404, {});
   } },
   ScriptApp: { getOAuthToken: () => "x" },
+  CacheService: { getScriptCache: () => ({ get: k => cache[k] || null, put: (k, v) => { cache[k] = v; } }) },
+  PropertiesService: { getScriptProperties: () => ({ getProperty: k => (k in props ? props[k] : null), setProperty: (k, v) => { props[k] = String(v); }, deleteProperty: k => { delete props[k]; } }) },
   LockService: { getScriptLock: () => ({ tryLock: () => ctx.lockFree, releaseLock: () => {} }) }, lockFree: true,
-  SpreadsheetApp: { openById: id => { if (id === "A".repeat(30)) return ss; throw new Error("no access"); } },
+  SpreadsheetApp: { flush: () => { if (stopAtFlush) { stopAtFlush = false; throw new Error("stopped"); } }, openById: id => { if (id === "A".repeat(30)) return ss; throw new Error("no access"); } },
   ContentService: { createTextOutput: s => ({ s, setMimeType() { return this; } }), MimeType: { JSON: "json" } },
   Utilities: { base64EncodeWebSafe: b => Buffer.from(b).toString("base64url"), computeDigest: (a, s) => crypto.createHash("md5").update(s).digest(), DigestAlgorithm: { MD5: 1 }, Charset: { UTF_8: 1 }, formatDate: () => "2026-12-01 18:00" }
 };
@@ -67,11 +75,17 @@ check("a bad token is refused, with Google's reason", (r => r.ok === false && /4
 check("a Member is refused", call("tMem", { action: "check", sheet: SH }).ok === false);
 check("a Co-Admin with no import permission is refused", call("tCo", { action: "check", sheet: SH }).ok === false);
 check("a Co-Admin who may import can check detailed but not general", call("tCoOk", { action: "check", sheet: SH }).ok === true && call("tCoOk", { action: "check", sheet: SH, kind: "general" }).ok === false);
+check("v7.3: a Co-Admin with Import from Google Sheet unticked is refused", call("tCoNoSheet", { action: "check", sheet: SH }).ok === false);
+check("v7.3: someone whose last day of access has passed is refused", /ended/.test(call("tCoEnded", { action: "check", sheet: SH }).error));
 check("a Member is refused even with the import ticks (Members never import)", call("tMemTicked", { action: "check", sheet: SH }).ok === false && call("tMemTicked", { action: "read", sheet: SH }).ok === false);
 check("a Co-Admin with the import tick but not the add tick is refused", call("tCoNoAdd", { action: "check", sheet: SH }).ok === false);
 check("a Co-Admin with the add tick but not the import tick is refused", call("tCoNoImp", { action: "check", sheet: SH }).ok === false);
 check("a bad link is refused", /does not look like/.test(call("tAdmin", { action: "check", sheet: "hello" }).error));
+check("v7.3.2: a Sheet that is not the one saved in the app is refused", /not the Sheet saved/.test(call("tAdmin", { action: "check", sheet: "https://docs.google.com/spreadsheets/d/" + "B".repeat(30) }).error));
+saved.sheetImportDetailed = saved.sheetImportDetailed.replace(/A{30}/, "B".repeat(30));
+check("v7.3.2: each kind only reads its own Sheet", /not the Sheet saved/.test(call("tAdmin", { action: "check", sheet: SH }).error) && call("tAdmin", { action: "check", sheet: SH, kind: "general" }).ok === true);
 check("a Sheet the script cannot open is refused", /cannot open/.test(call("tAdmin", { action: "check", sheet: "https://docs.google.com/spreadsheets/d/" + "B".repeat(30) }).error));
+saved.sheetImportDetailed = SH;
 const c1 = call("tAdmin", { action: "check", sheet: SH });
 check("check says how many rows are waiting (blank rows are not counted)", c1.ok && c1.title === "Test Sheet" && c1.waiting === 3 && c1.imported === 0);
 const rd = call("tAdmin", { action: "read", sheet: SH });
@@ -88,6 +102,23 @@ const rd2 = call("tAdmin", { action: "read", sheet: SH });
 sheets.Assets.rows[1][3] = "SM57";   // someone edited row 2 after the check
 const mv2 = call("tAdmin", { action: "done", sheet: SH, rows: [{ n: 2, sig: rd2.rows[0].sig, result: "Added" }, { n: 4, sig: rd2.rows[1].sig, result: "Added" }] });
 check("a row edited after the check is left alone", mv2.moved === 1 && mv2.kept === 1 && sheets.Assets.rows.some(r => r[3] === "SM57") && !sheets.Assets.rows.some(r => r[4] === "S2"));
+// v7.3.2: sorted, sent twice, stopped halfway
+resetSheet();
+{
+  const rs = call("tAdmin", { action: "read", sheet: SH });
+  const A = sheets.Assets.rows; [A[1], A[4]] = [A[4], A[1]];   // someone sorts the Sheet meanwhile
+  const m = call("tAdmin", { action: "done", sheet: SH, rows: [{ n: 2, sig: rs.rows[0].sig, result: "Added" }] });
+  check("v7.3.2: a row that moved in a sort is found at its new place, and no other row is touched", m.moved === 1 && m.kept === 0 && !sheets.Assets.rows.some(r => r[4] === "S1") && sheets.Assets.rows.some(r => r[4] === "S3") && sheets.Imported.rows[1][4] === "S1");
+  resetSheet(); const r2 = call("tAdmin", { action: "read", sheet: SH });
+  check("v7.3.2: the same row number twice moves nothing", /sent twice/.test(call("tAdmin", { action: "done", sheet: SH, rows: [{ n: 2, sig: r2.rows[0].sig }, { n: 2, sig: r2.rows[1].sig }] }).error) && !sheets.Imported && sheets.Assets.rows.filter(r => r[0] === "Detailed").length === 3);
+  stopAtFlush = true;
+  const ask = { action: "done", sheet: SH, rows: r2.rows.map(r => ({ n: r.n, sig: r.sig, result: "Added" })) };
+  const s1 = call("tAdmin", ask), copied = sheets.Imported.rows.length, s2 = call("tAdmin", ask);
+  check("v7.3.2: stopped between copying and removing, the next try only removes (nothing is in Imported twice)", s1.ok === false && copied === 4 && s2.moved === 3 && sheets.Imported.rows.length === 4 && !sheets.Assets.rows.some(r => r[0] === "Detailed") && !Object.keys(props).length);
+  for (const k of Object.keys(cache)) cache[k] = "40";
+  check("v7.3.2: far too many requests in ten minutes are refused", /Too many/.test(call("tAdmin", { action: "check", sheet: SH }).error)); for (const k of Object.keys(cache)) delete cache[k];
+  check("v7.3.2: the script says which release it is", JSON.parse(ctx.doGet().s).release === "7.3.2");
+}
 // moving every row keeps the sheet usable
 resetSheet();
 sheets.Assets.rows = [["Type", "Category", "Brand", "Model"], ["Detailed", "A", "B", "C"], ["Detailed", "A", "B", "D"]]; sheets.Assets.max = 3;

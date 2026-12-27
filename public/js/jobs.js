@@ -37,6 +37,10 @@ function fmtTime(hhmm) {
     if (hhmm === "23:59") return "0000";
     return hhmm.replace(":", "");
 }
+// Minutes from the start of the day. An end at or before the start is after midnight; 23:59 stands for midnight.
+const spanOf = (start, end) => { const t = s => s === "23:59" ? 1440 : +s.slice(0, 2) * 60 + +s.slice(3, 5), a = t(start || "00:00"); let b = t(end || start || "00:00"); if (b <= a) b += 1440; return [a, b]; };
+// Does a show run outside the hours someone marked free ("18:00-23:00")? Counted past midnight too (B16).
+const outsideHours = (win, j) => { const [a, b] = spanOf(...win.split("-")), [c, d] = spanOf(j.start, j.end || j.start); return c < a || (j.end ? d : c) > b; };
 const fmtRange = j => j.start ? `${fmtTime(j.start)}${j.end ? "–" + fmtTime(j.end) : ""}` : "";
 
 // ---------- data ----------
@@ -45,9 +49,10 @@ function watchMonthJobs() {
     if (key === jobsKey && jobsUnsub) return;
     stopMonthJobs();
     jobsKey = key;
+    if (memberBlind(key)) { jobsAnswered = key; jobsUnsub = () => {}; return; }   // v7.3: a hidden month is not even asked for
     jobsUnsub = store.watchCol("jobs", { where: [["month", "==", key]] }, rows => {
-        monthJobs = memberBlind(key) ? [] : rows; jobsAnswered = key;
-        if (["availability", "events"].includes(currentView)) requestRender(true);
+        monthJobs = rows; jobsAnswered = key;
+        if (["availability", "events"].includes(currentView)) requestRender();      // never under someone who is typing (B25)
     }, err => { console.error(err); toast(`Couldn't load shows: ${friendlyError(err)}`, "err"); });
 }
 function stopMonthJobs() {
@@ -121,7 +126,7 @@ function manpowerFill(j) {
     const roles = uniq([...needed.map(x => x.role), ...live.map(c => c.role)]);
     return roles.map(role => {
         const have = live.filter(c => c.role === role);
-        const need = (needed.find(x => x.role === role) || {}).qty || 0;
+        const need = num0((needed.find(x => x.role === role) || {}).qty);
         return { role, have: have.length, soft: have.filter(c => crewStatus(j, c.uid) === "S").length, need };
     });
 }
@@ -139,7 +144,7 @@ function manpowerProblem(list, kept) {   // kept = roles the show being edited a
     if (rows.some(x => !(+x.qty >= 1))) return "Every manpower role needs a number of people (1 or more).";
     return "";
 }
-const fillChips = j => manpowerFill(j).map(f => `<span class="mp-chip ${f.need && f.have < f.need ? "short" : f.need && f.soft ? "soft" : f.need ? "ok" : ""}" title="${f.have} booked${f.soft ? ` (${f.soft} soft)` : ""}${f.need ? ` of ${f.need} needed` : ""}">${esc(f.role)} ${f.have}${f.need ? "/" + f.need : ""}</span>`).join("");
+const fillChips = j => manpowerFill(j).map(f => `<span class="mp-chip ${f.need && f.have < f.need ? "short" : f.need && f.soft ? "soft" : f.need ? "ok" : ""}" title="${num0(f.have)} booked${f.soft ? ` (${num0(f.soft)} soft)` : ""}${f.need ? ` of ${num0(f.need)} needed` : ""}">${esc(f.role)} ${num0(f.have)}${f.need ? "/" + f.need : ""}</span>`).join("");
 
 // ---------- type-and-select sources ----------
 const rosterList = k => ((settings.rosterLists && settings.rosterLists[k]) || []);
@@ -161,15 +166,22 @@ Combo.register("jobTime", inp => {
 Combo.register("crewRole", () => (settings.app && Array.isArray(settings.app.crewRoleList)) ? crewRoles() : uniq([...crewRoleChoices(), ...rosterList("roles")]));
 
 function listAddOps(add) {
+    if (!Fv.ready()) return [];       // (the save itself says to reload the page)
     const cur = settings.rosterLists || {};
     const data = {};
     Object.entries(add).forEach(([k, vals]) => {
         const list = cur[k] || [];
         const fresh = vals.filter(v => v && !list.some(x => lc(x) === lc(v)));
-        if (fresh.length) data[k] = [...list, ...fresh].slice(-300);
+        // Codex 44: only the new entries are added to the stored list, so one someone else added a moment ago stays
+        if (fresh.length) data[k] = list.length >= 400 ? [...list, ...fresh].slice(-300) : Fv.union(...uniq(fresh));
     });
     return Object.keys(data).length ? [{ op: "merge", col: "settings", id: "rosterLists", data }] : [];
 }
+
+// v7.3: pieces of "Book people". Without "Confirm bookings" someone may soft book, and a confirmed day stays as it is.
+const mayConfirm = () => can("avail", "confirm");
+const mayJobs = () => can("avail", "jobs");
+const CONFIRM_OFF = "Your account can soft book only. Confirming, or changing a confirmed booking, needs an Admin or someone allowed to confirm.";
 
 // ---------- booking a person on a day (the cell click) ----------
 function openDayModal(row, day) {
@@ -183,18 +195,18 @@ function openDayModal(row, day) {
     let kind = hasShow() ? "maint" : "show";
     let manpower = [];
 
-    const assignedHtml = () => mine().length ? mine().map(j => `<div class="job-card vn-edge kind-${j.kind}"${venueStyle(j)}>
-        <div><span class="kind-chip ${j.kind}">${JOB_KIND[j.kind]}</span> <b>${esc(j.title)}</b>
+    const assignedHtml = () => mine().length ? mine().map(j => `<div class="job-card vn-edge kind-${esc(j.kind)}"${venueStyle(j)}>
+        <div><span class="kind-chip ${esc(j.kind)}">${esc(JOB_KIND[j.kind])}</span> <b>${esc(j.title)}</b>
             <div class="u-sub">${esc(fmtRange(j))}${j.venue ? " · " + venueTag(j.venue) : ""} · as <b>${esc(crewRoleOf(j, row.uid) || "—")}</b></div></div>
-        <div class="toolbar"><button type="button" class="btn btn-sm" data-dm-edit="${esc(j.id)}">Edit show</button>
+        <div class="toolbar">${mayJobs() ? `<button type="button" class="btn btn-sm" data-dm-edit="${esc(j.id)}">Edit show</button>` : ""}
             <button type="button" class="btn btn-sm btn-danger" data-dm-remove="${esc(j.id)}">Remove</button></div></div>`).join("")
         : `<p class="muted small">Not on any show or call this day yet.</p>`;
 
     const sameDay = () => jobsOn(date).filter(j => j.kind === kind && !(j.crewUids || []).includes(row.uid));
     const mpHtml = () => manpower.map((x, i) => `<div class="mp-row">
-        <input type="text" data-combo="crewRole" value="${esc(x.role)}" data-mp-role="${i}" placeholder="Role" aria-label="Role" ${pickedJob ? "disabled" : ""}>
-        <input type="number" min="1" max="99" value="${x.qty}" data-mp-qty="${i}" aria-label="How many" ${pickedJob ? "disabled" : ""}>
-        ${pickedJob ? "" : `<button type="button" class="icon-btn" data-mp-rm="${i}" aria-label="Remove">✕</button>`}</div>`).join("");
+        <input type="text" data-combo="crewRole" value="${esc(x.role)}" data-mp-role="${i}" placeholder="Role" aria-label="Role" ${pickedJob || !mayJobs() ? "disabled" : ""}>
+        <input type="number" min="1" max="99" value="${num0(x.qty)}" data-mp-qty="${i}" aria-label="How many" ${pickedJob || !mayJobs() ? "disabled" : ""}>
+        ${pickedJob || !mayJobs() ? "" : `<button type="button" class="icon-btn" data-mp-rm="${i}" aria-label="Remove">✕</button>`}</div>`).join("");
 
     showModal({
         title: `${esc(row.name)} · ${esc(fmtDay(m, day))}`, size: "lg", body: `
@@ -210,6 +222,7 @@ function openDayModal(row, day) {
                     <button type="button" class="seg-tab" data-dm-kind="maint">Maintenance call</button>
                 </div>
                 <p class="muted small hidden" id="dm-one-show">Already on a show this day (one show per day). You can still add a maintenance call.</p>
+                ${mayJobs() ? "" : `<p class="muted small">Pick one of the shows or calls on this date. Making a new one is not ticked for your account.</p>`}
                 <div id="dm-sameday" class="chip-row"></div>
                 <div class="form-grid">
                     <div class="field span2"><label for="dm-title" id="dm-title-l">Show name</label><input type="text" id="dm-title" autocomplete="off"></div>
@@ -228,12 +241,12 @@ function openDayModal(row, day) {
             </div>
             <div class="field"><label>Booking</label>
                 <div class="seg-tabs dm-state" role="radiogroup">
-                    <button type="button" class="seg-tab" data-dm-state="S"><i class="av-lg S"></i>Soft booked</button>
-                    <button type="button" class="seg-tab" data-dm-state="C"><i class="av-lg C"></i>Confirmed</button>
+                    <button type="button" class="seg-tab" data-dm-state="S" ${st0 === "C" && !mayConfirm() ? "disabled" : ""}><i class="av-lg S"></i>Soft booked</button>
+                    <button type="button" class="seg-tab" data-dm-state="C" ${st0 !== "C" && !mayConfirm() ? `disabled title="${CONFIRM_OFF}"` : ""}><i class="av-lg C"></i>Confirmed</button>
                 </div></div>
             <p id="dm-error" class="error-msg hidden"></p>
             <div class="form-actions">
-                ${["S", "C"].includes(st0) ? `<button type="button" class="btn btn-danger" id="dm-clear" style="margin-right:auto">Clear booking</button>` : ""}
+                ${st0 === "S" || (st0 === "C" && mayConfirm()) ? `<button type="button" class="btn btn-danger" id="dm-clear" style="margin-right:auto">Clear booking</button>` : ""}
                 <button type="button" class="btn btn-ghost" data-close>Cancel</button>
                 <button type="submit" class="btn btn-primary">Save</button>
             </div>
@@ -249,9 +262,9 @@ function openDayModal(row, day) {
                 $r("#dm-title").value = j ? j.title : ""; $r("#dm-start").value = j ? fmtTime(j.start) : ""; $r("#dm-end").value = j ? fmtTime(j.end) : "";
                 $r("#dm-notes").value = j ? j.notes || "" : "";
                 manpower = j ? (j.manpower || []).map(x => ({ ...x })) : [{ role: "", qty: 1 }];
-                fields.forEach(s => { $r(s).disabled = !!j; });
+                fields.forEach(s => { $r(s).disabled = !!j || !mayJobs(); });
                 vpD.set(j ? jobVenueList(j) : []);
-                $r("#dm-mp-add").classList.toggle("hidden", !!j);
+                $r("#dm-mp-add").classList.toggle("hidden", !!j || !mayJobs());
                 $r("#dm-locked").classList.toggle("hidden", !j);
                 $r("#dm-mp").innerHTML = mpHtml();
             }
@@ -265,7 +278,7 @@ function openDayModal(row, day) {
                 $r("#dm-title").placeholder = kind === "show" ? "Type a new show or pick one" : "e.g. Maintenance call";
                 const others = sameDay();
                 $r("#dm-sameday").innerHTML = others.length ? `<span class="muted small">On this date:</span> ${others.map(j => `<button type="button" class="chip-btn ${pickedJob && pickedJob.id === j.id ? "on" : ""}" data-dm-pick="${esc(j.id)}">${esc(j.title)} · ${esc(fmtRange(j))}${(j.crew || []).length ? ` · ${(j.crew || []).length} booked` : ""}</button>`).join("")}
-                    ${pickedJob ? `<button type="button" class="link-btn" data-dm-pick="">+ New ${kind === "show" ? "show" : "call"} instead</button>` : ""}` : "";
+                    ${pickedJob && mayJobs() ? `<button type="button" class="link-btn" data-dm-pick="">+ New ${kind === "show" ? "show" : "call"} instead</button>` : ""}` : "";
             }
             root.addEventListener("click", async e => {
                 const k = e.target.closest("[data-dm-kind]");
@@ -273,7 +286,7 @@ function openDayModal(row, day) {
                 const p = e.target.closest("[data-dm-pick]");
                 if (p) { pickedJob = p.dataset.dmPick ? jobsOn(date).find(j => j.id === p.dataset.dmPick) : null; fill(pickedJob); return paintKind(); }
                 const s = e.target.closest("[data-dm-state]");
-                if (s) { state = s.dataset.dmState; return paintState(); }
+                if (s && !s.disabled) { state = s.dataset.dmState; return paintState(); }
                 if (e.target.id === "dm-mp-add") { manpower.push({ role: "", qty: 1 }); $r("#dm-mp").innerHTML = mpHtml(); const ins = root.querySelectorAll("[data-mp-role]"); ins[ins.length - 1].focus(); return; }
                 const rm = e.target.closest("[data-mp-rm]");
                 if (rm) { manpower.splice(+rm.dataset.mpRm, 1); $r("#dm-mp").innerHTML = mpHtml(); return; }
@@ -303,13 +316,13 @@ function openDayModal(row, day) {
                 if (same) { pickedJob = same; fill(same); return paintKind(); }
                 const past = allKnownJobs().filter(j => j.kind === "show" && lc(j.title) === lc(e.target.value)).sort((a, b) => b.date.localeCompare(a.date))[0];
                 if (past) {
-                    if (!$r("#dm-start").value) $r("#dm-start").value = fmtTime(past.start); if (past.breakH && $r("#dm-break")) $r("#dm-break").value = String(+past.breakH);
+                    if (!$r("#dm-start").value) $r("#dm-start").value = fmtTime(past.start); if ($r("#dm-break")) $r("#dm-break").value = String(+past.breakH || 0);
                     if (!$r("#dm-end").value) $r("#dm-end").value = fmtTime(past.end);
                     if (!vpD.get().length) vpD.set(jobVenueList(past));
-                    if (!manpower.length) { manpower = (past.manpower || []).map(x => ({ ...x })); $r("#dm-mp").innerHTML = mpHtml(); }
+                    if (!manpower.some(x => x.role)) { manpower = (past.manpower || []).map(x => ({ ...x })); if (!manpower.length) manpower = [{ role: "", qty: 1 }]; $r("#dm-mp").innerHTML = mpHtml(); }
                 }
             });
-            $r("#dm-form").addEventListener("submit", async e => {
+            onSubmit($r("#dm-form"), async e => {
                 e.preventDefault();
                 const title = $r("#dm-title").value.trim();
                 const adding = !!(pickedJob || title);
@@ -319,6 +332,7 @@ function openDayModal(row, day) {
                     const role = $r("#dm-role").value.trim().toUpperCase();
                     if (!role) return err(`Give ${row.name} a role for this ${kind === "show" ? "show" : "call"}.`);
                     if (pickedJob) draft = { job: pickedJob, role };
+                    else if (!mayJobs()) return err("Pick one of the shows or calls on this date.");
                     else {
                         const start = parseTime($r("#dm-start").value), end = parseTime($r("#dm-end").value);
                         if (!title) return err(kind === "show" ? "Type or pick the show name." : "Give the call a name.");
@@ -334,7 +348,7 @@ function openDayModal(row, day) {
                     if (kind === "show" && !monthJobsReady(m)) return err("Still loading that month's shows. Try again in a moment.");
                     if (kind === "show" && hasShow()) return err(`${row.name} is already on a show this day.`);
                     const win = dayTimes(doc0, day), js_ = pickedJob || (draft && draft.fresh);
-                    if (win && js_ && js_.start && (js_.start < win.split("-")[0] || (js_.end || js_.start) > win.split("-")[1])
+                    if (win && js_ && js_.start && outsideHours(win, js_)
                         && !(await uiConfirm({ title: "Outside their available hours", confirmText: "Book anyway",
                             message: `${row.name} is free ${fmtWindow(win)} that day, but this runs ${fmtRange(js_)}.` }))) return;
                 }
@@ -354,7 +368,7 @@ async function saveDay(row, day, state, draft, currentJobs) {
     let jobsAfter = currentJobs.slice();
     const crewEntry = role => ({ uid: row.uid, name: row.name, casualId: row.casualId || "", role, ...(state === "S" || state === "C" ? { st: state } : {}) });
     if (draft && draft.fresh) {
-        const id = store.newId("jobs");
+        const id = formId("jobs");
         const j = { ...draft.fresh, date, month: m, crew: [crewEntry(draft.role)], crewUids: [row.uid], createdBy: myEmail(), createdAt: nowIso(), updatedBy: myEmail(), updatedAt: nowIso() };
         ops.push({ op: "set", col: "jobs", id, data: j });
         ops.push(...listAddOps({ [j.kind === "show" ? "titles" : "maintTitles"]: [j.title], roles: [draft.role, ...j.manpower.map(x => x.role)], times: [j.start, j.end] }));
@@ -368,10 +382,16 @@ async function saveDay(row, day, state, draft, currentJobs) {
         jobsAfter.push(j);
     }
     // v7.0: the day-level Soft / Confirmed set here also becomes the status of each other show they are already on that day.
+    // Booking rule: a confirmed show stays confirmed whatever else is added that day. A show they withdrew from is let go.
+    let dayKind = state;
     if (state === "S" || state === "C") currentJobs.filter(x => !(draft && draft.job && draft.job.id === x.id)).forEach(x => {
-        const e = (x.crew || []).find(c => c.uid === row.uid);
-        if (e && crewStatus(x, row.uid) !== state) ops.push(jobCrewOp(x.id, row.uid, { ...e, st: state }));
+        const e = (x.crew || []).find(c => c.uid === row.uid), now = crewStatus(x, row.uid);
+        if (!e) return;
+        if (!["S", "C"].includes(now)) { if (draft) ops.push(jobCrewOp(x.id, row.uid, null)); return; }
+        if (draft) { if (now === "C") dayKind = "C"; if (e.st !== now) ops.push(jobCrewOp(x.id, row.uid, { ...e, st: now }, true)); }
+        else if (now !== state) ops.push(jobCrewOp(x.id, row.uid, { ...e, st: state }));
     });
+    if (!mayConfirm() && (dayState(d, day) === "C") !== (dayKind === "C")) { toast(CONFIRM_OFF, "err", 8000); return false; }
     if (!state) {
         // Clearing: take them off every job that day.
         currentJobs.forEach(j => ops.push(jobCrewOp(j.id, row.uid, null)));
@@ -380,16 +400,45 @@ async function saveDay(row, day, state, draft, currentJobs) {
     // K5: booking onto a show a day this device shows as not booked: the stored record is checked inside the save, so two
     // bookers at once can't put the same person on two shows that day (1 extra read).
     const onShow = draft && ((draft.job && draft.job.kind === "show") || (draft.fresh && draft.fresh.kind === "show"));
-    try { ops.push(dayStateOp(row, day, state, m, !!(state && onShow && !["S", "C"].includes(dayState(d, day))))); }
-    catch (err) { toast(friendlyError(err), "err"); return false; }
+    // v7.3: ...also when the day is already booked here (soft booked without a show, or a maintenance call): the save is refused
+    // when that record was changed since this device last saw it.
+    if (state && draft) {    // Codex 38: someone whose account was closed meanwhile can't be booked (1 read)
+        let who = null;
+        try { who = await store.getDoc("users", row.uid); } catch (err) { if (!err || err.code !== "permission-denied") { toast(friendlyError(err), "err"); return false; } }
+        if (!who || who.status !== "active") { toast(`${row.name}'s account is not active any more, so they can't be booked. Nothing was saved.`, "err"); return false; }
+    }
+    if (state && onShow) {   // asked of the database itself (1 read), not of this device's list
+        try {
+            const theirs = await store.getAll("jobs", { where: [["crewUids", "array-contains", row.uid], ["date", "==", date]] });
+            const other = theirs.find(x => x.kind === "show" && !(draft.job && draft.job.id === x.id) && ["S", "C"].includes(crewStatus(x, row.uid)));
+            if (other) { toast(`${row.name} is already on ${other.title} that day.`, "err"); return false; }
+        } catch (err) { toast(friendlyError(err), "err"); return false; }
+    }
+    if (draft) {
+        const add = draft.job || draft.fresh, [a, b] = spanOf(add.start, add.end);
+        const hit = currentJobs.find(x => x.id !== add.id && ["S", "C"].includes(crewStatus(x, row.uid)) && (([c, d]) => a < d && c < b)(spanOf(x.start, x.end)));
+        if (hit && !(await uiConfirm({ title: "These times overlap", confirmText: "Book anyway", message: `${row.name} is on ${hit.title} ${fmtRange(hit)}, and this runs ${fmtRange(add)}.` }))) return false;
+    }
+    // v7.3.2: the one show this day is for (availability.js › Hidden)
+    const newId = draft && draft.fresh ? (ops.find(o => o.col === "jobs" && o.op === "set") || {}).id : null;
+    const kept = !state || onShow ? null : currentJobs.find(x => x.kind === "show" && (!draft || ["S", "C"].includes(crewStatus(x, row.uid))));
+    const showId = onShow ? (draft.job ? draft.job.id : newId) : kept ? kept.id : null;
+    const place = !state ? { day, free: "*" } : showId ? { day, take: showId } : null;
     const what = jobsAfter.map(j => `${j.title} (${(draft && (draft.job === j || (draft.fresh && j.title === draft.fresh.title))) ? draft.role : crewRoleOf(j, row.uid)})`).join(", ");
-    logs.push(makeLog(state === "C" ? "Booking confirmed" : state === "S" ? "Soft booked" : "Booking cleared", { label: `${row.name} · ${fmtDay(m, day)}` },
-        [{ field: "booking", from: AV_STATE[dayState(d, day)], to: AV_STATE[state] }], what));
+    // The day as it was saved: "Confirmed" stays when it was confirmed meanwhile and this only adds a show or call to it.
+    let saved = dayKind;
+    const logDay = (from, to) => {
+        saved = to;
+        return makeLog(to === "C" ? "Booking confirmed" : to === "S" ? "Soft booked" : "Booking cleared", { label: `${row.name} · ${fmtDay(m, day)}` },
+            [{ field: "booking", from: AV_STATE[from], to: AV_STATE[to] }], what);
+    };
+    try { ops.push(dayStateOp(row, day, dayKind, m, !!(state && onShow), place, { adding: !!draft, log: logDay })); }
+    catch (err) { toast(friendlyError(err), "err"); return false; }
     try {
-        await commitOps([...ops, ...logs]);
+        await Hidden.save([...ops, ...logs]);
         sendNotes(ops);
         Roster.push(m);
-        toast(`${row.name} · ${fmtDay(m, day)}: ${AV_STATE[state]}${what ? " · " + what : ""}`);
+        toast(`${row.name} · ${fmtDay(m, day)}: ${AV_STATE[saved]}${what ? " · " + what : ""}`);
         return true;
     } catch (err) { toast(friendlyError(err), "err"); return false; }
 }
@@ -399,9 +448,11 @@ async function saveDay(row, day, state, draft, currentJobs) {
 // sign-out list gets the same crew (the rules check it matches the job).
 // K2: a show deleted meanwhile refuses the whole save when someone is being added to it (taking someone off stays silent).
 const SHOW_GONE = "That show was deleted a moment ago, so nothing was saved. Close this and check the list.";
-function jobCrewOp(jobId, uid, entry) {
+// keep: their entry only gets a status if the stored one has none yet (saved before v7.0); otherwise it is left as it is.
+function jobCrewOp(jobId, uid, entry, keep) {
     return { op: "read", reads: [["jobs", jobId]], build: ([d]) => {
         if (!d) { if (entry) throw new Error(SHOW_GONE); return []; }
+        if (keep && ((d.crew || []).find(c => c.uid === uid) || { st: "-" }).st) return [];
         const crew = (d.crew || []).filter(c => c.uid !== uid).concat(entry ? [entry] : []);
         const crewUids = entry ? uniq([...(d.crewUids || []), uid]) : (d.crewUids || []).filter(u => u !== uid);
         return [{ op: "update", col: "jobs", id: jobId, data: { crew, crewUids, updatedBy: myEmail(), updatedAt: nowIso() } }, ...jobShowCrewOps(jobId, crewUids)];
@@ -411,28 +462,58 @@ function jobCrewOp(jobId, uid, entry) {
 // The avail-doc write that sets one person's day to soft / confirmed / cleared in month m.
 // B7: when their month record is loaded here, only this day is added to / removed from the stored lists, so a change someone
 // else saved meanwhile stays. B8: when it isn't loaded here, the record is read inside the save (1 read).
-// K5: mustBeFree = the save is refused if the stored record already has the day booked (read inside the save, 1 read).
-function dayStateOp(row, day, kind, m, mustBeFree) {
+// K5: mustBeFree = the save is refused if the stored record has the day booked by a save this device has not seen (read inside the save, 1 read).
+// place (v7.3.2) = what happens to the day's one show, see availability.js › Hidden.
+// edit = { adding, log } (saveDay): the day is decided on the stored record. A confirmed day stays confirmed when something is added to it
+// (adding), and is not changed by someone whose screen doesn't show it as confirmed yet. log(from, to) makes the log line.
+function dayStateOp(row, day, kind, m, mustBeFree, place, edit) {
     m = m || availMonth;
     const d = row.doc, id = d ? d.id : `${row.uid}_${m}`;
     const stamp = { updatedAt: nowIso(), updatedBy: myEmail() };
     const change = { soft: kind === "S" ? Fv.union(day) : Fv.remove(day), conf: kind === "C" ? Fv.union(day) : Fv.remove(day), withdrawn: Fv.remove(day),
         ...(kind ? { avail: Fv.union(day) } : {}), ...stamp };
+    const first = { uid: row.uid, month: m, name: row.name, casualId: row.casualId || "", avail: [day], soft: kind === "S" ? [day] : [], conf: kind === "C" ? [day] : [], withdrawn: [], ...stamp };   // no record yet
     // A booking change for someone: the Shows Sheet script may email them (it checks the saved state first).
     // K2: the notice is held on the op and handed to Roster only once the save went through (sendNotes), so a refused
     // save leaves nothing queued.
     const notes = [];
     const note = was => { if (was !== kind && (["S", "C"].includes(was) || kind)) notes.push({ uid: row.uid, month: m, day: +day, now: kind || "-" }); };
-    if (d && !mustBeFree) { note(dayState(d, day)); return { op: "update", col: "avail", id, data: change, notes }; }
-    return { op: "read", reads: [["avail", id]], notes, build: ([cur]) => {
+    if (d && !mustBeFree && !edit) { note(dayState(d, day)); return { op: "update", col: "avail", id, data: change, notes, book: m, place }; }
+    return { op: "read", book: m, place, reads: [["avail", id]], notes, build: ([cur]) => {
         notes.length = 0;               // a transaction that is tried again builds again
-        if (mustBeFree && ["S", "C"].includes(dayState(cur, day))) throw new Error(`${row.name} was booked on that day a moment ago. Check the grid.`);
+        if (mustBeFree && ["S", "C"].includes(dayState(cur, day)) && (!["S", "C"].includes(dayState(d, day)) || cur.updatedAt !== d.updatedAt))
+            throw new Error(`${row.name} was booked on that day a moment ago. Check the grid.`);
+        if (edit) {
+            const was = dayState(cur, day), sure = was === "C" && kind !== "C";
+            if (sure && !edit.adding && dayState(d, day) !== "C") throw new Error(`${row.name} was confirmed for that day a moment ago, so nothing was changed. Check the grid.`);
+            const to = sure && edit.adding ? "C" : kind, said = [edit.log(was, to)];
+            if (to !== kind) return [{ op: "update", col: "avail", id, data: { withdrawn: Fv.remove(day), avail: Fv.union(day), ...stamp } }, ...said];
+            if (!cur && !kind) return said;
+            note(was);
+            if (cur) return [{ op: "update", col: "avail", id, data: change }, ...said];
+            return [{ op: "set", col: "avail", id, data: first }, ...said];
+        }
         if (cur) { const was = dayState(cur, day); if (!kind && !["S", "C"].includes(was)) return []; note(was); return [{ op: "update", col: "avail", id, data: change }]; }
         if (!kind) return [];
         note("");
-        return [{ op: "set", col: "avail", id, data: { uid: row.uid, month: m, name: row.name, casualId: row.casualId || "", avail: [day], soft: kind === "S" ? [day] : [], conf: kind === "C" ? [day] : [], withdrawn: [], ...stamp } }];
+        return [{ op: "set", col: "avail", id, data: first }];
     } };
 }
+// Someone comes off a show or call: their day takes the status of what is left (kind), or is given back ("").
+// Worked out on the stored record; a day that is not booked there any more is left alone.
+function leaveDayOp(uid, j, kind) {
+    const day = jobDay(j), m = j.month, id = `${uid}_${m}`, notes = [], stamp = { updatedAt: nowIso(), updatedBy: myEmail() };
+    return { op: "read", book: m, place: { day, free: j.id }, reads: [["avail", id]], notes, build: ([cur]) => {
+        notes.length = 0;
+        const was = dayState(cur, day), held = !!cur && (cur.shows || {})[day] === j.id;
+        if (!cur || ((!["S", "C"].includes(was) || was === kind) && !held)) return [];
+        if (!["S", "C"].includes(was) || was === kind) return [{ op: "update", col: "avail", id, data: stamp }];      // only the show's place is given back
+        notes.push({ uid, month: m, day: +day, now: kind || "-" });
+        return [{ op: "update", col: "avail", id, data: { soft: kind === "S" ? Fv.union(day) : Fv.remove(day), conf: kind === "C" ? Fv.union(day) : Fv.remove(day), withdrawn: Fv.remove(day), ...stamp } }];
+    } };
+}
+// What a person is still booked on that day besides j, from the database itself: the lists on this screen may be a moment old.
+const dayKindOf = (jobs, uid) => { const st = jobs.map(x => { const e = (x.crew || []).find(c => c.uid === uid); return e && ["S", "C"].includes(e.st) ? e.st : crewStatus(x, uid); }).filter(s => s === "S" || s === "C"); return st.includes("C") ? "C" : st.length ? "S" : ""; };
 // K2: booking notices of a save, handed to Roster once it has gone through.
 const sendNotes = ops => ops.forEach(o => (o.notes || []).forEach(n => Roster.note(n)));
 
@@ -440,13 +521,14 @@ async function removeFromJob(j, uid, name) {
     if (!j) return false;
     const others = jobsOfPerson(uid, j.date).filter(x => x.id !== j.id);
     const m = j.month, day = jobDay(j);
-    const row = { uid, name, doc: availGrid.find(d => d.uid === uid && d.month === m) || null, casualId: "" };
+    if (!mayConfirm() && crewStatus(j, uid) === "C") { toast(CONFIRM_OFF, "err", 8000); return false; }
     if (!(await uiConfirm({ title: `Take ${name} off ${j.title}?`, confirmText: "Remove", danger: true,
         message: others.length ? `They stay booked for ${others.map(x => x.title).join(", ")} that day.` : `${fmtDay(m, day)} goes back to "available" for them.` }))) return false;
     const ops = [jobCrewOp(j.id, uid, null)];
     try {
-        // B8: when their month isn't loaded here, dayStateOp reads it inside the save, so the day never stays booked by mistake.
-        if (!others.length && (!row.doc || ["S", "C"].includes(dayState(row.doc, day)))) ops.push(dayStateOp(row, day, "", m));
+        // Asked again now (1 read per show left that day): someone may have booked them on something else while the question was open.
+        const left = (await store.getAll("jobs", { where: [["crewUids", "array-contains", uid], ["date", "==", j.date]] })).filter(x => x.id !== j.id);
+        ops.push(leaveDayOp(uid, j, dayKindOf(left, uid)));
         await commitOps([...ops, makeLog("Removed from show", { label: `${name} · ${j.title}` }, [], fmtDay(m, day))]);
         sendNotes(ops);
         Roster.push(m);
@@ -456,25 +538,155 @@ async function removeFromJob(j, uid, name) {
 }
 
 // ---------- edit a show / call for everyone booked on it (or create one with nobody yet) ----------
+// v7.1.1: how each box of the Edit window is compared and shown. venue and venues are one box.
+const JOB_FIELDS = {
+    title: { label: "Name", keys: ["title"] }, start: { label: "Start", keys: ["start"], show: d => fmtTime(d.start) }, end: { label: "End", keys: ["end"], show: d => fmtTime(d.end) },
+    venue: { label: "Venue", keys: ["venue", "venues"], show: d => d.venue || "" }, breakH: { label: "Break", keys: ["breakH"], show: d => +d.breakH ? `${+d.breakH}H` : "No break", log: "break" },
+    notes: { label: "Notes", keys: ["notes"] }, gearPlan: { label: "Gear pre-list", keys: ["gearPlan"], show: d => planText(d.gearPlan), log: "gear pre-list" },
+    sheetNote: { label: "Line under the show in the Sheet", keys: ["sheetNote"] }, ctOk: { label: "Call time confirmed", keys: ["ctOk"], show: d => d.ctOk ? "Ticked" : "Not ticked", log: "call time confirmed" },
+    showSt: { label: "Show status", keys: ["showSt"], show: d => d.showSt === "C" ? "Confirmed" : "Not confirmed", log: "show status" },
+    manpower: { label: "Manpower needed", keys: ["manpower"], show: d => (d.manpower || []).map(x => `${num0(x.qty)} ${x.role}`).join(", ") }
+};
+// The gear pre-list is a table: quantity, equipment, remarks. Each row is stored as one line, "4x SM58 | with stands", so lists made before
+// (and an app that is still an older version) read it too. "4x SM58" or "SM58 x4" is 4 of SM58; a line without a number is 1.
+const PLAN_ROWS = 60;
+function planRow(line) {
+    const [main, ...rest] = String(line || "").split("|"), t = main.trim();
+    const m = /^(\d{1,3})\s*[x×*]\s*(.+)$/i.exec(t), n = m ? null : /^(.+?)\s+[x×]\s*(\d{1,3})$/i.exec(t);
+    return { qty: lineQty(m ? m[1] : n ? n[2] : 1), name: (m ? m[2] : n ? n[1] : t).trim(), note: rest.join("|").trim() };
+}
+const planRows = plan => (plan || []).map(planRow).filter(r => r.name);
+const planLine = r => `${lineQty(r.qty)}x ${String(r.name).replace(/\|/g, "/").trim().slice(0, 80)}${String(r.note || "").trim() ? ` | ${String(r.note).trim().slice(0, 80)}` : ""}`;
+const planText = plan => planRows(plan).map(planLine).join("\n");
+// (always one row to type in)
+const planEditHtml = list => planTableHtml(list.length ? list : [{ qty: 1, name: "", note: "" }]);
+const planTableHtml = rows => `<table class="data-table compact plan-table"><thead><tr><th>SN</th><th>Qty</th><th>Equipment</th><th>Remarks</th><th></th></tr></thead><tbody>${rows.map((r, i) => `<tr>
+        <td class="plan-sn">${i + 1}</td>
+        <td class="plan-qty"><input type="number" class="cell-input" min="1" max="999" value="${esc(r.qty)}" data-plan-qty="${i}" aria-label="Quantity, row ${i + 1}"></td>
+        <td class="plan-name"><input type="text" class="cell-input" data-combo="equipment" autocomplete="off" maxlength="80" value="${esc(r.name)}" data-plan-name="${i}" placeholder="e.g. SM58" aria-label="Equipment, row ${i + 1}"></td>
+        <td class="plan-note"><input type="text" class="cell-input" maxlength="80" value="${esc(r.note)}" data-plan-note="${i}" placeholder="Remarks" aria-label="Remarks, row ${i + 1}"></td>
+        <td class="plan-rm"><button type="button" class="icon-btn" data-plan-rm="${i}" aria-label="Remove row ${i + 1}">✕</button></td></tr>`).join("")}</tbody></table>
+    <button type="button" class="link-btn" data-plan-add>+ Add row</button>`;
+const readPlan = root => [...root.querySelectorAll("[data-plan-name]")].map(el => { const i = el.dataset.planName, v = k => root.querySelector(`[data-plan-${k}="${i}"]`).value.trim(); return { qty: v("qty"), name: v("name"), note: v("note") }; });
+function bindPlan(root, box) {
+    box.addEventListener("click", e => {
+        const add = e.target.closest("[data-plan-add]"), rm = e.target.closest("[data-plan-rm]");
+        if (!add && !rm) return;
+        const rows = readPlan(root);
+        if (rm) rows.splice(+rm.dataset.planRm, 1);
+        else if (rows.length >= PLAN_ROWS) return toast(`A pre-list holds up to ${PLAN_ROWS} rows.`, "err");
+        else rows.push({ qty: 1, name: "", note: "" });
+        const m = box.closest(".modal-backdrop"); if (m) m.dataset.typed = "1";
+        box.innerHTML = planEditHtml(rows);
+        if (add) { const all = box.querySelectorAll("[data-plan-name]"); all[all.length - 1].focus(); }
+    });
+}
+const jobFieldText = (f, d) => JOB_FIELDS[f].show ? JOB_FIELDS[f].show(d) : String(d[f] || "");
+// The boxes that were changed: { field: the values to store }. showSt0 = the status the window opened with.
+function jobChangedFields(j, data, showSt0) {
+    const out = {};
+    Object.keys(JOB_FIELDS).forEach(f => {
+        const was = f === "showSt" ? { showSt: showSt0 } : j;
+        if (jobFieldText(f, was) !== jobFieldText(f, data)) out[f] = Object.fromEntries(JOB_FIELDS[f].keys.map(k => [k, data[k]]));
+    });
+    return out;
+}
+const CREW_FIELDS = { role: { label: "role" }, st: { label: "status", show: v => v ? CREW_STATUS[v] : "" }, ct: { label: "call times", show: fmtCallTimes }, intern: { label: "Intern", show: v => v ? "Ticked" : "Not ticked" }, gear: { label: "gear note" } };
+const crewFieldText = (f, v) => CREW_FIELDS[f].show ? CREW_FIELDS[f].show(v) : String(v || "");
+// People's own Soft / Confirmed on a show, saved with the show in one go. sts = { uid: "S" | "C" }. rows = the stored month
+// records, read inside the save: someone who withdrew (or was taken off) a moment ago is left alone. Returns the uids left out.
+function crewStatusWrites(j, sts, rows, notes) {
+    const day = jobDay(j), writes = [], out = [];
+    Object.keys(sts).forEach(uid => {
+        const cur = rows[uid], was = dayState(cur, day);
+        if (!["S", "C"].includes(was)) { out.push(uid); return; }
+        // a person's day is Confirmed when any of their shows that day is, otherwise Soft
+        const kind = sts[uid] === "C" || jobsOfPerson(uid, j.date).some(x => x.id !== j.id && crewStatus(x, uid) === "C") ? "C" : "S";
+        if (was === kind) return;
+        notes.push({ uid, month: j.month, day: +day, now: kind });
+        writes.push({ op: "update", col: "avail", id: cur.id, ...(j.kind === "show" ? { place: { day, fill: j.id } } : {}), data: { soft: kind === "S" ? Fv.union(day) : Fv.remove(day), conf: kind === "C" ? Fv.union(day) : Fv.remove(day),
+            withdrawn: Fv.remove(day), avail: Fv.union(day), updatedAt: nowIso(), updatedBy: myEmail() } });
+    });
+    return { writes, out };
+}
+// The save of the Edit window. mine = jobChangedFields; patch = { uid: { role, st, ct, intern, gear, stIfNone } }.
+// The show (and the month record of everyone whose status changes) is read inside the save. A box someone else changed
+// since the window opened is only overwritten if the person says so: the save is refused with er.jobConflicts, settle()
+// takes the answer for each, and the same op is saved again.
+function jobEditOp(j, mine, patch, people) {
+    const base = JSON.parse(JSON.stringify(j)), notes = [];
+    mine = { ...mine }; patch = Object.fromEntries(Object.entries(patch).map(([u, p]) => [u, { ...p }]));
+    const stUids = Object.keys(patch).filter(u => patch[u].st), entry = (d, uid) => (d.crew || []).find(c => c.uid === uid);
+    const op = { op: "read", book: j.month, notes, leftOut: [], reads: [["jobs", j.id], ...stUids.map(u => ["avail", `${u}_${j.month}`])],
+        build: ([d, ...av]) => {
+            notes.length = 0; op.leftOut = [];
+            if (!d) throw new Error(SHOW_GONE);
+            const clash = [];
+            Object.keys(mine).forEach(f => {
+                const t = jobFieldText(f, d), m = jobFieldText(f, mine[f]);
+                if (t !== jobFieldText(f, base) && t !== m) clash.push({ f, label: JOB_FIELDS[f].label, mine: m, theirs: t, stored: d });
+            });
+            Object.keys(patch).forEach(uid => {
+                const e = entry(d, uid), b = entry(base, uid) || {};
+                if (!e) return;            // taken off the show meanwhile: nothing to change for them
+                Object.keys(CREW_FIELDS).filter(f => patch[uid][f] !== undefined).forEach(f => {
+                    const t = crewFieldText(f, e[f]), m = crewFieldText(f, patch[uid][f]);
+                    if (t !== crewFieldText(f, b[f]) && t !== m) clash.push({ f, uid, label: `${e.name}: ${CREW_FIELDS[f].label}`, mine: m, theirs: t, stored: d });
+                });
+            });
+            if (clash.length) throw Object.assign(new Error("Someone else changed this show too."), { jobConflicts: clash });
+            const rows = Object.fromEntries(stUids.map((u, i) => [u, av[i]]));
+            const sts = Object.fromEntries(stUids.filter(u => patch[u].st && entry(d, u)).map(u => [u, patch[u].st]));
+            const { writes, out } = crewStatusWrites(j, sts, rows, notes);
+            const nameOf = uid => (people.find(c => c.uid === uid) || {}).name || "Someone";
+            op.leftOut = [...out, ...stUids.filter(u => !entry(d, u))].map(nameOf);
+            const touched = Object.keys(patch).some(u => entry(d, u));
+            const data = { ...Object.assign({}, ...Object.values(mine)), updatedBy: myEmail(), updatedAt: nowIso() };
+            if (touched) data.crew = (d.crew || []).map(c => {
+                if (!patch[c.uid] || out.includes(c.uid)) return c;
+                const { stIfNone, ...p } = patch[c.uid];
+                return { ...c, ...p, ...(stIfNone && !p.st && !["S", "C"].includes(c.st) ? { st: stIfNone } : {}) };
+            });
+            return [{ op: "update", col: "jobs", id: j.id, data }, ...writes];
+        },
+        settle(c, keepMine) {
+            if (keepMine) {              // theirs has been seen: it no longer counts as a surprise
+                if (c.uid) { const b = entry(base, c.uid), e = entry(c.stored, c.uid); if (b) b[c.f] = e[c.f]; else (base.crew = base.crew || []).push({ ...e }); }
+                else JOB_FIELDS[c.f].keys.forEach(k => { base[k] = c.stored[k]; });
+            } else if (c.uid) { delete patch[c.uid][c.f]; if (!Object.keys(patch[c.uid]).length) delete patch[c.uid]; }
+            else { delete mine[c.f]; op.dropped.push(JOB_FIELDS[c.f].log || c.f); }
+        },
+        dropped: [],                     // boxes where theirs was kept, by the name the activity log uses
+        empty: () => !Object.keys(mine).length && !Object.keys(patch).length };
+    return op;
+}
+
 function openJobEditor(j, preset) {
+    if (!mayJobs()) return toast("Creating and editing shows is not ticked for your account.", "err");
     const isNew = !j;
     const kind0 = j ? j.kind : (preset && preset.kind) || "show";
     let manpower = j ? (j.manpower || []).map(x => ({ ...x })) : [{ role: "", qty: 1 }];
     const showSt0 = j ? showStatusOf(j) : "S";
-    let crew = j ? (j.crew || []).map(c => ({ ...c, _st: crewStatus(j, c.uid) === "C" ? "C" : "S", _ct: fmtCallTimes(c.ct) })) : [];
+    // v7.1.1: someone who withdrew ("W") or whose booking was cleared ("R") is shown as such and left exactly as they are:
+    // no status to pick, not in "Confirm all" or "Show status", not counted as booked, nothing saved for them.
+    const isLive = c => c._st === "S" || c._st === "C";
+    let crew = j ? (j.crew || []).map(c => ({ ...c, _st: crewStatus(j, c.uid), _ct: fmtCallTimes(c.ct) })) : [];
+    const live = () => crew.filter(isLive), live0 = live().length;
     const mpHtml = () => manpower.map((x, i) => `<div class="mp-row">
         <input type="text" data-combo="crewRole" value="${esc(x.role)}" data-mp-role="${i}" placeholder="Role" aria-label="Role">
-        <input type="number" min="1" max="99" value="${x.qty}" data-mp-qty="${i}" aria-label="How many">
+        <input type="number" min="1" max="99" value="${num0(x.qty)}" data-mp-qty="${i}" aria-label="How many">
         <button type="button" class="icon-btn" data-mp-rm="${i}" aria-label="Remove">✕</button></div>`).join("");
     // v7.0: per person on THIS show: status (Soft / Confirmed), own call times, Intern tick and a gear note ("x2 HH"); they print in the Shows Sheet.
-    const crewHtml = () => crew.length ? `<div class="table-wrap"><table class="data-table compact"><thead><tr><th>Person</th><th>Role</th><th>Status</th><th>Call times <span class="muted small">(optional)</span></th><th>Intern</th><th>Gear note</th></tr></thead><tbody>${crew.map((c, i) => `<tr>
+    const crewHtml = () => crew.length ? `<div class="table-wrap"><table class="data-table compact"><thead><tr><th>Person</th><th>Role</th><th>Status</th><th>Call times <span class="muted small">(optional)</span></th><th>Intern</th><th>Gear note</th></tr></thead><tbody>${crew.map((c, i) => !isLive(c) ? `<tr class="je-off">
+        <td>${esc(c.name)} <span class="u-sub mono">${esc(c.casualId || "")}</span></td><td><span class="role-pill">${esc(c.role)}</span></td>
+        <td colspan="4"><span class="chip cs-${c._st}">${CREW_STATUS[c._st]}</span> <span class="muted small">Left as they are. To book them again, use “Booking…” beside their name in the Shows list.</span></td></tr>` : `<tr>
         <td>${esc(c.name)} <span class="u-sub mono">${esc(c.casualId || "")}</span></td>
         <td><input type="text" class="cell-input" data-combo="crewRole" data-crew-role="${i}" value="${esc(c.role)}" aria-label="Role of ${esc(c.name)}"></td>
-        <td>${j ? `<select class="cell-input" data-crew-st="${i}" aria-label="Status of ${esc(c.name)}"><option value="S" ${c._st === "S" ? "selected" : ""}>Soft</option><option value="C" ${c._st === "C" ? "selected" : ""}>Confirmed</option></select>` : ""}</td>
+        <td>${j ? `<select class="cell-input" data-crew-st="${i}" ${mayConfirm() ? "" : "disabled"} aria-label="Status of ${esc(c.name)}"><option value="S" ${c._st === "S" ? "selected" : ""}>Soft</option><option value="C" ${c._st === "C" ? "selected" : ""}>Confirmed</option></select>` : ""}</td>
         <td><input type="text" class="cell-input" data-crew-ct="${i}" value="${esc(c._ct)}" placeholder="e.g. 0330-1200" aria-label="Call times of ${esc(c.name)}"></td>
         <td><input type="checkbox" data-crew-intern="${i}" ${c.intern ? "checked" : ""} aria-label="${esc(c.name)} is an intern"></td>
         <td><input type="text" class="cell-input" data-crew-gear="${i}" maxlength="40" value="${esc(c.gear || "")}" placeholder="e.g. x2 HH" aria-label="Gear note for ${esc(c.name)}"></td></tr>`).join("")}</tbody></table></div>
-        ${j ? `<div class="form-actions" style="justify-content:flex-start"><button type="button" class="btn btn-sm" id="je-confirm-all">Confirm all</button></div>` : ""}` : `<p class="muted small">Nobody booked yet - book people from the roster grid or with “Add person” in the Shows list.</p>`;
+        ${j && live().length && mayConfirm() ? `<div class="form-actions" style="justify-content:flex-start"><button type="button" class="btn btn-sm" id="je-confirm-all">Confirm all</button></div>` : ""}` : `<p class="muted small">Nobody booked yet - book people from the roster grid or with “Add person” in the Shows list.</p>`;
     showModal({
         title: isNew ? `New ${JOB_KIND[kind0].toLowerCase()}` : `${esc(j.title)} · ${esc(fmtDay(j.month, jobDay(j)))}`, size: "lg", body: `
         <form id="je-form" class="form-stack" novalidate>
@@ -488,18 +700,18 @@ function openJobEditor(j, preset) {
                 ${venuePickerHtml("je-venue", "Venue", kind0 === "show")}
                 <div class="field span2"><label>Manpower needed *</label><div id="je-mp">${mpHtml()}</div><button type="button" class="link-btn" id="je-mp-add">+ Add role</button></div>
                 <div class="field span2"><label for="je-notes">Notes</label><input type="text" id="je-notes" maxlength="200" value="${esc(j ? j.notes || "" : "")}"></div>
-                <div class="field span2"><label for="je-gearplan">Gear pre-list <span class="muted small">(optional, one item per line, e.g. 4x SM58. The crew see it and add their own when they sign gear out)</span></label><textarea id="je-gearplan" rows="3" maxlength="1500" spellcheck="false">${esc(j ? (j.gearPlan || []).join("\n") : "")}</textarea></div>
-                <div class="field"><label for="je-showst">Show status</label><select id="je-showst"><option value="S" ${showSt0 === "S" ? "selected" : ""}>Not confirmed (everyone Soft)</option><option value="C" ${showSt0 === "C" ? "selected" : ""}>Confirmed (everyone Confirmed)</option></select></div>
+                <div class="field span2"><label>Gear pre-list <span class="muted small">(optional. The crew see it, and it fills in their list when they sign gear out)</span></label><div id="je-gearplan">${planEditHtml(j ? planRows(j.gearPlan) : [])}</div></div>
+                <div class="field"><label for="je-showst">Show status</label><select id="je-showst" ${mayConfirm() ? "" : "disabled"}><option value="S" ${showSt0 === "S" ? "selected" : ""}>Not confirmed (everyone Soft)</option><option value="C" ${showSt0 === "C" ? "selected" : ""}>Confirmed (everyone Confirmed)</option></select></div>
                 <div class="field span2"><label class="switch-row"><input type="checkbox" id="je-ctok" ${j && j.ctOk ? "checked" : ""}><span>Call time confirmed<span class="muted small">Until ticked, the Shows Sheet shows TBC on the time line</span></span></label></div>
                 <div class="field span2"><label for="je-sheetnote">Line under the show in the Sheet <span class="muted small">(optional, e.g. musician bringing own KB)</span></label><input type="text" id="je-sheetnote" maxlength="80" value="${esc(j ? j.sheetNote || "" : "")}"></div>
             </div>
-            ${isNew ? "" : `<div><h4 class="dm-h">Booked (${crew.length})</h4><div id="je-crew">${crewHtml()}</div></div>`}
+            ${isNew ? "" : `<div><h4 class="dm-h">Booked (${live0})</h4><div id="je-crew">${crewHtml()}</div></div>`}
             <p id="je-error" class="error-msg hidden"></p>
             <div class="form-actions">
-                ${isNew ? "" : `<button type="button" class="btn btn-danger" id="je-delete">Delete ${j.kind === "show" ? "show" : "call"}</button>
+                ${isNew ? "" : `${can("avail", "jobsDelete") ? `<button type="button" class="btn btn-danger" id="je-delete">Delete ${j.kind === "show" ? "show" : "call"}</button>` : ""}
                     <button type="button" class="btn" id="je-repeat" style="margin-right:auto">Repeat on other dates…</button>`}
                 <button type="button" class="btn btn-ghost" data-close>Cancel</button>
-                <button type="submit" class="btn btn-primary">${isNew ? "Create" : crew.length > 1 ? `Save for all ${crew.length}` : "Save"}</button>
+                <button type="submit" class="btn btn-primary">${isNew ? "Create" : live0 > 1 ? `Save for all ${live0}` : "Save"}</button>
             </div>
         </form>`,
         onMount(root) {
@@ -508,14 +720,15 @@ function openJobEditor(j, preset) {
             let kind = kind0;
             const vpE = venuePicker(root, "je-venue");
             vpE.set(jobVenueList(j));
+            bindPlan(root, $r("#je-gearplan"));
             root.addEventListener("click", async e => {
                 const k = e.target.closest("[data-je-kind]");
                 if (k) { closeDynModal(); return openJobEditor(null, { ...(preset || {}), kind: k.dataset.jeKind, date: $r("#je-date").value }); }
                 if (e.target.id === "je-mp-add") { manpower.push({ role: "", qty: 1 }); $r("#je-mp").innerHTML = mpHtml(); return; }
                 const rm = e.target.closest("[data-mp-rm]");
                 if (rm) { manpower.splice(+rm.dataset.mpRm, 1); $r("#je-mp").innerHTML = mpHtml(); return; }
-                if (e.target.id === "je-confirm-all") { crew.forEach(c => { c._st = "C"; }); $r("#je-crew").innerHTML = crewHtml(); return; }
-                                if (e.target.id === "je-repeat") { closeDynModal(); return openRepeatJob(j); }
+                if (e.target.id === "je-confirm-all") { live().forEach(c => { c._st = "C"; c._touched = true; }); $r("#je-crew").innerHTML = crewHtml(); return; }
+                if (e.target.id === "je-repeat") { closeDynModal(); return openRepeatJob(j); }
                 if (e.target.id === "je-delete") {
                     if (!(await uiConfirm({ title: `Delete ${j.title}?`, danger: true, confirmText: "Delete",
                         message: crew.length ? `${plural(crew.length, "person")} come off it. Anyone with nothing else that day goes back to "available".` : "Nobody is booked on it." }))) return;
@@ -533,9 +746,9 @@ function openJobEditor(j, preset) {
             });
             root.addEventListener("change", e => {
                 const c = e.target.dataset.crewRole; if (c !== undefined) crew[+c].role = e.target.value.trim().toUpperCase();
-                if (e.target.id === "je-showst") { crew.forEach(x => { x._st = e.target.value; }); const box = $r("#je-crew"); if (box) box.innerHTML = crewHtml(); return; }
+                if (e.target.id === "je-showst") { live().forEach(x => { x._st = e.target.value; x._touched = true; }); const box = $r("#je-crew"); if (box) box.innerHTML = crewHtml(); return; }
                 const st = e.target.dataset.crewSt, iv = e.target.dataset.crewIntern;
-                if (st !== undefined) crew[+st]._st = e.target.value;
+                if (st !== undefined) { crew[+st]._st = e.target.value; crew[+st]._touched = true; }
                 if (iv !== undefined) crew[+iv].intern = e.target.checked;
             });
             // v5.4: picking a name used before fills in its last times, venue, manpower and notes (change any of them, e.g. the date).
@@ -549,7 +762,7 @@ function openJobEditor(j, preset) {
                 manpower = (past.manpower || []).map(x => ({ ...x })); $r("#je-mp").innerHTML = mpHtml();
                 toast(`Filled in from ${past.title} on ${fmtDay(past.month, jobDay(past))} - change anything you need`);
             });
-            $r("#je-form").addEventListener("submit", async e => {
+            onSubmit($r("#je-form"), async e => {
                 e.preventDefault();
                 const title = $r("#je-title").value.trim(), date = $r("#je-date").value;
                 const start = parseTime($r("#je-start").value), end = parseTime($r("#je-end").value), venues = vpE.get(), venue = fmtVenues(venues);
@@ -558,63 +771,72 @@ function openJobEditor(j, preset) {
                 if (!start) return err("Start time: e.g. 1400.");
                 if (!end) return err("End time: e.g. 1700 (0000 = midnight).");
                 if (kind === "show" && !venue) return err("Choose the venue.");
-                if (crew.some(c => !c.role)) return err("Every booked person needs a role.");
+                if (live().some(c => !c.role)) return err("Every booked person needs a role.");
                 { const mpErr = manpowerProblem(manpower, j ? (j.manpower || []).map(x => x.role) : []); if (mpErr) return err(mpErr); }
                 if (!isNew && date !== j.date) return err("To move a show to another date, create it on the new date and book people there.");
                 // v7.0: what changed per person on this show (role, status, own call times, intern, gear note)
                 const crewPatch = {};
                 if (!isNew) for (let i = 0; i < crew.length; i++) {
-                    const c = crew[i], o = (j.crew || []).find(x => x.uid === c.uid) || {}, p = {};
+                    const c = crew[i];
+                    if (!isLive(c)) continue;
+                    const o = (j.crew || []).find(x => x.uid === c.uid) || {}, p = {};
                     if (c.role !== o.role) p.role = c.role;
-                    if (c._st !== (crewStatus(j, c.uid) === "C" ? "C" : "S") || !["S", "C"].includes(o.st)) p.st = c._st;   // an older entry gets its own status written the first time the show is saved
+                    const now = crewStatus(j, c.uid);
+                    if (c._touched && c._st !== now) p.st = c._st;
+                    else if (!["S", "C"].includes(o.st) && ["S", "C"].includes(now)) p.stIfNone = now;   // an older entry gets its own status written the first time the show is saved
                     const ct = parseCallTimes(c._ct);
                     if (ct.error) return err(`${c.name}: ${ct.error}`);
-                    if (JSON.stringify(ct.list) !== JSON.stringify(o.ct || [])) p.ct = ct.list;
+                    if (fmtCallTimes(ct.list) !== fmtCallTimes(o.ct)) p.ct = ct.list;
                     if (!!c.intern !== !!o.intern) p.intern = !!c.intern;
                     if ((c.gear || "") !== (o.gear || "")) p.gear = c.gear || "";
                     if (Object.keys(p).length) crewPatch[c.uid] = p;
                 }
-                const data = { title, start, end, venue, venues, breakH: +$r("#je-break").value || 0, notes: $r("#je-notes").value.trim(), gearPlan: $r("#je-gearplan").value.split("\n").map(x => x.trim()).filter(Boolean).slice(0, 40).map(x => x.slice(0, 80)), sheetNote: $r("#je-sheetnote").value.trim(), ctOk: !!$r("#je-ctok").checked, showSt: $r("#je-showst").value === "C" ? "C" : "S", manpower: manpower.filter(x => x.role).map(x => ({ role: x.role, qty: x.qty })),
+                const data = { title, start, end, venue, venues, breakH: +$r("#je-break").value || 0, notes: $r("#je-notes").value.trim(), gearPlan: readPlan(root).filter(r => r.name).slice(0, PLAN_ROWS).map(planLine), sheetNote: $r("#je-sheetnote").value.trim(), ctOk: !!$r("#je-ctok").checked, showSt: $r("#je-showst").value === "C" ? "C" : "S", manpower: manpower.filter(x => x.role).map(x => ({ role: x.role, qty: x.qty })),
                     updatedBy: myEmail(), updatedAt: nowIso() };
+                if (isNew && await alreadySaved("jobs")) { closeDynModal(); return toast(`${title} created`); }
                 const ops = [];
-                if (isNew) ops.push({ op: "set", col: "jobs", id: store.newId("jobs"), data: { ...data, kind, date, month: date.slice(0, 7), crew: [], crewUids: [], createdBy: myEmail(), createdAt: nowIso() } });
+                let editOp = null;
+                if (isNew) ops.push({ op: "set", col: "jobs", id: formId("jobs"), data: { ...data, kind, date, month: date.slice(0, 7), crew: [], crewUids: [], createdBy: myEmail(), createdAt: nowIso() } });
                 else {
                     const changes = [];
                     ["title", "start", "end", "venue", "notes", "sheetNote"].forEach(k => { if ((j[k] || "") !== data[k]) changes.push({ field: k, from: j[k] || "", to: data[k] }); });
                     if (JSON.stringify(j.manpower || []) !== JSON.stringify(data.manpower)) changes.push({ field: "manpower", from: (j.manpower || []).map(x => x.qty + x.role).join(" "), to: data.manpower.map(x => x.qty + x.role).join(" ") });
-                    if ((j.gearPlan || []).join("\n") !== data.gearPlan.join("\n")) changes.push({ field: "gear pre-list", from: (j.gearPlan || []).length + " lines", to: data.gearPlan.length + " lines" });
+                    if (planText(j.gearPlan) !== planText(data.gearPlan)) changes.push({ field: "gear pre-list", from: (j.gearPlan || []).length + " lines", to: data.gearPlan.length + " lines" });
                     if (showSt0 !== data.showSt) changes.push({ field: "show status", from: showSt0 === "C" ? "Confirmed" : "Not confirmed", to: data.showSt === "C" ? "Confirmed" : "Not confirmed" });
                     if (!!j.ctOk !== data.ctOk) changes.push({ field: "call time confirmed", from: j.ctOk ? "yes" : "no", to: data.ctOk ? "yes" : "no" });
                     if ((+j.breakH || 0) !== data.breakH) changes.push({ field: "break", from: (+j.breakH || 0) + "H", to: data.breakH + "H" });
-                    const roleChanges = crew.filter(c => crewPatch[c.uid] && crewPatch[c.uid].role !== undefined);
-                    const crewTouched = Object.keys(crewPatch).length > 0;
-                    if (!changes.length && !crewTouched) return closeDynModal();
-                    if (changes.length && crew.length > 1 && !(await uiConfirm({ title: `Update ${j.title} for everyone?`, confirmText: `Update all ${crew.length}`,
-                        message: `${changes.map(c => `${c.field}: ${c.field === "start" || c.field === "end" ? fmtTime(c.from) : c.from || "(blank)"} → ${c.field === "start" || c.field === "end" ? fmtTime(c.to) : c.to || "(blank)"}`).join("\n")}\n\nEveryone booked sees the new details:\n${crew.map(c => "• " + c.name).join("\n")}` }))) return;
-                    // B7: crew roles changed here are applied to the stored crew (read inside the save), so someone booked or
-                    // taken off meanwhile isn't undone; with no role change the crew isn't written at all.
-                    if (crewTouched) ops.push({ op: "read", reads: [["jobs", j.id]], build: ([d]) => { if (!d) throw new Error(SHOW_GONE); return [{ op: "update", col: "jobs", id: j.id,
-                        data: { ...data, crew: (d.crew || []).map(c => crewPatch[c.uid] ? { ...c, ...crewPatch[c.uid] } : c) } }]; } });
-                    else ops.push({ op: "update", col: "jobs", id: j.id, data });
-                    // a person's day is Confirmed when any of their shows that day is, otherwise Soft
-                    Object.keys(crewPatch).filter(u => crewPatch[u].st).forEach(uid => {
-                        const c = crew.find(x => x.uid === uid), others = jobsOfPerson(uid, j.date).filter(x => x.id !== j.id);
-                        const kind = crewPatch[uid].st === "C" || others.some(x => crewStatus(x, uid) === "C") ? "C" : "S";
-                        const row = { uid, name: c.name, casualId: c.casualId || "", doc: availGrid.find(d => d.uid === uid && d.month === j.month) || null };
-                        if (dayState(row.doc, jobDay(j)) !== kind) ops.push(dayStateOp(row, jobDay(j), kind, j.month));
-                    });
+                    const people = live(), roleChanges = people.filter(c => crewPatch[c.uid] && crewPatch[c.uid].role !== undefined);
+                    // Only what was changed in this window is saved; the rest of the show stays as it is stored.
+                    const mine = jobChangedFields(j, data, showSt0);
+                    if (!Object.keys(mine).length && !Object.keys(crewPatch).length) return closeDynModal();
+                    if (changes.length && people.length > 1 && !(await uiConfirm({ title: `Update ${j.title} for everyone?`, confirmText: `Update all ${people.length}`,
+                        message: `${changes.map(c => `${c.field}: ${c.field === "start" || c.field === "end" ? fmtTime(c.from) : c.from || "(blank)"} → ${c.field === "start" || c.field === "end" ? fmtTime(c.to) : c.to || "(blank)"}`).join("\n")}\n\nEveryone booked sees the new details:\n${people.map(c => "• " + c.name).join("\n")}` }))) return;
+                    editOp = jobEditOp(j, mine, crewPatch, people);
+                    ops.push(editOp);
                     ops.push(makeLog("Show details changed", { label: `${title} · ${fmtDay(j.month, jobDay(j))}` }, changes.map(c => ({ field: c.field, from: String(c.from), to: String(c.to) })),
-                        `${plural(crew.length, "person")} updated${roleChanges.length ? ` · roles: ${roleChanges.map(c => `${c.name} ${c.role}`).join(", ")}` : ""}${Object.values(crewPatch).some(p => p.st) ? " · status changed" : ""}`));
+                        `${plural(people.length, "person")} updated${roleChanges.length ? ` · roles: ${roleChanges.map(c => `${c.name} ${c.role}`).join(", ")}` : ""}${Object.values(crewPatch).some(p => p.st) ? " · status changed" : ""}`));
                 }
-                ops.push(...listAddOps({ [kind === "show" ? "titles" : "maintTitles"]: [title], roles: [...data.manpower.map(x => x.role), ...crew.map(c => c.role)], times: [start, end] }));
+                ops.push(...listAddOps({ [kind === "show" ? "titles" : "maintTitles"]: [title], roles: [...data.manpower.map(x => x.role), ...live().map(c => c.role)], times: [start, end] }));
                 if (venue && typeof venuesAddOps === "function") ops.push(...venuesAddOps(venues));
                 if (isNew) ops.push(makeLog(kind === "show" ? "Show created" : "Maintenance call created", { label: `${title} · ${fmtDay(date.slice(0, 7), date.slice(8))}` }, [], `${fmtTime(start)}–${fmtTime(end)}${venue ? " @ " + venue : ""}`));
                 try {
-                    await commitOps(ops);
+                    // Someone else changed the same box while this window was open: show both and let the person choose, then save again.
+                    for (;;) {
+                        try { await commitOps(ops); break; }
+                        catch (er) {
+                            if (!er || !er.jobConflicts || !editOp) throw er;
+                            for (const c of er.jobConflicts) editOp.settle(c, await uiConfirm({ title: `Someone else changed “${c.label}”`, confirmText: "Keep mine", cancelText: "Keep theirs",
+                                message: `While you had this show open, someone else changed it too.\n\nYours: ${c.mine || "(blank)"}\nTheirs: ${c.theirs || "(blank)"}` }));
+                            if (editOp.empty()) { closeDynModal(); return toast("Nothing of yours left to save: theirs was kept."); }
+                            ops.filter(o => o.col === "logs").forEach(o => { o.data.changes = (o.data.changes || []).filter(x => !editOp.dropped.includes(x.field)); });
+                        }
+                    }
                     sendNotes(ops);
                     Roster.push(isNew ? date.slice(0, 7) : j.month);
                     closeDynModal();
-                    toast(isNew ? `${title} created` : `${title} updated${crew.length > 1 ? ` for ${plural(crew.length, "person")}` : ""}`);
+                    const left = editOp ? editOp.leftOut : [];
+                    toast(isNew ? `${title} created` : `${title} updated${live0 > 1 ? ` for ${plural(live0, "person")}` : ""}`);
+                    if (left.length) toast(`${left.join(", ")} withdrew or came off this show a moment ago, so nothing was changed for them.`, "err", 8000);
                 } catch (er) { err(friendlyError(er)); }
             });
         }
@@ -636,12 +858,12 @@ function repeatDates(from, mode, count, picked) {
         const d = new Date(from + "T00:00:00");
         if (mode === "month") { d.setMonth(d.getMonth() + i); if (d.getDate() !== +from.slice(8)) continue; }   // e.g. no 31 Feb
         else d.setDate(d.getDate() + step * i);
-        out.push(d.toLocaleDateString("en-CA"));
+        out.push(`${d.getFullYear()}-${dd(d.getMonth() + 1)}-${dd(d.getDate())}`);
     }
     return out;
 }
 function openRepeatJob(j) {
-    if (!j || !canBook()) return;
+    if (!j || !mayJobs()) return;
     const picked = [];
     const what = j.kind === "show" ? "show" : "call";
     showModal({
@@ -690,7 +912,7 @@ function openRepeatJob(j) {
                 const rm = e.target.closest("[data-rp-rm]");
                 if (rm) { picked.splice(picked.indexOf(rm.dataset.rpRm), 1); paint(); }
             });
-            $r("#rp-form").addEventListener("submit", async e => {
+            onSubmit($r("#rp-form"), async e => {
                 e.preventDefault();
                 const ds = dates();
                 if (!ds.length) return err("Add at least one date.");
@@ -717,8 +939,18 @@ function openRepeatJob(j) {
 }
 
 async function deleteJob(j) {
+    if (!can("avail", "jobsDelete")) return false;
+    if (!mayConfirm() && (j.crew || []).some(c => crewStatus(j, c.uid) === "C")) { toast(CONFIRM_OFF, "err", 8000); return false; }
     // K4: the show is read inside the save: if someone changed who is on it since this editor opened, those people would
     // stay booked on nothing, so the delete is refused and the person reopens it.
+    // B36: gear that is still out would have no show to be signed in from. A finished list stays in Show Sign-Out as a record.
+    let list = null;
+    try { list = await store.getDoc("shows", jobShowId(j)); }
+    catch (err) {
+        if (!err || err.code !== "permission-denied") { toast(friendlyError(err), "err"); return false; }
+        toast(`${j.title} has a gear list you can't open. Ask an Admin to delete the show.`, "err"); return false;
+    }
+    if (list && list.status === "out") { toast(`The gear for ${j.title} is still signed out. Sign it in first, then delete the show.`, "err", 8000); return false; }
     const crewKey = x => uniq((x.crew || []).map(c => c.uid)).sort().join();
     const ops = [{ op: "read", reads: [["jobs", j.id]], build: ([d]) => {
         if (!d) throw new Error(`${j.title} was already deleted by someone else.`);
@@ -726,12 +958,9 @@ async function deleteJob(j) {
         return [{ op: "delete", col: "jobs", id: j.id }];
     } }];
     try {
-        (j.crew || []).forEach(c => {
-            const others = jobsOfPerson(c.uid, j.date).filter(x => x.id !== j.id);
-            const doc = availGrid.find(d => d.uid === c.uid && d.month === j.month) || null;
-            // B8: a month record that isn't loaded here is read inside the save (dayStateOp)
-            if (!others.length && (!doc || ["S", "C"].includes(dayState(doc, jobDay(j))))) ops.push(dayStateOp({ uid: c.uid, name: c.name, casualId: c.casualId, doc }, jobDay(j), "", j.month));
-        });
+        // still on another show or call that day: the day takes the status of what is left, as the database has it now
+        const others = (j.crew || []).length ? (await store.getAll("jobs", { where: [["date", "==", j.date]] })).filter(x => x.id !== j.id) : [];
+        (j.crew || []).forEach(c => ops.push(leaveDayOp(c.uid, j, dayKindOf(others.filter(x => (x.crewUids || []).includes(c.uid)), c.uid))));
         await commitOps([...ops, makeLog(j.kind === "show" ? "Show deleted" : "Maintenance call deleted", { label: `${j.title} · ${fmtDay(j.month, jobDay(j))}` }, [], `${plural((j.crew || []).length, "person")} taken off`)]);
         sendNotes(ops);
         Roster.push(j.month);
@@ -744,29 +973,35 @@ async function deleteJob(j) {
 async function addPersonToJob(j, uid, role) {
     const doc = availGrid.find(d => d.uid === uid && d.month === j.month);
     const person = rosterPeople().find(r => r.uid === uid) || { uid, name: (doc && doc.name) || "?", casualId: (doc && doc.casualId) || "", doc };
-    if (j.kind === "show" && jobsOfPerson(uid, j.date).some(x => x.kind === "show")) return toast(`${person.name} is already on a show that day.`, "err");
+    if (j.kind === "show" && jobsOfPerson(uid, j.date).some(x => x.kind === "show" && ["S", "C"].includes(crewStatus(x, uid)))) return toast(`${person.name} is already on a show that day.`, "err");
     const st = dayState(person.doc, jobDay(j));
     // v7.1: a show marked Confirmed / Not confirmed gives its status to anyone added to it
-    const state = j.showSt === "C" ? "C" : j.showSt === "S" ? "S" : (st === "C" ? "C" : "S");
+    // ...and a day already confirmed without any show stays confirmed
+    const alone = st === "C" && !jobsOfPerson(uid, j.date).some(x => ["S", "C"].includes(crewStatus(x, uid)));
+    const state = !mayConfirm() ? (st === "C" ? "C" : "S") : alone ? "C" : j.kind === "show" ? showStatusOf(j) : (j.showSt === "C" ? "C" : "S");
     return saveDay(person, jobDay(j), state, { job: j, role: role.toUpperCase() }, jobsOfPerson(uid, j.date));
 }
 
 // v7.1: one tap on the show: every booked person becomes Confirmed ("C") or Soft ("S"), and the show remembers it, so people added later
 // get the same status. The job is rewritten once (read inside the save) and each person's day follows, like the Edit window does.
 async function setShowStatus(j, st) {
+    if (!mayConfirm()) return toast(CONFIRM_OFF, "err", 8000);
     const live = (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid)));
-    const ops = [{ op: "read", reads: [["jobs", j.id]], build: ([d]) => { if (!d) throw new Error(SHOW_GONE);
-        return [{ op: "update", col: "jobs", id: j.id, data: { showSt: st, crew: (d.crew || []).map(c => live.some(x => x.uid === c.uid) ? { ...c, st } : c), updatedBy: myEmail(), updatedAt: nowIso() } }]; } }];
-    live.forEach(c => {
-        const others = jobsOfPerson(c.uid, j.date).filter(x => x.id !== j.id);
-        const kind = st === "C" || others.some(x => crewStatus(x, c.uid) === "C") ? "C" : "S";
-        const row = { uid: c.uid, name: c.name, casualId: c.casualId || "", doc: availGrid.find(d => d.uid === c.uid && d.month === j.month) || null };
-        if (dayState(row.doc, jobDay(j)) !== kind) ops.push(dayStateOp(row, jobDay(j), kind, j.month));
-    });
+    const notes = [];
+    // v7.1.1: everyone's month record is read inside the save too, so someone who withdraws at that very moment is not booked again
+    const ops = [{ op: "read", book: j.month, notes, reads: [["jobs", j.id], ...live.map(c => ["avail", `${c.uid}_${j.month}`])], build: ([d, ...av]) => {
+        notes.length = 0;
+        if (!d) throw new Error(SHOW_GONE);
+        const sts = {}, rows = {};
+        live.forEach((c, i) => { if ((d.crew || []).some(x => x.uid === c.uid)) { sts[c.uid] = st; rows[c.uid] = av[i]; } });
+        const { writes, out } = crewStatusWrites(j, sts, rows, notes);
+        return [{ op: "update", col: "jobs", id: j.id, data: { showSt: st, crew: (d.crew || []).map(c => sts[c.uid] && !out.includes(c.uid) ? { ...c, st } : c), updatedBy: myEmail(), updatedAt: nowIso() } }, ...writes];
+    } }];
     ops.push(makeLog(st === "C" ? "Show confirmed" : "Show set to not confirmed", { label: `${j.title} · ${fmtDay(j.month, jobDay(j))}` }, [{ field: "status", from: showConfirmed(j) ? "Confirmed" : "Not confirmed", to: st === "C" ? "Confirmed" : "Not confirmed" }], `${plural(live.length, "person")} now ${st === "C" ? "Confirmed" : "Soft"}`));
     try { await commitOps(ops); sendNotes(ops); Roster.push(j.month); toast(st === "C" ? `${j.title}: everyone is Confirmed` : `${j.title}: everyone is Soft`); }
     catch (er) { toast(friendlyError(er), "err"); }
 }
+const bookedOn = j => (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid))).length;   // people who withdrew are not counted
 const showStatusOf = j => (j.crew || []).some(c => ["S", "C"].includes(crewStatus(j, c.uid))) ? (showConfirmed(j) ? "C" : "S") : (j.showSt === "C" ? "C" : "S");
 
 // ---------- compiled list: Shows tab (Admin / Co-Admin) ----------
@@ -791,31 +1026,32 @@ function jobsHtml() {
                 <td class="nowrap">${canBook() ? `<button type="button" class="btn btn-sm" data-jb-day="${esc(c.uid)}" data-day="${jobDay(j)}">Booking…</button>
                 <button type="button" class="btn btn-sm btn-danger" data-jb-remove="${esc(j.id)}" data-uid="${esc(c.uid)}">Remove</button>` : ""}</td></tr>`;
         }).join("");
-        const free = people.filter(r => dayState(r.doc, jobDay(j)) === "A" && !(j.crewUids || []).includes(r.uid) && !(j.kind === "show" && jobsOfPerson(r.uid, j.date).some(x => x.kind === "show")));
-        return `<div class="asset-group job-group vn-edge kind-${j.kind} ${open ? "open" : ""}"${venueStyle(j)}>
+        const free = people.filter(r => !r.off && dayState(r.doc, jobDay(j)) === "A" && !(j.crewUids || []).includes(r.uid) && !(j.kind === "show" && jobsOfPerson(r.uid, j.date).some(x => x.kind === "show")));
+        return `<div class="asset-group job-group vn-edge kind-${esc(j.kind)} ${open ? "open" : ""}"${venueStyle(j)}>
             <button type="button" class="group-head job-head" data-jb-toggle="${esc(j.id)}" aria-expanded="${open}">
                 <span class="chev ${open ? "open" : ""}">▶</span>
                 <span class="job-date">${esc(fmtDay(m, jobDay(j)))}</span>
-                <span class="kind-chip ${j.kind}">${j.kind === "show" ? "Show" : "Maint."}</span>
+                <span class="kind-chip ${esc(j.kind)}">${j.kind === "show" ? "Show" : "Maint."}</span>
                 <span class="job-title"><b>${esc(j.title)}</b><span class="u-sub">${esc(fmtRange(j))}${j.venue ? " · " + venueTag(j.venue) : ""}${j.notes ? " · " + esc(j.notes) : ""}</span></span>
                 <span class="mp-chips">${fillChips(j) || `<span class="muted small">no manpower set</span>`}</span>
-                <span class="job-count">${(j.crew || []).length} booked</span>
+                <span class="job-count">${bookedOn(j)} booked</span>
             </button>
             ${j.kind === "show" ? (() => { const sc = showStatusOf(j), n = (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid))).length;
                 return `<div class="job-status"><span class="chip cs-${sc}">${sc === "C" ? "Show confirmed" : "Not confirmed"}</span>
-                    ${canBook() ? (sc === "C" ? `<button type="button" class="link-btn" data-jb-setst="S" data-jb-id="${esc(j.id)}">Set to not confirmed</button>`
+                    ${mayConfirm() ? (sc === "C" ? `<button type="button" class="link-btn" data-jb-setst="S" data-jb-id="${esc(j.id)}">Set to not confirmed</button>`
                         : `<button type="button" class="btn btn-sm btn-primary" data-jb-setst="C" data-jb-id="${esc(j.id)}">${n ? `Confirm all (${n})` : "Mark confirmed"}</button>`) : ""}</div>`; })() : ""}
+            ${findCrewHtml(j)}
             ${open ? `<div class="job-body">
                 <table class="data-table compact"><thead><tr><th>Person</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>${crewRows || `<tr><td colspan="4" class="empty-cell">Nobody booked yet</td></tr>`}</tbody></table>
                 ${canBook() ? `<div class="job-actions">
                     <form class="job-add" data-jb-add="${esc(j.id)}">
-                        <select data-jb-person aria-label="Person to add"><option value="">+ Add someone free that day…</option>${free.map(r => `<option value="${esc(r.uid)}">${esc(r.name)}${r.roles.length ? " (" + r.roles.join(" ") + ")" : ""} · ${esc(fmtWindow(dayTimes(r.doc, jobDay(j))))}</option>`).join("")}</select>
+                        <select data-jb-person aria-label="Person to add"><option value="">+ Add someone free that day…</option>${free.map(r => `<option value="${esc(r.uid)}">${esc(r.name)}${r.roles.length ? " (" + r.roles.map(esc).join(" ") + ")" : ""} · ${esc(fmtWindow(dayTimes(r.doc, jobDay(j))))}</option>`).join("")}</select>
                         <input type="text" data-combo="crewRole" data-jb-role placeholder="Role" aria-label="Role" autocomplete="off">
-                        <button type="submit" class="btn btn-sm">${j.showSt === "C" ? "Add (confirmed)" : "Add (soft)"}</button>
+                        <button type="submit" class="btn btn-sm">${j.showSt === "C" && mayConfirm() ? "Add (confirmed)" : "Add (soft)"}</button>
                     </form>
                     <span class="acc-spacer"></span>
-                    <button type="button" class="btn btn-sm" data-jb-repeat="${esc(j.id)}">Repeat…</button>
-                    <button type="button" class="btn btn-sm" data-jb-edit="${esc(j.id)}">Edit details${(j.crew || []).length > 1 ? ` (all ${(j.crew || []).length})` : ""}</button>
+                    ${mayJobs() ? `<button type="button" class="btn btn-sm" data-jb-repeat="${esc(j.id)}">Repeat…</button>
+                    <button type="button" class="btn btn-sm" data-jb-edit="${esc(j.id)}">Edit details${bookedOn(j) > 1 ? ` (all ${bookedOn(j)})` : ""}</button>` : ""}
                 </div>` : ""}
             </div>` : ""}
         </div>`;
@@ -826,14 +1062,14 @@ function jobsHtml() {
         return Object.entries(t).sort().map(([r, n]) => `<span class="mp-chip">${esc(r)} ${n}</span>`).join("");
     })();
     return `<div class="filter-bar">
-        <input type="search" id="av-search" class="filter-input" placeholder="Search show, venue, person, role…" value="${esc(availQuery)}">
-        ${canBook() ? `<button type="button" class="btn btn-primary" data-jb-new="show">+ New show</button><button type="button" class="btn" data-jb-new="maint">+ Maintenance call</button>` : ""}
+        <input type="search" id="av-search" aria-label="Search shows" class="filter-input" placeholder="Search show, venue, person, role…" value="${esc(availQuery)}">
+        ${mayJobs() ? `<button type="button" class="btn btn-primary" data-jb-new="show">+ New show</button><button type="button" class="btn" data-jb-new="maint">+ Maintenance call</button>` : ""}
     </div>
     <p class="muted small">${plural(monthJobs.filter(j => j.kind === "show").length, "show")} · ${plural(monthJobs.filter(j => j.kind === "maint").length, "maintenance call")} this month ${totals ? "· booked person-days by role: " + totals : ""}</p>
     ${loose.length ? `<div class="panel needs-details"><h4 class="dm-h">Needs details <span class="muted small">booked days not attached to a show or call (e.g. booked before the show was added)</span></h4>
         <ul class="av-book-list">${loose.map(x => `<li><span class="chip st-${x.st}">${x.st === "C" ? "Confirmed" : "Soft"}</span> ${esc(fmtDay(m, x.day))} · <b>${esc(x.d.name)}</b>
-            ${canBook() ? `<button type="button" class="link-btn" data-jb-day="${esc(x.d.uid)}" data-day="${x.day}">Add details</button>` : ""}</li>`).join("")}</ul></div>` : ""}
-    <div class="job-list">${groups || `<div class="empty-state">${monthJobs.length ? "Nothing matches your search." : `No shows or calls in ${esc(monthTitle(m))} yet.${canBook() ? " Click a day in the Team roster, or use <b>+ New show</b>." : ""}`}</div>`}</div>`;
+            ${canBook() ? `<button type="button" class="link-btn" data-jb-day="${esc(x.d.uid)}" data-day="${esc(x.day)}">Add details</button>` : ""}</li>`).join("")}</ul></div>` : ""}
+    <div class="job-list">${groups || `<div class="empty-state">${monthJobs.length ? "Nothing matches your search." : `No shows or calls in ${esc(monthTitle(m))} yet.${mayJobs() ? " Tap a day in the Team roster, or use <b>+ New show</b>." : ""}`}</div>`}</div>`;
 }
 
 (function bindJobs() {
@@ -864,20 +1100,30 @@ function jobsHtml() {
         const uid = f.querySelector("[data-jb-person]").value, role = f.querySelector("[data-jb-role]").value.trim();
         if (!uid) return toast("Pick someone to add.", "err");
         if (!role) return toast("Give them a role.", "err");
-        await addPersonToJob(j, uid, role);
+        await submitOnce(f, e, () => addPersonToJob(j, uid, role));
     });
 })();
 
 // ---------- member view helpers ----------
+// B27: what was set for this person on this show: their own call times, Intern and the gear note ("" when nothing was).
+const myEntry = j => (j.crew || []).find(c => authUser && c.uid === authUser.uid) || {};
+function myCallHtml(j) {
+    const c = myEntry(j), bits = [];
+    if ((c.ct || []).length) bits.push(`Your call time <b>${esc(fmtCallTimes(c.ct))}</b>${j.ctOk ? "" : ` <span class="muted">(to be confirmed)</span>`}`);
+    if (c.intern) bits.push("Intern");
+    if (c.gear) bits.push(`Your gear: <b>${esc(c.gear)}</b>`);
+    return bits.length ? `<div class="my-call">${bits.join(" · ")}</div>` : "";
+}
 function myJobsOn(date) { return myJobs.filter(j => j.date === date).sort((a, b) => (a.kind === "show" ? 0 : 1) - (b.kind === "show" ? 0 : 1)); }
 function myBookingDetailHtml(b) {
     const js = myJobsOn(b.date);
     if (!js.length) return `<div class="u-sub">Details to follow</div>`;
     return js.map(j => {
-        const team = (j.crew || []).filter(c => c.uid !== authUser.uid);
-        return `<div class="my-job vn-edge kind-${j.kind}"${venueStyle(j)}><b>${esc(j.title)}</b>${j.kind === "maint" ? ` <span class="kind-chip maint">Maint.</span>` : ""}
+        const team = shownCrew(j).filter(c => c.uid !== authUser.uid);
+        return `<div class="my-job vn-edge kind-${esc(j.kind)}"${venueStyle(j)}><b>${esc(j.title)}</b>${j.kind === "maint" ? ` <span class="kind-chip maint">Maint.</span>` : ""}
             <div class="u-sub">${esc(fmtRange(j))}${j.venue ? " · " + venueTag(j.venue) : ""} · you: <b>${esc(crewRoleOf(j, authUser.uid))}</b></div>
-            ${j.notes ? `<div class="u-sub">${esc(j.notes)}</div>` : ""}
+            ${myCallHtml(j)}
+            ${shownNotes(j) ? `<div class="u-sub">${esc(shownNotes(j))}</div>` : ""}
             ${team.length ? `<details class="my-team"><summary>Team (${team.length})</summary><ul>${team.map(c => `<li>${esc(c.name)} - ${esc(c.role)}</li>`).join("")}</ul></details>` : ""}</div>`;
     }).join("");
 }

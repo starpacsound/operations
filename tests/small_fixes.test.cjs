@@ -19,20 +19,26 @@ const check = (name, ok) => { ok ? pass++ : fail++; console.log((ok ? "PASS " : 
     // What firestore.rules decides, written out from the rules file: can(m, f) is `perm.m.f == true` (missing = off),
     // isRackArrange reads rack.arrange with a default of true for Co-Admins, and a show list is readable with
     // avail viewAll / book as well as events viewAll.
+    // v7.3: the ticks for things everybody could already do read as on when nothing is stored, and the ones that used to be blocked for
+    // Members count for a Member only in a profile saved since (permV 2).
     const g = (u, m, f) => (((u.perm || {})[m] || {})[f]);
+    const ON = ["check.roundStart", "check.roundFinish", "maintenance.send", "maintenance.fix", "loans.approve", "loans.receive", "loans.cancel", "loans.ownCancel", "loans.ownMove", "loans.ownDate",
+        "shows.shared", "shows.sharedIn", "shows.venue", "avail.confirm", "avail.jobs", "avail.jobsDelete", "avail.roles", "avail.remind", "avail.withdraw", "avail.push"];
+    const OPENED = ["shows.viewAll", "shows.others", "rack.arrange", "net.manage", "admin.conditions", "avail.softAlert"];
     const rulesCan = (u, m, f) => {
         if (u.role === "Admin") return true;
-        if (m === "rack" && f === "arrange") return u.role === "Co-Admin" && (g(u, m, f) === undefined ? true : g(u, m, f) === true);
-        if (u.role === "Member" && m === "admin") return false;
+        if (u.role === "Member" && OPENED.includes(m + "." + f) && u.permV !== 2) return false;
+        if (ON.includes(m + "." + f) && g(u, m, f) === undefined) return true;
+        if (m === "catalogue" && f === "history") return u.role === "Co-Admin" && g(u, m, f) === undefined ? true : g(u, m, f) === true;   // v7.3, the same default
+        if (m === "rack" && f === "arrange") return u.role === "Co-Admin" && g(u, m, f) === undefined ? true : g(u, m, f) === true;
+        if (u.role === "Member" && ((m === "admin" && f !== "conditions") || (m === "avail" && f === "publish"))) return false;
         if (m === "events" && f === "viewAll") return g(u, m, f) === true || g(u, "avail", "viewAll") === true || g(u, "avail", "book") === true;
-        if (u.role === "Member" && m === "shows" && f === "viewAll") return false;
         return g(u, m, f) === true;
     };
     const srv = [];
     // Every tick the rules read: the srv ones, plus "See Confirmed & Repairing lists", which opens the ticket list.
     PERM_MODULES.forEach(m => m.features.forEach(f => { if (f.srv || (m.key === "maintenance" && f.key === "viewWork")) srv.push([m.key, f.key]); }));
-    // What the screen offers: core.js's canArrange (Co-Admins unless unticked) for arrange, can() for the rest.
-    const screen = (u, p, m, f) => m === "rack" && f === "arrange" ? (u.role === "Admin" || (u.role === "Co-Admin" && p.rack.arrange !== false)) : !!p[m][f];
+    const screen = (u, p, m, f) => !!p[m][f];
     const profiles = {
         "Co-Admin approved before v5.18 (no arrange, no Calendar / Networks / Guides rows)": { role: "Co-Admin", perm: {
             catalogue: { view: true, addDetailed: true, addGeneral: true, delete: false }, rack: { view: true },
@@ -45,7 +51,9 @@ const check = (name, ok) => { ok ? pass++ : fail++; console.log((ok ? "PASS " : 
         "v3 Member": { role: "Member", tabs: { shows: true }, can: { viewAllShows: true } },
         "pending sign-up (empty perm)": { role: "Member", perm: {} },
         "Co-Admin with a junk value": { role: "Co-Admin", perm: { catalogue: { delete: "yes" }, rack: { arrange: 1 } } },
-        "Member with arrange ticked by hand": { role: "Member", perm: { rack: { view: true, arrange: true } } },
+        "Member with forgotten old values": { role: "Member", perm: { rack: { view: true, arrange: true }, shows: { viewAll: true }, net: { manage: true }, admin: { conditions: true, approve: true } } },
+        "Member given them on purpose since v7.3": { role: "Member", permV: 2, perm: { rack: { view: true, arrange: true }, shows: { viewAll: true, others: true }, net: { view: true, manage: true }, avail: { softAlert: true, publish: true }, admin: { conditions: true, approve: true } } },
+        "Co-Admin with pieces unticked": { role: "Co-Admin", permV: 2, perm: { loans: { view: true, manage: true, receive: false, ownCancel: false }, avail: { book: true, confirm: false } } },
         "Co-Admin with a full v6.7 profile": { role: "Co-Admin", perm: JSON.parse(JSON.stringify(vm.runInContext("BUILTIN_TEMPLATES['Co-Admin'].perm", ctx))) }
     };
     Object.entries(profiles).forEach(([name, u]) => {
@@ -65,6 +73,9 @@ const check = (name, ok) => { ok ? pass++ : fail++; console.log((ok ? "PASS " : 
     const full = profiles["Co-Admin with a full v6.7 profile"], fp = effectivePerm(full);
     check("B1: a full, current profile reads exactly as stored (nothing changes for it)",
         PERM_MODULES.every(m => m.features.every(f => fp[m.key][f.key] === !!full.perm[m.key][f.key])));
+    const oldFull = JSON.parse(JSON.stringify(full)); PERM_MODULES.forEach(m => m.features.forEach(f => { if (ON.includes(m.key + "." + f.key) || f.part) delete oldFull.perm[m.key][f.key]; }));
+    check("B1: a Co-Admin saved before the v7.3 pieces existed keeps every one of them",
+        PERM_MODULES.every(m => m.features.every(f => effectivePerm(oldFull)[m.key][f.key] === fp[m.key][f.key])));
 }
 
 // ---------------------------------------------------------------- K3: a people copy stamped in the future is not trusted

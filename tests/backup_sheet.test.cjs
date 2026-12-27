@@ -102,7 +102,7 @@ const LockService = { getScriptLock: () => ({
     releaseLock: () => { events.push("unlock"); }
 }) };
 const props = {};
-const PropertiesService = { getScriptProperties: () => ({ setProperty: (k, v) => { props[k] = String(v); }, getProperty: k => props[k] ?? null }) };
+const PropertiesService = { getScriptProperties: () => ({ setProperty: (k, v) => { props[k] = String(v); }, getProperty: k => props[k] ?? null, deleteProperty: k => { delete props[k]; } }) };
 const ContentService = { MimeType: { JSON: "json" }, createTextOutput: s => ({ setMimeType: () => ({ body: JSON.parse(s) }) }) };
 const cacheStore = new Map();        // the script cache: key -> { v, secs }
 const ctx = {
@@ -110,7 +110,7 @@ const ctx = {
     UrlFetchApp, LockService, PropertiesService, ContentService,
     CacheService: { getScriptCache: () => ({ get: k => cacheStore.has(k) ? cacheStore.get(k).v : null, put: (k, v, secs) => { cacheStore.set(k, { v: String(v), secs }); }, remove: k => { cacheStore.delete(k); } }) },
     ScriptApp: { getOAuthToken: () => "owner-token" },
-    SpreadsheetApp: { getActiveSpreadsheet: () => SS }
+    SpreadsheetApp: { getActiveSpreadsheet: () => SS, flush: () => { events.push("flush"); }, getUi: () => ({ alert() {} }) }
 };
 vm.createContext(ctx);
 vm.runInContext(src + "\nthis.applyItems_ = applyItems_; this.TABS = TABS; this.doPost = doPost; this.nightlySnapshot = nightlySnapshot;", ctx);
@@ -164,7 +164,7 @@ const p2Row = del.rows().find(r => r[0] === "p2") || [];
 check("P1: a batch that fails part way never loses the deleted asset (Deleted Inventory is saved first)", threw && p2Somewhere);
 check("P1: ...and the batch sent again keeps its details", p2Row[col("asset", "model")] === "Beta 58" && !inv.rows().some(r => r[0] === "p2"));
 ctx.applyItems_(SS, [{ kind: "asset", op: "delete", data: { id: "p3" } }]);
-check("P1: a delete for an asset the Sheet never had still leaves an id row in Deleted Inventory", del.rows().some(r => r[0] === "p3"));
+check("a delete for an asset the Sheet never had adds no row anywhere", !del.rows().some(r => r[0] === "p3"));
 
 // ================================================================ v6.7: Software and IPs (multi-line) through update, snapshot, delete
 const sw = "V2.14.1 Show control\nV1.0 Backup", ip = "10.0.0.5 Main\n10.0.0.6 Spare";
@@ -413,6 +413,15 @@ db.set("audits/A4", { name: "Gone", venue: "Warehouse", status: "closed", summar
 db.set("auditLines/A4_0", { roundId: "A4", part: 0, items: [aLine(7, false)] });
 out = post({ idToken: "tok-uCrew", items: [{ kind: "audit", op: "upsert", id: "A4" }] });
 check("v6.8 B5: a missing part leaves the rest of the list and the row is still written", out.ok && aud("A4")[col("audit", "notFoundItems")] === "SM58 #7 @ Rack 7");
+
+// v7.3: a Full backup by a Co-Admin only with that tick, and nobody after their last day of access
+seedBundles();
+const snapBy = (id, p) => { db.set("users/" + id, { status: "active", ...p }); cacheStore.clear(); return post({ idToken: "tok-" + id, items: [{ kind: "asset", op: "snapshot" }] }); };
+check("v7.3: a Co-Admin without the Full backup tick is refused", snapBy("uCo", { role: "Co-Admin", perm: { admin: { fullBackup: false } } }).ok === false);
+check("v7.3: ...with it, it runs", snapBy("uCo", { role: "Co-Admin", perm: { admin: { fullBackup: true } } }).ok === true);
+check("v7.3: ...a Member never, even with the value stored", snapBy("uMem", { role: "Member", perm: { admin: { fullBackup: true } } }).ok === false);
+check("v7.3: someone whose last day of access has passed is refused", /ended/.test(snapBy("uCo", { role: "Co-Admin", accessUntil: "2026-01-01", perm: { admin: { fullBackup: true } } }).error));
+check("v7.3: ...an Admin has no last day", snapBy("uAdmin", { role: "Admin", accessUntil: "2026-01-01" }).ok === true);
 
 console.log(`\n${pass}/${pass + fail} backup Sheet checks passed`);
 process.exit(fail ? 1 : 0);

@@ -2,7 +2,7 @@
 // One-way backup to Google Sheets.
 // After every successful Firestore write, the changed documents are queued here and POSTed to the
 // Apps Script web app (apps-script/Code.gs). The queue is kept in localStorage, so if the network
-// or Apps Script is down, nothing is lost: it retries every 30 s and on the next page load.
+// or Apps Script is down, nothing is lost: it retries (30 s, then longer each time, up to 15 minutes) and on the next page load.
 // The request carries the user's Firebase ID token; Apps Script verifies it before writing.
 // Data never flows back from the Sheet into the app.
 //
@@ -18,11 +18,24 @@ const Backup = (() => {
     const OLD_KEY = "sb_backup_outbox_v1";
     const keyOf = uid => "sb_backup_outbox_v2_" + uid;
     const KEEP = 5000;
+    // v7.3.2 (G14): only record numbers wait here, never what is in the record: the script reads that from the database itself. All
+    // tabs of this browser share the one list (it is read again before every change), and only one tab sends at a time. After a
+    // failure the next try waits longer each time instead of every 30 seconds without end.
+    const WAITS = [30, 60, 120, 300, 600, 900].map(s => s * 1000);
+    const slim = i => ({ kind: i.kind, op: i.op, ...(i.op === "snapshot" ? {} : { id: i.id, data: { id: i.id } }), ...(i.queuedAt ? { queuedAt: i.queuedAt } : {}),
+        ...["tries", "told", "skips", "lastError"].reduce((o, k) => i[k] ? { ...o, [k]: i[k] } : o, {}) });
+    const same = (a, b) => a.kind === b.kind && (a.op === "snapshot") === (b.op === "snapshot") && a.id === b.id;
     const MAX_TRIES = 3;
     // A full backup the script skips (stock was changing, or the stock bundles are out of step) is asked for again with
     // the queue, at most this many times. Then it is dropped and the Admin is told: every real try makes the script
     // read every bundle, and the changes waiting behind it should not wait all day.
     const SNAP_TRIES = 6;
+    // v7.1.1: an import of more assets than this asks for one Full backup instead of queueing a row per asset (KEEP would drop
+    // the oldest rows of a very big one). Only an Admin can run a Full backup, so a Co-Admin's import still goes row by row.
+    const BIG_IMPORT = 500;
+    const bigImport = n => n > BIG_IMPORT && enabled() ? (admin() ? "full" : "ask") : "";
+    const dueKey = () => "sb_backup_full_due_" + who();
+    function snapshotDue(on) { try { on ? localStorage.setItem(dueKey(), "1") : localStorage.removeItem(dueKey()); } catch (e) { /* storage blocked: only the safety net is lost */ } }
     // Refusals about the person or the script as a whole (Code.gs verifyUser_, the lock, a full backup that found
     // stock changing, Firestore / Sheets / Apps Script failing or out of time): never a reason to set an item aside.
     const NOT_ITEM_ERR = /sign-in token|Unknown user|Email not verified|No app profile|not approved|Firestore read failed|lock|quota|too many times|being changed|try again|time-?out|timed out|Exceeded maximum execution|Service invoked|Service \w+ failed|unavailable|internal error|Backup rejected/i;
@@ -41,6 +54,7 @@ const Backup = (() => {
     let timer = null;
     let lastError = null;
     let lastOk = null;
+    let failures = 0, stored = false;     // stored: the last save reached this browser's storage, so the list there is the one to go by
 
     const who = () => (typeof authUser !== "undefined" && authUser && authUser.uid) || null;
     const approved = () => typeof profile !== "undefined" && !!profile && profile.status === "active";
@@ -48,8 +62,16 @@ const Backup = (() => {
     const read = key => { try { return JSON.parse(localStorage.getItem(key) || "null"); } catch (e) { return null; } };
     const save = () => {
         if (!owner) return;
-        try { localStorage.setItem(keyOf(owner), JSON.stringify({ items: outbox.slice(-KEEP), parked: parked.slice(-KEEP) })); } catch (e) { /* storage full or blocked */ }
+        try { localStorage.setItem(keyOf(owner), JSON.stringify({ items: outbox.slice(-KEEP).map(slim), parked: parked.slice(-KEEP).map(slim) })); stored = true; }
+        catch (e) { stored = false; /* storage full or blocked: this tab's own copy is used */ }
     };
+    // what another tab added or sent meanwhile
+    const pull = () => {
+        if (!owner || !stored) return;
+        const v = read(keyOf(owner));
+        if (v && Array.isArray(v.items)) { outbox = v.items; parked = Array.isArray(v.parked) ? v.parked : []; }
+    };
+    const add = i => { const at = outbox.findIndex(x => same(x, i)); if (at >= 0) outbox.splice(at, 1); outbox.push(slim(i)); };   // one entry per record: its newest
     const enabled = () => !!store && store.mode === "cloud" && !!url();
     const emit = () => listener({ enabled: enabled(), demo: !!store && store.mode !== "cloud", pending: outbox.length, parked: parked.length, busy, error: lastError, lastOk });
 
@@ -57,14 +79,14 @@ const Backup = (() => {
     function sync() {
         const uid = who();
         if (uid === owner) return;
-        owner = uid; outbox = []; parked = []; single = 0; lastError = null;
+        owner = uid; outbox = []; parked = []; single = 0; lastError = null; failures = 0; stored = false;
         if (uid) {
             const v = read(keyOf(uid)) || {};
             outbox = Array.isArray(v.items) ? v.items : [];
             // Set-aside items get one more try per opening (one more refusal sets them aside again).
             const back = Array.isArray(v.parked) ? v.parked : [];
             back.forEach(i => outbox.push({ ...i, tries: MAX_TRIES - 1 }));
-            if (back.length) save();
+            if (outbox.length) save();        // (an older list held whole records: only their numbers are kept from now on)
         }
         emit();
     }
@@ -85,12 +107,23 @@ const Backup = (() => {
         emit();
     }
 
+    // A big import was cut off by closing the app: ask for its Full backup at the next opening. Not while an import runs here.
+    let dueSeen = null;
+    function resumeDue() {
+        if (!owner || dueSeen === owner || !admin()) return;
+        dueSeen = owner;
+        try { if (!localStorage.getItem(dueKey())) return; } catch (e) { return; }
+        snapshotDue(false);
+        if (!outbox.some(i => i.op === "snapshot")) { outbox.push({ kind: "asset", op: "snapshot", queuedAt: new Date().toISOString() }); save(); }
+    }
+
     function init(s, lookupFn, onStatus, onSnapshotFn) {
         store = s;
         lookup = lookupFn || lookup;
         listener = onStatus || listener;
         onSnapshot = onSnapshotFn || onSnapshot;
         sync();
+        if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("storage", e => { if (owner && e.key === keyOf(owner) && !busy) { pull(); emit(); } });
         emit();
     }
 
@@ -111,8 +144,9 @@ const Backup = (() => {
         if (!enabled() || !items.length) return;
         sync(); adoptOld();
         if (!owner) return;
+        pull();
         const at = new Date().toISOString();
-        items.forEach(i => outbox.push({ ...i, queuedAt: at }));
+        items.forEach(i => add({ ...i, queuedAt: at }));
         save();
         emit();
         flush();
@@ -135,10 +169,20 @@ const Backup = (() => {
         }
     }
 
+    // One tab sends at a time (browsers without locks: each tab sends, which is only double work, never a loss).
     async function flush() {
         if (busy || !enabled()) return;
-        sync(); adoptOld();
+        sync(); adoptOld(); resumeDue(); pull();
         if (!owner || !outbox.length) return;
+        const locks = typeof navigator !== "undefined" && navigator.locks;
+        if (!locks || !locks.request) return send();
+        busy = true;
+        try { await locks.request("sb-backup-" + owner, { ifAvailable: true }, lock => { busy = false; return lock ? send() : retryLater(WAITS[0]); }); }
+        catch (e) { busy = false; return send(); }
+    }
+
+    async function send() {
+        if (busy) return;
         const uid = owner;
         busy = true;
         emit();
@@ -151,11 +195,14 @@ const Backup = (() => {
                 const res = await fetch(url(), { method: "POST", body: JSON.stringify({ idToken, items: batch.map(({ tries, lastError: _e, told, skips, ...i }) => i) }) });
                 const out = await res.json();
                 if (owner !== uid) break;          // someone else signed in meanwhile: leave both lists as they are
-                report(batch, out || {});
+                pull();                            // from here on the list as all tabs know it
+                const now = i => outbox.find(x => same(x, i));
+                const snapNow = now({ kind: "asset", op: "snapshot" });
+                report(snapNow && batch.some(i => i.op === "snapshot") ? [snapNow] : batch, out || {});
                 if (!out || !out.ok) {
                     const msg = (out && out.error) || "Backup rejected";
                     // A skipped full backup is never the item's fault: ask again later, SNAP_TRIES times at most.
-                    const snap = out && out.snapshotSkipped ? batch.find(i => i.op === "snapshot") : null;
+                    const snap = out && out.snapshotSkipped && batch.some(i => i.op === "snapshot") ? snapNow : null;
                     if (snap) {
                         snap.skips = (snap.skips || 0) + 1;
                         if (snap.skips >= SNAP_TRIES) {
@@ -164,30 +211,34 @@ const Backup = (() => {
                             try { onSnapshot({ ok: false, error: msg, gaveUp: true }); } catch (e) { /* the message is extra */ }
                             continue;       // the rest of the list goes on
                         }
-                        save(); throw new Error(msg);
+                        save(); failures = 0; throw new Error(msg);
                     }
                     if (NOT_ITEM_ERR.test(msg)) { save(); throw new Error(msg); }
                     // Find the item it doesn't like: send that batch's items one at a time (the whole batch is not sent
                     // again, since each refused batch costs the script a read per item).
                     if (batch.length > 1) { single = batch.length; continue; }
-                    const item = outbox[0];
+                    const item = now(batch[0]);
+                    if (!item) continue;
                     item.tries = (item.tries || 0) + 1;
                     if (item.tries < MAX_TRIES) { save(); throw new Error(msg); }
                     console.warn("Sheets backup: set aside an item the script keeps refusing:", item.kind, item.id, msg);
-                    parked.push({ ...outbox.shift(), lastError: msg });
+                    outbox.splice(outbox.indexOf(item), 1);
+                    parked.push({ ...item, lastError: msg });
                     single = Math.max(0, single - 1);
                     save();
                     continue;
                 }
-                outbox.splice(0, batch.length);
+                // a record saved again while this was on its way has a newer time: it goes once more
+                outbox = outbox.filter(x => !batch.some(i => same(x, i) && x.queuedAt === i.queuedAt));
                 if (single) single--;
+                failures = 0;
                 save();
             }
             if (!outbox.length && owner === uid) { lastError = null; lastOk = new Date().toISOString(); }
         } catch (err) {
             lastError = (err && err.message) || String(err);
             console.warn("Sheets backup failed, will retry:", lastError);
-            retryLater(30000);
+            retryLater(WAITS[Math.min(failures++, WAITS.length - 1)]);
         } finally {
             busy = false;
             emit();
@@ -199,12 +250,13 @@ const Backup = (() => {
     // One request waits at a time: pressing the button again while one is waiting starts that one's tries afresh.
     function snapshot() {
         if (!enabled()) return false;
-        sync(); adoptOld();
+        snapshotDue(false);
+        sync(); adoptOld(); pull();
         const waiting = outbox.find(i => i.op === "snapshot");
         if (!waiting) push([{ kind: "asset", op: "snapshot" }]);
         else { delete waiting.skips; delete waiting.told; save(); flush(); }
         return true;
     }
 
-    return { init, fromOps, push, flush, snapshot, enabled, MAX_TRIES, SNAP_TRIES };
+    return { init, fromOps, push, flush, snapshot, snapshotDue, bigImport, enabled, BIG_IMPORT, MAX_TRIES, SNAP_TRIES };
 })();

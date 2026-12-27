@@ -7,7 +7,9 @@ const path = require("path");
 const vm = require("vm");
 
 const read = f => fs.readFileSync(path.join(__dirname, "..", "public", "js", f), "utf8");
-const SRC = read("availability.js");
+const REAL = read("availability.js");
+// The real waits are 60 s after the last booking and at most 3 min after the first. The checks run the same code on shorter ones.
+const SRC = REAL.replace("const DELAY = 60000, MAX_WAIT = 180000;", "const DELAY = 5000, MAX_WAIT = 15000;");
 const URL_ = "https://script.example/macros/s/x/exec";
 const M = "2031-03", M2 = "2031-04";
 const HOUR = 3600 * 1000;
@@ -191,6 +193,7 @@ const J = x => JSON.stringify(x);
     a = openApp("u1"); a.start();
     const t0 = clock;
     for (let i = 0; i < 8; i++) { a.R.push(M); await advance(3000); }
+    check("R1: the real waits are 60 s and 3 min", SRC !== REAL);
     check("R1: ...a stream of saves still sends within 15 s of the first", sent.length >= 1 && sent[0].at - t0 <= 15000);
     await advance(30000);
 
@@ -293,7 +296,7 @@ const J = x => JSON.stringify(x);
     check("shell.js: sign-out (teardown) empties the queue in memory; opening the app (startApp) resumes what was waiting",
         /^\s*Roster\.reset\(\);/m.test(body("teardown")) && /^\s*Roster\.resume\(\);/m.test(body("startApp")));
     // Sign out sends what is waiting before it signs out (and waits only a moment for the answer)
-    const so = body("doSignOut");
+    const so = body("doSignOut").replace("Promise.all([flushTicks(), flushShowTicks(), Roster.flush(true)])", "Roster.flush(true)");   // v7.2: waiting ticks go with it
     check("shell.js: Sign out sends what is waiting first, then signs out",
         /await Promise\.race\(\[Roster\.flush\(true\),/.test(so) && so.indexOf("Roster.flush(true)") < so.indexOf("store.signOut()") && so.indexOf("store.signOut()") > 0);
 
@@ -310,6 +313,84 @@ const J = x => JSON.stringify(x);
         leftAs === "tok-u1" && sent[0].keepalive === true && !!stored("u1") && J(stored("u1").months) === J([M]));
     letGo(); await leaving; await settle();
     check("sign-out: ...the answer arriving after sign-out clears that person's copy, so it is not sent again", stored("u1") === null);
+
+    // ---------- v7.1.1: hidden months, Publish / Hide again while the Sheet is not answering, and a limit on tries ----------
+    // an app that knows which months are published (as core.js does)
+    const openPub = (uid, published) => {
+        const o = openApp(uid);
+        o.ctx.settings = { app: { publishedMonths: published } };
+        o.ctx.monthPublished = m => o.ctx.settings.app.publishedMonths.includes(m);
+        o.publish = m => { o.ctx.settings.app.publishedMonths.push(m); o.R.push(m); };
+        o.hideMonth = m => { o.ctx.settings.app.publishedMonths = o.ctx.settings.app.publishedMonths.filter(x => x !== m); o.R.hide(m); };
+        o.start();
+        return o;
+    };
+    reset();
+    a = openPub("u1", []);
+    a.R.note({ uid: "c1", month: M, day: 1, now: "S" }); a.R.push(M);
+    await advance(60000);
+    check("v7.1.1: a booking in a hidden month sends nothing: no Sheet update, no email or phone notice", sent.length === 0 && stored("u1") === null);
+    a.publish(M);
+    await advance(60000);
+    check("v7.1.1: Publish sends the month once, without notices for what was booked while it was hidden", sent.length === 1 && J(sent[0].body.months) === J([M]) && sent[0].body.notices.length === 0);
+    a.R.note({ uid: "c1", month: M, day: 2, now: "C" }); a.R.push(M);
+    await advance(60000);
+    check("v7.1.1: a booking in a published month goes out with its notice, as before", sent.length === 2 && sent[1].body.notices.length === 1);
+    a.hideMonth(M);
+    await advance(60000);
+    check("v7.1.1: Hide again asks the script once for that month (it only hides the tab)", sent.length === 3 && J(sent[2].body.months) === J([M]) && sent[2].body.notices.length === 0);
+    a.R.note({ uid: "c1", month: M, day: 3, now: "C" }); a.R.push(M);
+    await advance(60000);
+    check("v7.1.1: ...and later changes in it send nothing", sent.length === 3);
+
+    // tries: longer waits, then stop; Try again sends what is waiting
+    reset();
+    a = openPub("u1", []);
+    let bars = [];
+    vm.runInContext("showsSheetBar = s => bars.push(s)", Object.assign(a.ctx, { bars }));
+    let down2 = true; answer = () => { if (down2) throw new Error("no answer"); return { ok: true, months: [] }; };
+    a.publish(M);
+    await advance(3 * HOUR);
+    const gaps = sent.map((x, i) => i ? Math.round((x.at - sent[i - 1].at) / 1000) : 0).slice(1);
+    check("v7.1.1: the Sheet not answering: six tries, each after a longer wait, then no more", sent.length === 6 && J(gaps) === J([30, 60, 120, 240, 480]));
+    check("v7.1.1: ...then the message appears and names the month", !!bars[bars.length - 1] && J(bars[bars.length - 1].months) === J([M]));
+    check("v7.1.1: ...and the waiting Publish is still kept on the device", !!stored("u1") && J(stored("u1").months) === J([M]));
+    down2 = false; a.R.retry(); await settle();
+    check("v7.1.1: Try again sends the published month once the Sheet is back, and the message goes", sent.length === 7 && J(sent[6].body.months) === J([M]) && bars[bars.length - 1] === null && stored("u1") === null);
+    // a new booking after it stopped: one try, no new round of six
+    down2 = true; sent = []; a.R.push(M); await advance(3 * HOUR); sent = [];
+    a.R.push(M2); a.ctx.settings.app.publishedMonths.push(M2); a.R.push(M2); await advance(3 * HOUR);
+    check("v7.1.1: a new booking after the app stopped trying makes one try, then the message again", sent.length === 1 && J(bars[bars.length - 1].months) === J([M, M2]));
+
+    // Publish waiting, then Hide again before Try again
+    reset(); bars.length = 0;
+    a = openPub("u1", []); vm.runInContext("showsSheetBar = s => bars.push(s)", Object.assign(a.ctx, { bars }));
+    down2 = true; a.publish(M); a.R.note({ uid: "c1", month: M, day: 5, now: "C" });
+    await advance(3 * HOUR);
+    a.hideMonth(M);
+    const kept2 = stored("u1");
+    check("v7.1.1: Hide again cancels the waiting Publish and its notices, also in the copy on the device", !!kept2 && J(kept2.months) === "[]" && kept2.notices.length === 0 && J(kept2.hides) === J([M]));
+    down2 = false; sent = []; a.R.retry(); await settle(); await advance(HOUR);
+    check("v7.1.1: ...Try again then only asks for the hidden month once, with no notices", sent.length === 1 && J(sent[0].body.months) === J([M]) && sent[0].body.notices.length === 0 && stored("u1") === null);
+    // the same with the app closed in between
+    reset(); a = openPub("u1", []); down2 = true; a.publish(M); await advance(20000); a.hideMonth(M);
+    timers = []; down2 = false; sent = []; let b2 = openPub("u1", []); await advance(60000);
+    check("v7.1.1: ...the same when the app was closed and opened in between", sent.length === 1 && stored("u1") === null);
+    // Hide pressed while the Publish is on its way and that send then fails
+    reset(); a = openPub("u1", []);
+    let failIt; answer = () => new Promise((_, no) => { failIt = () => no(new Error("lost")); });
+    a.publish(M); await advance(6000); a.hideMonth(M);
+    answer = () => ({ ok: true, months: [] }); failIt(); await settle();
+    check("v7.1.1: Hide pressed while the Publish was on its way: when that send fails, the Publish is not put back", J(stored("u1").months) === "[]" && J(stored("u1").hides) === J([M]));
+    await advance(HOUR);
+    check("v7.1.1: ...and only the hide goes", sent.length === 2 && stored("u1") === null);
+    // hidden by another Admin on another device
+    reset(); a = openPub("u1", []); down2 = true; answer = () => { if (down2) throw new Error("no answer"); return { ok: true, months: [] }; };
+    a.publish(M); await advance(3 * HOUR); a.ctx.settings.app.publishedMonths = []; down2 = false; sent = []; a.R.retry(); await settle(); await advance(HOUR);
+    check("v7.1.1: hidden by another Admin meanwhile: Try again does not send the old Publish", sent.length === 0 && stored("u1") === null);
+    // Hide, then Publish again before anything went out
+    reset(); a = openPub("u1", [M]); a.hideMonth(M); a.publish(M); await advance(60000);
+    check("v7.1.1: Hide then Publish again within the wait: one full update", sent.length === 1 && stored("u1") === null);
 
     console.log(`\n${pass}/${pass + fail} Shows Sheet queue checks passed`);
     process.exit(fail ? 1 : 0);

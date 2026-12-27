@@ -10,7 +10,9 @@ const si = { kind: "detailed", step: "setup", err: "", busy: false, plan: null, 
 const siKindLabel = k => (k === "general" ? "General" : "Detailed");
 const siUrl = () => String((settings.app && settings.app.sheetImportUrl) || "").trim();
 const siSheet = k => String((settings.app && settings.app[k === "general" ? "sheetImportGeneral" : "sheetImportDetailed"]) || "").trim();
-const siCan = k => isAdmin() ? true : (can("catalogue", "import") && can("catalogue", "addDetailed") && (k !== "general" || can("catalogue", "addGeneral")));
+const siCan = k => isAdmin() ? true : (!!profile && profile.role === "Co-Admin" && can("catalogue", "importSheet") && can("catalogue", "addDetailed") && (k !== "general" || can("catalogue", "addGeneral")));
+
+const siMaySource = () => isAdmin() || coTool("importSource");
 
 function siSetupDone() { return !!siUrl() && !!siSheet(si.kind); }
 
@@ -52,10 +54,11 @@ function siRender() {
     const k = si.kind, L = siKindLabel(k);
     const err = si.err ? `<p class="error-msg">${esc(si.err)}</p>` : "";
     if (si.step === "setup") {
+        // v7.3: a Co-Admin with "Change which Google Sheet" may change the Sheet's link; the script's address stays with Admins.
         const admin = isAdmin();
-        box.innerHTML = admin ? `
-            <p class="muted small" style="margin:0 0 .6rem">One-time setup. The script address is shared by both imports; each kind has its own Sheet. See <b>docs/how-sheet-import-works.md</b> for the steps.</p>
-            <div class="field"><label for="si-url">Import script address <span class="hint">from Deploy &gt; Manage deployments, ends in /exec</span></label><input type="text" id="si-url" value="${esc(siUrl())}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off"></div>
+        box.innerHTML = siMaySource() ? `
+            ${admin ? `<p class="muted small" style="margin:0 0 .6rem">One-time setup. The script address is shared by both imports; each kind has its own Sheet. See <b>docs/how-sheet-import-works.md</b> for the steps.</p>
+            <div class="field"><label for="si-url">Import script address <span class="hint">from Deploy &gt; Manage deployments, ends in /exec</span></label><input type="text" id="si-url" value="${esc(siUrl())}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off"></div>` : `<p class="muted small" style="margin:0 0 .6rem">Which Google Sheet ${L.toLowerCase()} assets are imported from, for everyone.</p>`}
             <div class="field"><label for="si-sheet">${L} assets Sheet link</label><input type="text" id="si-sheet" value="${esc(siSheet(k))}" placeholder="https://docs.google.com/spreadsheets/d/…/edit" autocomplete="off"></div>
             ${err}<div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="button" class="btn btn-primary" id="si-save">Save and check the Sheet</button></div>`
             : `<div class="empty-state">Import from Google Sheet has not been set up yet. Ask an Admin.</div>`;
@@ -65,7 +68,7 @@ function siRender() {
     if (si.step === "ready") {
         box.innerHTML = `
             <p class="muted small" style="margin:0 0 .6rem">Fill the <b>Assets</b> tab of your ${esc(L)} Sheet using the import template, then press <b>Check the Sheet</b>. Nothing is added until you press Add on the next screen.</p>
-            <p class="small">Sheet: <span class="mono">${esc(siSheet(k).replace(/^https:\/\/docs\.google\.com\/spreadsheets\/d\//, "…/").replace(/\/edit.*$/, ""))}</span> ${isAdmin() ? `<button type="button" class="link-btn" id="si-edit">Change</button>` : ""}</p>
+            <p class="small">Sheet: <span class="mono">${esc(siSheet(k).replace(/^https:\/\/docs\.google\.com\/spreadsheets\/d\//, "…/").replace(/\/edit.*$/, ""))}</span> ${siMaySource() ? `<button type="button" class="link-btn" id="si-edit">Change</button>` : ""}</p>
             ${err}<div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="button" class="btn btn-primary" id="si-check">Check the Sheet</button></div>`;
         $("si-check").onclick = siCheck;
         const e = $("si-edit"); if (e) e.onclick = () => { si.step = "setup"; si.err = ""; siRender(); };
@@ -91,23 +94,25 @@ function siRender() {
         const r = si.result;
         box.innerHTML = `
             <h4 style="margin:0 0 .4rem">✓ Done: ${plural(r.added, "asset")} added</h4>
-            <p class="small">${r.there} skipped (already in the app), ${r.problems} had problems and stay in the Assets tab.${r.moveFailed ? `<br><b class="warn">The rows could not be moved to the Imported tab (${esc(r.moveFailed)}). The next check will show them as already in the app, so nothing is added twice.</b>` : ` Finished rows are now in the Imported tab.`}</p>
+            <p class="small">${r.there} skipped (already in the app), ${r.problems} had problems and stay in the Assets tab.${r.moveFailed ? `<br><b class="warn">The rows could not be moved to the Imported tab (${esc(r.moveFailed)}). The next check will show them as already in the app, so nothing is added twice.</b>` : ` Finished rows are now in the Imported tab.`}${r.kept ? `<br><b class="warn">${plural(r.kept, "finished row")} changed in the Sheet while this was running, so ${r.kept === 1 ? "it stays" : "they stay"} in the Assets tab. Check the Sheet again to see ${r.kept === 1 ? "it" : "them"}.</b>` : ""}</p>
             <div class="form-actions">${r.problemText ? `<button type="button" class="btn" id="si-copy">Copy the ${r.problems} problem row${r.problems === 1 ? "" : "s"}</button>` : ""}<button type="button" class="btn btn-primary" data-close>Close</button></div>`;
         const c = $("si-copy"); if (c) c.onclick = async () => { try { await navigator.clipboard.writeText(r.problemText); toast("Copied"); } catch (e) { toast("Couldn't copy", "err"); } };
     }
 }
 
 async function siSaveSetup() {
-    if (!isAdmin() || si.busy) return;
-    const url = ($("si-url").value || "").trim(), sheet = ($("si-sheet").value || "").trim();
+    if (!siMaySource() || si.busy) return;
+    const admin = isAdmin(), url = admin ? ($("si-url").value || "").trim() : siUrl(), sheet = ($("si-sheet").value || "").trim();
     si.err = "";
-    if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { si.err = "The script address should look like https://script.google.com/macros/s/…/exec"; return siRender(); }
+    if (!url && !admin) { si.err = "The import script has not been set up yet. Ask an Admin."; return siRender(); }
+    if (admin && !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { si.err = "The script address should look like https://script.google.com/macros/s/…/exec"; return siRender(); }
     if (!/\/spreadsheets\/d\/[\w-]{20,}/.test(sheet)) { si.err = "That does not look like a Google Sheet link."; return siRender(); }
     si.busy = true;
     try {
-        await commitOps([{ op: "merge", col: "settings", id: "app", data: { sheetImportUrl: url, [si.kind === "general" ? "sheetImportGeneral" : "sheetImportDetailed"]: sheet, updatedBy: myEmail(), updatedAt: nowIso() } }, makeLog("Sheet import setup changed", null, [], `${siKindLabel(si.kind)} Sheet`)]);
+        await commitOps([{ op: "merge", col: "settings", id: "app", data: { ...(admin ? { sheetImportUrl: url } : {}), [si.kind === "general" ? "sheetImportGeneral" : "sheetImportDetailed"]: sheet, updatedBy: myEmail(), updatedAt: nowIso() } }, makeLog("Sheet import setup changed", null, [], `${siKindLabel(si.kind)} Sheet`)]);
         if (!settings.app) settings.app = {};
-        settings.app.sheetImportUrl = url; settings.app[si.kind === "general" ? "sheetImportGeneral" : "sheetImportDetailed"] = sheet;
+        if (admin) settings.app.sheetImportUrl = url;
+        settings.app[si.kind === "general" ? "sheetImportGeneral" : "sheetImportDetailed"] = sheet;
         si.busy = false; si.step = "ready"; siRender();
         siCheck();
     } catch (e) { si.busy = false; si.err = friendlyError(e); siRender(); }
@@ -136,7 +141,9 @@ function siBuildPlan(kind, headers, rows, truncated) {
             if (seenSerial.has(k)) { plan.problems.push(r); return note(`Same serial as row ${seenSerial.get(k)} (${item.brand} ${item.model})`, true); }
             seenSerial.set(k, r.n);
         }
-        const warn = [];
+        const warn = [], typed = (importNote.get(item) || {}).qty;
+        if (kind === "general" && typed && !(parseInt(typed, 10) >= 1)) { plan.problems.push(r); return note(`Quantity ${typed}: enter 1 or more, or leave the row out if there are none`, true); }
+        if (NEEDS_FORM.includes(item.condition)) { warn.push(`says ${item.condition}, added as To Check (use a ${item.condition === "Faulty" ? "fault report" : "loan"} for that)`); }
         if (conv.fixedCondition) warn.push("condition not recognised, set to To Check");
         if (yearCol >= 0 && String(r.c[yearCol] || "").trim() && !/^\d{4}$/.test(String(r.c[yearCol]).trim())) warn.push(`year “${String(r.c[yearCol]).trim()}” is not a year, left blank`);
         if (kind === "general" && haveGen.has(`${lc(item.brand)}|${lc(item.model)}|${lc(item.itemSpace)}|${lc(item.itemLocation)}`)) warn.push("an item with the same brand, model and place already exists (this is added as another entry)");
@@ -147,7 +154,12 @@ function siBuildPlan(kind, headers, rows, truncated) {
     good.forEach((g, i) => {
         g.id = ids[i];
         const dupSerial = kind === "detailed" && g.item.serialNo && have.has(`${lc(g.item.brand)}|${lc(g.item.model)}|${lc(g.item.serialNo)}`);
-        if (idSet.has(g.id) || dupSerial) { plan.there.push(g.r); return; }
+        if (idSet.has(g.id) || dupSerial) {
+            plan.there.push(g.r);
+            if (kind === "general") plan.notes.push({ n: g.r.n, text: "already in the catalogue, not added. If this is a second delivery, raise the item's quantity instead", skip: false });
+            return;
+        }
+        if (NEEDS_FORM.includes(g.item.condition)) g.item = { ...g.item, condition: "To Check" };
         plan.add.push(g);
         if (g.warn.length) plan.notes.push({ n: g.r.n, text: g.warn.join("; "), skip: false });
     });
@@ -174,20 +186,28 @@ async function siAdd() {
     const p = si.plan, k = si.kind;
     if (!siCan(k)) return;
     if (stockNotReady()) { si.err = stockNotReady(); return siRender(); }
+    const all = p.add.length, share = all ? await importShare(all) : 0;
+    if (all && !share) return;
+    if (share < all) { p.add = p.add.slice(0, share); p.later = all - share; }      // the rest stays in the Sheet for the next day
     si.busy = true; si.step = "adding"; si.err = ""; si.progress = `Adding 0 of ${p.add.length}…`; siRender(); const gen = si.gen;
     try {
         if (p.add.length) {
             const stamp = meta();
             const ops = p.add.map(g => ({ op: "set", col: "inventory", id: g.id, data: { ...g.item, ...(g.item.software ? { softwareAt: nowIso() } : {}), ...(g.item.ips ? { ipsAt: nowIso() } : {}), ...stamp } }));
             ops.push(makeLog("Assets imported", { label: `Google Sheet (${siKindLabel(k)})` }, [], `${p.add.length} rows from a Google Sheet`));
-            await commitOps(ops, { onProgress: (done, all) => { si.progress = `Adding ${done.toLocaleString()} of ${all.toLocaleString()}…`; if (gen === si.gen) siRender(); } });
+            const big = Backup.bigImport(p.add.length);
+            await commitOps(ops, { fullBackup: big === "full", onProgress: (done, all) => { si.progress = `Adding ${done.toLocaleString()} of ${all.toLocaleString()}…`; if (gen === si.gen) siRender(); } });
+            importUsed(p.add.length);
+            bigImportToast(big, p.add.length);
+            if (p.later) toast(`${p.later.toLocaleString()} rows are left in the Sheet. Check the Sheet again after ${quotaResetText()} to add them.`, "", Infinity);
         }
-        let moveFailed = "";
+        let moveFailed = "", kept = 0;
         try {
-            await siCall("done", { rows: [...p.add.map(g => ({ n: g.r.n, sig: g.r.sig, result: g.warn.length ? "Added with warning" : "Added" })), ...p.there.map(r => ({ n: r.n, sig: r.sig, result: "Already there" }))] });
+            const mv = await siCall("done", { rows: [...p.add.map(g => ({ n: g.r.n, sig: g.r.sig, result: g.warn.length ? "Added with warning" : "Added" })), ...p.there.map(r => ({ n: r.n, sig: r.sig, result: "Already there" }))] });
+            kept = (mv && +mv.kept) || 0;
         } catch (e) { moveFailed = e.message; }
         if (gen !== si.gen) { toast(`Imported ${p.add.length} assets`); return; }
-        si.result = { added: p.add.length, there: p.there.length, problems: p.problems.length, moveFailed,
+        si.result = { added: p.add.length, there: p.there.length, problems: p.problems.length, moveFailed, kept,
             problemText: p.notes.filter(n => n.skip).map(n => `Row ${n.n}: ${n.text}`).join("\n") };
         si.step = "done";
     } catch (e) {

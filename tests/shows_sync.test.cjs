@@ -1,7 +1,7 @@
 const fs = require("fs");
 // Offline test of apps-script/shows/Code.gs (Shows Sheet + booking emails) against a mock Sheet + Firestore.
 // Run: node tests/shows_sync.test.cjs
-const src = fs.readFileSync(require("path").join(__dirname, "../apps-script/shows/Code.gs"), "utf8").replace("APP_START_MONTH: '2027-01'", "APP_START_MONTH: '2000-01'");   // v7.0: the real script starts at 2027-01; the old checks use Nov 26
+const src = fs.readFileSync(require("path").join(__dirname, "../apps-script/shows/Code.gs"), "utf8").replace("APP_START_MONTH: '2027-01'", "APP_START_MONTH: '2000-01'").replace("OLD_TABS_ = ['Oct 26', 'Nov 26', 'Dec 26']", "OLD_TABS_ = []");   // v7.0: the real script starts at 2027-01; the old checks use Nov 26
 const srcReal = fs.readFileSync(require("path").join(__dirname, "../apps-script/shows/Code.gs"), "utf8");
 // ---------- mock Sheets ----------
 const colNum = s => s.split("").reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
@@ -23,6 +23,10 @@ class Range {
   cells(fn) { const out = []; for (let i = 0; i < this.nr; i++) { const row = []; for (let j = 0; j < this.nc; j++) row.push(fn(this.r + i, this.c + j, i, j)); out.push(row); } return out; }
   getValues() { return this.cells((r, c) => { const v = this.sh.v[this.sh.key(r, c)]; return v === undefined ? "" : v; }); }
   setValues(vs) { this.cells((r, c, i, j) => { this.sh.v[this.sh.key(r, c)] = vs[i][j]; }); return this; }
+  clear() { this.cells((r, c) => { const k = this.sh.key(r, c); delete this.sh.v[k]; delete this.sh.bg[k]; delete this.sh.fc[k]; }); return this; }
+  clearFormat() { this.cells((r, c) => { const k = this.sh.key(r, c); delete this.sh.bg[k]; delete this.sh.fc[k]; }); return this; }
+  getNote() { return this.sh.notes[this.sh.key(this.r, this.c)] || ""; } setNote(n) { this.sh.notes[this.sh.key(this.r, this.c)] = n; return this; }
+  setNumberFormats(fs) { this.sh.formats = fs; return this; }
   setValue(v) { this.sh.v[this.sh.key(this.r, this.c)] = v; return this; }
   getBackgrounds() { return this.cells((r, c) => this.sh.bg[this.sh.key(r, c)] || "#ffffff"); }
   setBackgrounds(bs) { this.cells((r, c, i, j) => { this.sh.bg[this.sh.key(r, c)] = bs[i][j] || null; }); return this; }
@@ -59,11 +63,12 @@ const UrlFetchApp = { fetch(url, opt = {}) {
   if ((opt.method || "get") !== "get") throw new Error("the shows script must never write to Firestore");
   reads++; const d = (db[col] || {})[id]; return d ? resp(200, docOut(col, id, d)) : resp(404, {});
 } };
-const mails = [], scriptCache = new Map();
-const ctx = { SpreadsheetApp: { openById: () => SHOWS, getActiveSpreadsheet: () => SHOWS, BorderStyle: {} },
+const mails = [], scriptCache = new Map(), props = {}; let mailsLeft = 100;
+const ctx = { SpreadsheetApp: { openById: () => SHOWS, getActiveSpreadsheet: () => SHOWS, BorderStyle: {}, flush() {} },
   UrlFetchApp, LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) }, ScriptApp: { getOAuthToken: () => "t" },
   Session: { getScriptTimeZone: () => "Asia/Singapore" }, Utilities: { formatDate: (d) => d.toDateString() },
-  MailApp: { getRemainingDailyQuota: () => 100, sendEmail: m => mails.push(m) },
+  MailApp: { getRemainingDailyQuota: () => mailsLeft, sendEmail: m => { if (/^bad@/.test(m.to)) throw new Error("Invalid email"); mails.push(m); } },
+  PropertiesService: { getScriptProperties: () => ({ getProperty: k => k in props ? props[k] : null, setProperty: (k, v) => { props[k] = v; } }) },
   CacheService: { getScriptCache: () => ({ get: k => scriptCache.has(k) ? scriptCache.get(k) : null, put: (k, v) => { scriptCache.set(k, v); }, getAll: ks => Object.fromEntries(ks.filter(k => scriptCache.has(k)).map(k => [k, scriptCache.get(k)])),
     putAll: o => { Object.entries(o).forEach(([k, v]) => { if (k.length > 250) throw new Error("Key too long"); scriptCache.set(k, v); }); } }) },
   ContentService: { createTextOutput: t => ({ setMimeType: () => JSON.parse(t) }), MimeType: {} }, console };
@@ -77,6 +82,8 @@ db.users = { m1: { email: "m1@x.com", displayName: "Marcus", casualId: "SC0030",
   co: { email: "co@x.com", displayName: "Farah", casualId: "SC0100", role: "Co-Admin", status: "active", perm: { avail: { edit: true, book: true } } },
   host: { email: "starpacsound.admin@showbase.local", role: "Member", status: "active", perm: editPerm, displayName: "Host-ish", casualId: "SC0001" } };
 const M = "2026-11";
+// v7.1.1: a month that is not published is never drawn or emailed, so the months the older checks use are published here
+db.settings.app = { publishedMonths: ["2026-09", "2026-10", "2026-11", "2026-12", "2027-01", "2027-02", "2027-03"] };
 const av = (uid, name, casualId, avail, soft, conf) => { db.avail[`${uid}_${M}`] = { uid, month: M, name, casualId, avail, soft, conf, withdrawn: [], updatedAt: "2026-10-01T00:00:00Z" }; };
 av("m1", "Marcus", "SC0030", ["03", "05", "10"], [], ["03", "05"]);
 av("co", "Farah", "SC0100", ["03", "05", "06"], ["03"], ["06"]);
@@ -144,8 +151,26 @@ post("tBoss", [M], [{ uid: "host", month: M, day: 3, now: "C" }]);
 ok("username accounts are never emailed", mails.length === 1);
 post("tBoss", [M], [{ uid: "co", month: M, day: 6, now: "C" }]);
 ok("no email for the booker's own booking", mails.length === 1);
-post("tBoss", [M], [{ uid: "m1", month: M, day: 10, now: "-" }]);
+{
+  const was = { ...db.avail[`m1_${M}`] }, cancel = () => post("tBoss", [M], [{ uid: "m1", month: M, day: 10, now: "-" }]);
+  cancel();
+  ok("a 'cancelled' notice for a month nobody has saved lately is ignored (no made-up cancellations)", mails.length === 1);
+  Object.assign(db.avail[`m1_${M}`], { updatedAt: new Date().toISOString(), updatedBy: "someone@x.com" }); cancel();
+  ok("...also when it was someone else who saved it", mails.length === 1);
+  db.avail[`m1_${M}`].updatedBy = "co@x.com"; cancel();
+  db.avail[`m1_${M}`] = was;
+}
 ok("cancelling a booking emails 'Booking cancelled'", mails.length === 2 && /Booking cancelled/.test(mails[1].htmlBody));
+
+// ---------- bookings kept in their own record (from the first app month on) ----------
+{
+    const keep = JSON.stringify(db.avail[`m1_${M}`]);
+    db.avail[`m1_${M}`] = { ...JSON.parse(keep), avail: ["10"], soft: [], conf: [] };
+    db.bookings = { [`m1_${M}`]: { uid: "m1", month: M, name: "x", casualId: "", soft: [], conf: ["10"], withdrawn: [], shows: {}, updatedAt: "2026-10-02T00:00:00Z" } };
+    post("tBoss", [M], [{ uid: "m1", month: M, day: 10, now: "C", t: 777 }]);
+    ok("a booking in its own record is read together with the free days (the email goes out)", mails.length === 3 && /Confirmed/.test(mails[2].htmlBody));
+    mails.length = 2; delete db.bookings; db.avail[`m1_${M}`] = JSON.parse(keep);
+}
 
 // ---------- reads: uses the app's saved copies ----------
 for (let i = 0; i < 300; i++) db.users["p" + i] = { email: `p${i}@x.com`, displayName: "P" + i, casualId: "SC" + (2000 + i), role: "Member", status: "active", perm: editPerm, updatedAt: "2026-10-01T00:00:00Z" };
@@ -157,7 +182,7 @@ db.peopleCopy.active = { rows: active, mark: "2026-10-20T00:00:00Z", builtAt: "2
 db.availMonths[M] = { month: M, rows: Object.fromEntries(Object.entries(db.avail).filter(([, d]) => d.month === M)), mark: "2026-10-20T00:00:00Z", builtAt: "2026-10-20T00:00:00Z", n: 1 };
 reads = 0; post("tMember", [M]);
 console.log(`  (reads per update: ${noCopy} without the app's saved copies, ${reads} with them; ${Object.keys(db.jobs).length} of those are the month's shows)`);
-ok("with the app's saved copies an update costs a handful of reads + the month's shows", reads <= 6 + Object.keys(db.jobs).length && noCopy > 600);
+ok("with the app's saved copies an update costs a handful of reads + the month's shows", reads <= 8 + Object.keys(db.jobs).length && noCopy > 600);
 db.avail[`p7_${M}`] = { ...db.avail[`p7_${M}`], conf: ["06"], avail: ["01", "06"], updatedAt: "2026-10-21T00:00:00Z" };
 db.jobs.j1.crew.push({ uid: "p7", name: "P7", role: "ST" }); db.jobs.j1.crewUids.push("p7");
 post("tMember", [M]);
@@ -302,12 +327,15 @@ db.avail[`m1_${M}`] = avail0;
   ok("v7.0: a month that is not published yet has its Sheet tab hidden", ss2.hidden === true);
   db.settings.app.publishedMonths = [M]; post("tMember", [M]);
   ok("v7.0: ...and Publish shows the tab again", ss2.hidden === false);
-  delete db.jobs.s1; delete db.jobs.s2; db.settings.app = {}; db.avail[`m1_${M}`] = JSON.parse(keep);
+  delete db.jobs.s1; delete db.jobs.s2; db.settings.app = { publishedMonths: [M, "2026-10", "2026-12"] }; db.avail[`m1_${M}`] = JSON.parse(keep);
   // the real script only writes from APP_START_MONTH (2027-01): Oct-Dec 26 and older tabs are never touched
   const before = showSheets.length;
   const realPost = (months) => new Function(...Object.keys(ctx), srcReal + "\nreturn { doPost };")(...Object.values(ctx)).doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: "tMember", months }) } });
   realPost([M, "2026-12"]);
   ok("v7.0: the app never writes a tab for a month before Jan 27", showSheets.length === before);
+  db.settings.app = { publishedMonths: [] }; realPost(["2027-01"]);
+  ok("v7.1.1: Jan 27 while hidden: no tab is made", !showSheets.some(x => x.name === "Jan 27"));
+  db.settings.app = { publishedMonths: [M, "2026-10", "2026-12", "2027-01"] };
   realPost(["2027-01"]);
   ok("v7.0: ...and does write Jan 27", showSheets.some(x => x.name === "Jan 27"));
 }
@@ -332,6 +360,104 @@ db.avail[`m1_${M}`] = avail0;
   ok("v7.0 push: a booker's own change is never pushed to themselves", fcmSent.length === 0);
   const off = post("tBoss", [M], [{ uid: "m1", month: M, day: 9, now: "C", t: 114 }]);
   ok("v7.0 push: nothing is sent while PUSH_ENABLED is false", off.ok && fcmSent.length === 0);
+}
+
+// ---------- v7.1.1: a hidden month is never drawn, emailed or sent to a phone, whatever the app asks ----------
+{
+  const both = (months, notices) => new Function(...Object.keys(ctx), src.replace("PUSH_ENABLED: false", "PUSH_ENABLED: true") + "\nreturn { doPost };")(...Object.values(ctx))
+    .doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: "tBoss", months, notices }) } });
+  if (showSheets.filter(x => !x.hidden).length < 2) SHOWS.insertSheet("Another tab");
+  db.settings.availability = { emailOnBooking: true }; db.prefs = { m1: { pushToken: "TOKEN-M1" } };
+  const n = [{ uid: "m1", month: M, day: 9, now: "C", t: 900 }];
+  db.settings.app = { publishedMonths: [M] }; ss2.hidden = false; both([M]);
+  const before = JSON.stringify(ss2.v), title = db.jobs.j2.title;
+  db.settings.app = { publishedMonths: [] }; db.jobs.j2.title = "CHANGED WHILE HIDDEN";
+  scriptCache.clear(); mails.length = 0; fcmSent.length = 0;
+  let r = both([M], n);
+  ok("v7.1.1: a hidden month: no email and no phone message", r.ok && !r.emails && mails.length === 0 && fcmSent.length === 0);
+  ok("v7.1.1: ...its tab is hidden and not redrawn", ss2.hidden === true && !Object.values(ss2.v).includes("CHANGED WHILE HIDDEN"));
+  ok("...and emptied, so a copy of the Sheet shows nothing of it", before.length > 50 && !Object.values(ss2.v).some(x => x !== "" && x !== null));
+  db.settings.app = { publishedMonths: [M] }; r = both([M], []);
+  ok("v7.1.1: Publish draws the whole month as it is now and shows the tab", ss2.hidden === false && Object.values(ss2.v).includes("CHANGED WHILE HIDDEN") && mails.length === 0);
+  scriptCache.clear(); r = both([M], n);
+  ok("v7.1.1: once published, a booking is emailed and sent to the phone as before", r.emails && r.emails.sent === 1 && mails.length === 1 && fcmSent.length === 1);
+  // hidden while the request was waiting for its turn (the lock): the month is judged after the wait
+  db.settings.app = { publishedMonths: [M] }; db.jobs.j2.title = "LATE";
+  const lockCtx = { ...ctx, LockService: { getScriptLock: () => ({ waitLock() { db.settings.app = { publishedMonths: [] }; }, releaseLock() {} }) } };
+  new Function(...Object.keys(lockCtx), src + "\nreturn { doPost };")(...Object.values(lockCtx)).doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: "tBoss", months: [M] }) } });
+  ok("v7.1.1: hidden while a Publish was waiting its turn in the script: it is not drawn", ss2.hidden === true && !Object.values(ss2.v).includes("LATE"));
+  db.jobs.j2.title = title;
+}
+
+// ---------- v7.3.2 ----------
+{
+  const real = (body) => new Function(...Object.keys(ctx), srcReal + "\nreturn { doPost };")(...Object.values(ctx)).doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: "tBoss", ...body }) } });
+  // the team's own October to December 2026 tabs share their name with a month a hundred years later
+  const old = SHOWS.getSheetByName("Oct 26") || SHOWS.insertSheet("Oct 26"); old.hidden = false; old.v = { "1,1": "the team's own tab" }; old.notes = {};
+  db.settings.app = { publishedMonths: ["2126-10"] }; real({ months: ["2126-10", "2036-01", "2027-13", "2126-12"] });
+  db.settings.app = { publishedMonths: [] }; real({ months: ["2126-10"] });
+  ok("a month such as 2126-10 never touches the team's Oct 26 tab", old.hidden === false && old.v["1,1"] === "the team's own tab" && Object.keys(old.v).length === 1);
+  // one bad record or show never stops a month, one failed month never stops the others
+  db.settings.app = { publishedMonths: ["2027-02", "2027-03"] };
+  db.avail["bad_2027-02"] = { uid: "bad", month: "2027-02", avail: "x", soft: 5, conf: { a: 1 }, updatedAt: "2026-10-01T00:00:00Z" };
+  db.jobs.f1 = { kind: "show", date: "2027-02-06", month: "2027-02", title: "=1+1 Night", start: "14:00", end: "17:00", venue: "LT1", crew: [], crewUids: [] };
+  db.jobs.f2 = { kind: "show", date: "2027-02-07", month: "2027-02", title: "Broken", start: "14:00", manpower: "nope", venue: "LT1", crew: 7, crewUids: [] };
+  let r = real({ months: ["2027-02"] });
+  const feb = SHOWS.getSheetByName("Feb 27");
+  ok("a record with the wrong kind of data in it does not stop the month", r.ok && !r.failed && !!feb && Object.values(feb.v).some(x => /Night/.test(String(x))));
+  ok("typed text is saved as text, day numbers as numbers", feb.formats.flat().includes("@") && feb.formats.flat().includes("0"));
+  // the only visible tab
+  showSheets.forEach(x => { x.hidden = x !== feb; });
+  db.settings.app = { publishedMonths: [] }; real({ months: ["2027-02"] });
+  const none = SHOWS.getSheetByName("Nothing published yet");
+  ok("hiding the only visible tab puts a plain 'Nothing published yet' tab in its place", feb.hidden === true && !!none && !none.hidden);
+  db.settings.app = { publishedMonths: ["2027-02"] }; real({ months: ["2027-02"] });
+  ok("...which goes away again at Publish", !feb.hidden && none.hidden === true);
+  const make = SHOWS.insertSheet; SHOWS.insertSheet = n => { if (n === "Mar 27") throw new Error("Service Spreadsheets failed"); return make(n); };
+  db.settings.app = { publishedMonths: ["2027-02", "2027-03"] }; r = real({ months: ["2027-03", "2027-02"] }); SHOWS.insertSheet = make;
+  ok("a month that can't be drawn is named in the reply and the others are drawn", r.ok && r.failed.join() === "2027-03" && r.months.join() === "2027-02");
+  db.users.co.mustChangePassword = true; r = real({ months: ["2027-02"] });
+  ok("someone who still has a temporary password is refused", r.ok === false && /own password/.test(r.error)); delete db.users.co.mustChangePassword;
+  scriptCache.clear(); let last; for (let i = 0; i < 61; i++) last = real({ months: [] });
+  ok("one person can't ask without end", last.ok === false && /Too many/.test(last.error)); scriptCache.clear();
+}
+
+// ---------- v7.3: one summary email per person at Publish ----------
+{
+  const m = "2035-05", say = (token, body, c) => new Function(...Object.keys(ctx), srcReal + "\nreturn { doPost };")(...Object.values({ ...ctx, ...(c || {}) })).doPost({ postData: { contents: JSON.stringify({ action: "summary", idToken: token, month: m, run: 1, ...body }) } });
+  const users0 = db.users, who = (email, name) => ({ email, displayName: name, role: "Member", status: "active", perm: {} });
+  db.users = { co: { email: "co@x.com", displayName: "Co", role: "Co-Admin", status: "active", perm: { avail: { book: true, publish: true, viewAll: true } } }, m1: who("one@x.com", "One"), m2: who("two@x.com", "Two"), m3: who("nologin@showbase.local", "Three"), m4: who("bad@x.com", "Four"), m5: who("five@x.com", "Five") };
+  db.peopleCopy = {}; db.availMonths = {}; db.avail = {}; db.bookings = {}; ["m1", "m2", "m3", "m4"].forEach(u => { db.bookings[u + "_" + m] = { uid: u, month: m, soft: u === "m1" ? ["05"] : [], conf: ["07"], updatedAt: "2026-12-01T00:00:00Z" }; });
+  db.avail["m5_" + m] = { uid: "m5", month: m, avail: ["09"], soft: [], conf: [], updatedAt: "2026-12-01T00:00:00Z" };
+  db.jobs = { s1: { kind: "show", date: m + "-07", month: m, title: "Gala <Night>", start: "14:00", end: "23:00", venue: "Hall A", crew: [{ uid: "m1", role: "SE" }], crewUids: ["m1"] } };
+  db.settings.app = { publishedMonths: [m] }; db.settings.availability = { emailOnBooking: true }; mails.length = 0; scriptCache.clear();
+  ok("summary: a Member can't ask for it", say("tMember").ok === false && mails.length === 0);
+  delete db.users.co.perm.avail.publish; scriptCache.clear();
+  ok("summary: nor a Co-Admin who may not publish", say("tBoss").ok === false && mails.length === 0);
+  db.users.co.perm.avail.publish = true; scriptCache.clear();
+  db.settings.app = { publishedMonths: [] };
+  ok("summary: nothing goes out for a hidden month", say("tBoss").ok === false && mails.length === 0); scriptCache.clear();
+  db.settings.app = { publishedMonths: [m] }; db.settings.availability = { emailOnBooking: false };
+  let r = say("tBoss"); ok("summary: nothing goes out while booking emails are off", r.ok && r.off === true && mails.length === 0); scriptCache.clear();
+  db.settings.availability = { emailOnBooking: true };
+  r = say("tBoss");
+  const one = mails.find(x => x.to === "one@x.com") || {};
+  ok("summary: one email each for the people booked, and only them", r.ok && r.sent === 2 && mails.map(x => x.to).sort().join() === "one@x.com,two@x.com");
+  ok("summary: it lists all of the person's days, with the show as plain text", /\(2\)/.test(one.subject) && /Soft booked/.test(one.htmlBody) && /Confirmed: Gala &lt;Night&gt;/.test(one.htmlBody) && /Hall A/.test(one.htmlBody));
+  ok("summary: an address Google refuses doesn't stop the others", r.left === 0 && r.more === false);
+  r = say("tBoss"); ok("summary: pressed twice, nobody gets a second one", r.ok && r.sent === 0 && mails.length === 2); scriptCache.clear();
+  r = say("tBoss", { run: 2 }); ok("summary: a new Publish sends a new one", r.sent === 2 && mails.length === 4); scriptCache.clear();
+  r = say("tBoss", { run: 1 }); ok("summary: an old screen can't send the older one again", r.sent === 0 && mails.length === 4); scriptCache.clear();
+  // the day's emails run out half-way
+  let n = 1; const low = { MailApp: { getRemainingDailyQuota: () => n, sendEmail: x => { n--; mails.push(x); } } };
+  mails.length = 0; r = say("tBoss", { run: 3 }, low);
+  ok("summary: when the day's emails run out it says who is left", r.sent === 1 && r.left === 2 && r.more === false && r.names.join() === "Two,Four"); scriptCache.clear();
+  r = say("tBoss", { run: 3 }); ok("summary: Send the rest reaches only those", r.sent === 1 && mails.map(x => x.to).join() === "one@x.com,two@x.com"); scriptCache.clear();
+  // the last day of access
+  db.users.co.accessUntil = "2026-01-01"; r = say("tBoss", { run: 4 });
+  ok("a Co-Admin whose last day of access has passed is refused by the script", r.ok === false && /ended/.test(r.error)); scriptCache.clear();
+  db.users.co.accessUntil = "2199-01-01"; ok("...and not before that day", say("tBoss", { run: 4 }).ok === true); scriptCache.clear();
+  db.users = users0;
 }
 
 console.log(`\n${pass}/${pass + fail} shows Sheet checks passed`); process.exit(fail ? 1 : 0);

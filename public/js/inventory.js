@@ -26,22 +26,35 @@ const hiddenPaperworkText = (it, kind) => kind === "loan"
     : `${assetLabel(it)} has a repair ticket you can't see. Ask someone who runs Maintenance to change it.`;
 
 function assetTags(it) {
-    const t = openTicketFor(it.id), l = openLoanFor(it.id), d = pendingDiscFor(it.id);
+    const t = openTicketFor(it.id), d = pendingDiscFor(it.id), pcs = loanedUnits(it), l = !pcs && openLoanFor(it.id);
     return [
-        t ? `<button type="button" class="ticket-tag stage-${t.stage}" data-action="goto" data-view="maintenance" title="Open maintenance ticket">${esc(stageLabel(t.stage))}</button>` : "",
+        t ? `<button type="button" class="ticket-tag stage-${esc(t.stage)}" data-action="goto" data-view="maintenance" title="Open maintenance ticket">${esc(stageLabel(t.stage))}</button>` : "",
         l ? `<button type="button" class="ticket-tag loan" data-action="goto" data-view="loans" title="On loan to ${esc(loanWho(l))} - due ${esc(loanReturnRaw(l))}">📦 ${esc(loanWho(l).split(" ")[0])}</button>` : "",
+        pcs ? `<button type="button" class="ticket-tag loan" data-action="goto" data-view="loans" title="${pcs} of ${units(it)} pieces are on loan">📦 ${pcs} on loan</button>` : "",
         d ? `<button type="button" class="ticket-tag disc" data-action="goto" data-view="check" title="Discrepancy waiting for review">Reported</button>` : "",
         needsFinance(it) ? `<span class="ticket-tag finance" title="Bought ${esc(it.yearOfPurchase)} - no finance code yet">Needs code</span>` : ""
     ].join("");
 }
 
 // One editable cell. Condition ignores the edit toggle; everything else (Year of Purchase included) needs it.
+function condFill(sel) {
+    if (!sel || !sel.hasAttribute("data-fill")) return;
+    sel.removeAttribute("data-fill");
+    const cur = sel.value;
+    const list = CONDITIONS.includes(cur) ? CONDITIONS : [...CONDITIONS, cur];
+    sel.innerHTML = list.map(o => `<option value="${esc(o)}" ${cur === o ? "selected" : ""}>${esc(o)}</option>`).join("");
+}
+const condNear = "IntersectionObserver" in window ? new IntersectionObserver(list => list.forEach(x => { if (x.isIntersecting) { condNear.unobserve(x.target); condFill(x.target); } }), { rootMargin: "500px" }) : null;
+// After a list is drawn: its rows are watched (without that browser feature they are filled at once). A key or a press fills one at once too.
+function condWatch(host) { if (host) host.querySelectorAll("select[data-fill]").forEach(s => condNear ? condNear.observe(s) : condFill(s)); }
+["pointerdown", "focusin", "touchstart"].forEach(ev => document.addEventListener(ev, e => { if (e.target.matches && e.target.matches("select[data-fill]")) condFill(e.target); }, { capture: true, passive: true }));
+
 function assetCell(it, col, inline) {
     if (col.key === "condition") {
         const editable = canEditCell(it, "condition");
-        const opts = CONDITIONS.includes(it.condition) ? CONDITIONS : [...CONDITIONS, it.condition];
-        return `<td><select class="cond-select ${condClass(it.condition)}" data-id="${esc(it.id)}" ${editable ? "" : "disabled"} aria-label="Condition of ${esc(assetLabel(it))}">
-            ${opts.map(o => `<option value="${esc(o)}" ${it.condition === o ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>${faultTag(it)}</td>`;
+        // v7.3 (P1): a row is drawn with its own condition only; the other choices are added when the row comes near the screen (condFill).
+        return `<td><select class="cond-select ${condClass(it.condition)}" ${editable ? "data-fill" : "disabled"} data-id="${esc(it.id)}" aria-label="Condition of ${esc(assetLabel(it))}">
+            <option value="${esc(it.condition)}" selected>${esc(it.condition)}</option></select>${faultTag(it)}</td>`;
     }
     const editable = inline && canEditCell(it, col.key);
     if (col.key === "yearOfPurchase") {
@@ -65,6 +78,7 @@ function assetActions(it, extra) {
     const t = openTicketFor(it.id);
     return `<td class="actions-cell">${assetTags(it)}${extra || ""}
         ${canEditAny() && canEditRow(it) ? `<button type="button" class="icon-btn" data-action="edit" data-id="${esc(it.id)}" title="Edit asset" aria-label="Edit">✎</button>` : ""}
+        ${canSeeHistory() ? `<button type="button" class="icon-btn" data-action="history" data-id="${esc(it.id)}" title="Asset history" aria-label="History">🕘</button>` : ""}
         ${(!t || isGeneral(it)) && can("maintenance", "submit") ? `<button type="button" class="icon-btn" data-action="report" data-id="${esc(it.id)}" title="Log maintenance / report a fault" aria-label="Report fault">⚠</button>` : ""}
         ${can("catalogue", "delete") ? `<button type="button" class="icon-btn danger" data-action="delete" data-id="${esc(it.id)}" title="Delete asset" aria-label="Delete">🗑</button>` : ""}
     </td>`;
@@ -168,7 +182,7 @@ function renderOpsStrip() {
             `<button type="button" class="seg ${condClass(c)}" style="flex:${counts[c]}" title="${esc(c)}: ${counts[c]} (${Math.round(counts[c] * 100 / totalUnits)}%)" data-cond="${esc(c)}" aria-label="Filter ${esc(c)}"></button>`).join("");
         legend = CONDITIONS.map(c =>
             `<button type="button" class="chip ${condClass(c)} ${active === c ? "active" : ""} ${counts[c] ? "" : "zero"}" data-cond="${esc(c)}"><b>${counts[c]}</b>${esc(c)}</button>`).join("");
-        hint = "Click a condition to filter";
+        hint = "Tap a condition to filter";
     } else {
         const counts = {};
         inventory.forEach(i => { const y = dv(i.yearOfPurchase) || "NONE"; counts[y] = (counts[y] || 0) + units(i); });
@@ -177,11 +191,11 @@ function renderOpsStrip() {
         const nocode = inventory.filter(noCode).reduce((n, a) => n + units(a), 0);
         const active = $("filter-year").value;
         const shade = i => `--c: color-mix(in srgb, var(--accent) ${Math.max(35, 100 - i * 12)}%, var(--surface-3))`;
-        bar = [...years.map((y, i) => `<button type="button" class="seg" style="flex:${counts[y]};${shade(i)}" title="${y}: ${counts[y]}" data-year="${y}" aria-label="Filter ${y}"></button>`),
+        bar = [...years.map((y, i) => `<button type="button" class="seg" style="flex:${counts[y]};${shade(i)}" title="${esc(y)}: ${counts[y]}" data-year="${esc(y)}" aria-label="Filter ${esc(y)}"></button>`),
             counts.NONE ? `<button type="button" class="seg cond-decommissioned" style="flex:${counts.NONE}" title="Year not set: ${counts.NONE}" data-year="NONE" aria-label="Year not set"></button>` : ""].join("");
         legend = `<button type="button" class="chip finance-chip ${active === "FINANCE" ? "active" : ""} ${fin ? "" : "zero"}" data-year="FINANCE"><b>${fin}</b>Needs finance code</button>` +
             `<button type="button" class="chip nocode-chip ${active === "NOCODE" ? "active" : ""} ${nocode ? "" : "zero"}" data-year="NOCODE" title="In use, no Code / AEV (any year)"><b>${nocode}</b>No code</button>` +
-            years.map((y, i) => `<button type="button" class="chip year-chip ${active === y ? "active" : ""}" style="${shade(i)}" data-year="${y}"><b>${counts[y]}</b>${y}</button>`).join("") +
+            years.map((y, i) => `<button type="button" class="chip year-chip ${active === y ? "active" : ""}" style="${shade(i)}" data-year="${esc(y)}"><b>${counts[y]}</b>${esc(y)}</button>`).join("") +
             `<button type="button" class="chip cond-decommissioned ${active === "NONE" ? "active" : ""} ${counts.NONE ? "" : "zero"}" data-year="NONE"><b>${counts.NONE || 0}</b>Year not set</button>`;
         hint = "Year set but no Code = send to finance · No code = any asset in use without a Code / AEV";
     }
@@ -245,21 +259,23 @@ function renderCatalogue() {
     if (invError) { container.innerHTML = `<div class="empty-state">Couldn't reach the database. Check your connection and Firestore rules, then reload.</div>`; return; }
     if (!invLoaded) { container.innerHTML = `<div class="empty-state">Connecting to database…</div>`; return; }
     if (!inventory.length) { container.innerHTML = `<div class="empty-state">No assets yet.${can("catalogue", "addDetailed") || can("catalogue", "addGeneral") ? " Use <b>+ Add Asset</b> or <b>Import</b> to get started." : ""}</div>`; return; }
+    Fav.paint("cat");
     const filtered = getFiltered();
-    if (!filtered.length) { container.innerHTML = `<div class="empty-state">No assets match your search or filters. <a href="#" onclick="clearAllFilters(); return false;">Clear all filters</a></div>`; return; }
+    if (!filtered.length) { container.innerHTML = `<div class="empty-state">No assets match your search or filters. <a href="#" data-do="clearAllFilters">Clear all filters</a></div>`; return; }
 
     const sortVal = $("sort-order").value;
     const groups = {};
     filtered.forEach(it => { const k = groupKeyOf(it); (groups[k] = groups[k] || []).push(it); });
+    // P13: each model's first place is found once, before the models are put in order
+    const place = PLACE_SORT[sortVal.split("_")[0]], placeDir = sortVal.endsWith("_desc") ? -1 : 1;
+    const firsts = place && new Map(Object.keys(groups).map(g => [g, groups[g].reduce((m, x) => placeCompare(x, m, place, placeDir) < 0 ? x : m)]));
     const keys = Object.keys(groups).sort((a, b) => {
         if (sortVal.startsWith("brand")) {
             const cmp = sortCollator.compare((groups[a][0].brand || "").trim(), (groups[b][0].brand || "").trim());
             if (cmp !== 0) return sortVal.endsWith("_desc") ? -cmp : cmp;
         }
-        const place = PLACE_SORT[sortVal.split("_")[0]];
         if (place) {
-            const d = sortVal.endsWith("_desc") ? -1 : 1, first = g => groups[g].slice().sort((x, y) => placeCompare(x, y, place, d))[0];
-            const cmp = placeCompare(first(a), first(b), place, sortVal.endsWith("_desc") ? -1 : 1);
+            const cmp = placeCompare(firsts.get(a), firsts.get(b), place, placeDir);
             if (cmp !== 0) return cmp;
         }
         return sortCollator.compare(a, b);
@@ -302,6 +318,7 @@ function renderCatalogue() {
     }).join("") + (more > 0 ? `<div class="group-more"><span class="muted small">Showing ${shownKeys.length} of ${keys.length} models. Search or filter to find one faster.</span>
         <button type="button" class="btn btn-sm" data-groups-more="${GROUP_PAGE}">Show ${Math.min(GROUP_PAGE, more)} more</button>
         <button type="button" class="btn btn-ghost btn-sm" data-groups-more="all">Show all</button></div>` : "");
+    condWatch(container);
 }
 document.addEventListener("click", e => {
     const b = e.target.closest("[data-groups-more]");
@@ -347,8 +364,8 @@ function renderEditToggle() {
 const faultTag = it => { const f = faultNote(it); return f ? `<span class="fault-tag ${f}">${f === "pending" ? "Awaiting confirmation" : "Confirmed faulty"}</span>` : ""; };
 // A general (bulk) asset can have several reports at once; each names how many units are faulty.
 const unitsNote = it => {
-    const f = faultyUnits(it), p = pendingUnits(it);
-    return f ? `<div class="units-note"><span>${usableUnits(it)} available · <b>${f} faulty</b></span>${p ? `<span class="fault-tag pending">${p} awaiting confirmation</span>` : ""}</div>` : "";
+    const f = faultyUnits(it), p = pendingUnits(it), o = loanedUnits(it);
+    return f || o ? `<div class="units-note"><span>${usableUnits(it)} available${o ? ` · <b>${o} on loan</b>` : ""}${f ? ` · <b>${f} faulty</b>` : ""}</span>${p ? `<span class="fault-tag pending">${p} awaiting confirmation</span>` : ""}</div>` : "";
 };
 const faultReportFirst = it => it && it.condition !== "Faulty" && can("maintenance", "submit") && (isGeneral(it) ? usableUnits(it) > 0 : !tickets.some(t => t.assetId === it.id) && !hiddenPaperwork(it));
 function openFaultFor(it) {
@@ -362,7 +379,8 @@ function openFaultFor(it) {
 async function condPaperworkOk(it, next) {
     const hidden = hiddenPaperwork(it);
     if (hidden) { await uiConfirm({ title: `${assetLabel(it)} can't be changed here`, message: hiddenPaperworkText(it, hidden), confirmText: "OK", cancelText: "Close" }); return false; }
-    if (isGeneral(it)) return true;
+    if (isGeneral(it)) return !loanedUnits(it) || !RETIRED.includes(next) ? true : uiConfirm({ title: `Change to ${next} anyway?`, confirmText: "Change anyway", cancelText: "Keep it",
+        message: `${plural(loanedUnits(it), "piece")} of ${assetLabel(it)} ${loanedUnits(it) === 1 ? "is" : "are"} still on loan. Receive the loan in Equipment Loans first, or the pieces come back to a retired item.` });
     const loan = openLoanFor(it.id), t = openTicketFor(it.id);
     if (!loan && !t) return true;
     // a change that matches the open paperwork needs no warning
@@ -387,16 +405,43 @@ async function changeCondition(sel) {
             return;
         }
         if (!(await condPaperworkOk(it, next))) { sel.value = it.condition; return; }   // v6.8 (H3): an open repair ticket first
+        if (isGeneral(it)) sel.value = it.condition;                                      // B29: only pieces are lent, the line keeps its condition
         return openCatalogueLoan(it, () => { sel.value = it.condition; requestRender(true); });
     }
     // Coming back from On Loan with an open loan: offer to close it.
     const loan = it.condition === "On Loan" && openLoanFor(it.id);
-    if (loan && can("loans", "manage")) {
-        const close = await uiConfirm({ title: `Close the loan to ${loanWho(loan)}?`, confirmText: "Close loan & update", cancelText: "Only change condition",
+    if (loan && can("loans", "receive")) {
+        const close = await uiConfirm({ title: `Close the loan to ${loanWho(loan)}?`, confirmText: "Close loan & update", otherText: "Only change condition", cancelText: "Leave it as it is",
             message: `${assetLabel(it)} is on loan (due ${loanReturnText(loan)}). Closing records it as returned in Equipment Loans.` });
-        if (close) return closeLoanFromCatalogue(it, loan, next);
+        if (!close) { sel.value = it.condition; return requestRender(true); }   // B14: Escape changes nothing
+        if (close === true) return closeLoanFromCatalogue(it, loan, next);
     } else if (!(await condPaperworkOk(it, next))) { sel.value = it.condition; return; }
     updateAsset(it.id, { condition: next });
+}
+
+// v7.3.2 (B35, B29): a quantity is 1 or more, and not less than the pieces that are faulty or on loan. "" = fine.
+const tiedUnits = it => faultyUnits(it) + loanedUnits(it);
+function qtyProblem(it, v) {
+    const n = /^\d+$/.test(String(v).trim()) ? +v : NaN;
+    if (!(n >= 1)) return "Enter a quantity of 1 or more. If there are none left, set the condition to Decommissioned instead.";
+    if (n > 99999) return "Enter a quantity of 99,999 or less.";
+    if (it && n < tiedUnits(it) && loanedUnits(it)) return `${plural(loanedUnits(it), "piece")} of this item ${loanedUnits(it) === 1 ? "is" : "are"} on loan${faultyUnits(it) ? ` and ${faultyUnits(it)} faulty` : ""}, so the quantity can't be less than ${tiedUnits(it)}. The quantity counts every piece, also those on loan.`;
+    if (it && n < faultyUnits(it)) return `${plural(faultyUnits(it), "piece")} of this item ${faultyUnits(it) === 1 ? "is" : "are"} counted as faulty, so the quantity can't be less than that. Close the repair in Maintenance first.`;
+    return "";
+}
+async function changeQty(inp, v) {
+    const it = assetById(inp.dataset.id);
+    if (!it) return;
+    const back = () => { inp.dataset.sent = ""; inp.value = dv(it.qty); };
+    if (v === "0" && !tiedUnits(it) && canEditCell(it, "condition") && !RETIRED.includes(it.condition)) {
+        back();
+        if (await uiConfirm({ title: `None of ${assetLabel(it)} left?`, message: "A quantity can't be 0. Set the condition to Decommissioned instead? The item stays in the catalogue's history.", confirmText: "Set to Decommissioned" })
+            && await condPaperworkOk(it, "Decommissioned")) updateAsset(it.id, { condition: "Decommissioned" });
+        return;
+    }
+    const bad = qtyProblem(it, v);
+    if (bad) { back(); return toast(bad, "err"); }
+    updateAsset(it.id, { qty: +v });
 }
 
 // ---------- Shared event handling for every .asset-zone (catalogue, rack, check) ----------
@@ -407,6 +452,7 @@ document.addEventListener("click", e => {
     if (act) {
         const a = act.dataset.action, id = act.dataset.id;
         if (a === "edit") editAsset(id);
+        else if (a === "history") openAssetHistory(id);
         else if (a === "delete") deleteAsset(id);
         else if (a === "report") openLogMaintenance(id);
         else if (a === "goto") switchView(act.dataset.view);
@@ -414,12 +460,12 @@ document.addEventListener("click", e => {
         return;
     }
     const head = e.target.closest(".group-head");
-    if (head) toggleDrawer(head.dataset.group);
+    if (head && head.dataset.group !== undefined) toggleDrawer(head.dataset.group);
 });
 
 document.addEventListener("keydown", e => {
     const t = e.target;
-    if (t.classList && t.classList.contains("group-head") && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleDrawer(t.dataset.group); }
+    if (t.classList && t.classList.contains("group-head") && t.dataset.group !== undefined && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleDrawer(t.dataset.group); }
     if (!t.closest || !t.closest(".asset-zone") || !t.classList.contains("cell-input")) return;
     if (e.key === "Enter") t.blur();
     if (e.key === "Escape") { const it = assetById(t.dataset.id); if (it) t.value = dv(it[t.dataset.field]); t.blur(); }
@@ -435,8 +481,9 @@ document.addEventListener("change", e => {
     } else if (t.classList.contains("cell-input") && !t.readOnly && inlineOn()) {
         if (t.dataset.sent === t.value) return; // the combo-box and blur can both fire "change"
         t.dataset.sent = t.value;
-        const v = t.dataset.field === "qty" ? String(Math.max(0, parseInt(t.value, 10) || 0)) : t.value.trim();
-        updateAsset(t.dataset.id, { [t.dataset.field]: t.dataset.field === "qty" ? +v : v });
+        const v = t.value.trim();
+        if (t.dataset.field === "qty") { changeQty(t, v); return; }
+        updateAsset(t.dataset.id, { [t.dataset.field]: v });
     } else if (t.classList.contains("check-box")) {
         toggleCheck(t.dataset.id, t.checked);
     }
@@ -489,7 +536,8 @@ $("ops-strip").addEventListener("click", e => {
 });
 
 function toggleDrawer(key) {
-    if (openDrawers.has(key)) openDrawers.delete(key); else openDrawers.add(key);
+    if (openDrawers.has(key)) openDrawers.delete(key);
+    else { openDrawers.add(key); const a = inventory.find(x => groupKeyOf(x) === key); if (a) Fav.used("cat", key, equipName(a)); }
     renderCatalogue();
 }
 
@@ -551,20 +599,22 @@ function openAddItemModal() {
     ipFormLoad("", false, "");
     swFormLoad("", false);
     assetErr("");
-    $("asset-modal").classList.remove("hidden");
+    noteOpener(); $("asset-modal").classList.remove("hidden");
     focusSoon($("form-category"), 40);
 }
 
+let editSeen = null;      // the asset as it was when the Edit window opened: only what is changed in the window is saved (B6)
 function editAsset(id) {
     const it = assetById(id);
     if (!it || !canEditAny() || !canEditRow(it)) return;
+    editSeen = it;
     $("modal-title").textContent = `Edit ${isGeneral(it) ? "general" : ""} asset · ${assetLabel(it)}`;
     $("asset-id").value = it.id;
     $("form-year").innerHTML = yearOptions(dv(it.yearOfPurchase));
     let locked = 0;
     Object.entries(FORM_IDS).forEach(([field, elId]) => {
         const el = $(elId);
-        el.value = field === "condition" ? (it.condition || "Available") : field === "qty" ? (it.qty || 1)
+        el.value = field === "condition" ? (it.condition || "Available") : field === "qty" ? (it.qty === undefined ? 1 : units(it))
             : (["category", "brand", "model", "description"].includes(field) ? (it[field] || "") : dv(it[field]));
         el.disabled = !canEditCell(it, field);
         if (el.disabled) locked++;
@@ -576,7 +626,7 @@ function editAsset(id) {
     swFormLoad(dv(it.software), $(FORM_IDS.software).disabled);
     showLastEdit(it);
     assetErr("");
-    $("asset-modal").classList.remove("hidden");
+    noteOpener(); $("asset-modal").classList.remove("hidden");
 }
 // v5.20: when the asset was last saved (Singapore time) and by whom. Shown only inside the Edit window.
 // It also moves when a rack position or drawer changes, since those are saved on the asset too.
@@ -594,10 +644,11 @@ function showLastEdit(it) {
     el.classList.toggle("hidden", !t);
 }
 
-function closeModal() { Combo.close(); $("asset-modal").classList.add("hidden"); }
+function closeModal() { Combo.close(); backToOpener(); const m = $("asset-modal"); m.classList.add("hidden"); delete m.dataset.typed; delete $("asset-form").dataset.newinventory; delete $("asset-form").dataset.tried; }
+function leaveAsset() { return leaveModal($("asset-modal"), closeModal); }      // ✕: asks first when something was typed
 
-async function saveAsset(e) {
-    e.preventDefault();
+function saveAsset(e) { e.preventDefault(); return submitOnce($("asset-form"), e, saveAssetNow); }
+async function saveAssetNow() {
     const id = $("asset-id").value;
     swFormSync();
     const read = field => $(FORM_IDS[field]).value.trim();
@@ -614,7 +665,10 @@ async function saveAsset(e) {
             const ipBad = ipFormProblem(); if (ipBad) return assetErr(ipBad);
             if (!isAdmin() && pList("editCats").length && !pList("editCats").includes(data.category))
                 return assetErr(`You can only add assets in: ${pList("editCats").join(", ")}.`);
-            const newId = store.newId("inventory");
+            if (await alreadySaved("inventory")) { toast("New asset created"); return closeModal(); }
+            const newId = formId("inventory");
+            const next = paperworkAfter(data);
+            if (next.problem) return assetErr(next.problem);
             const created = { ...data, ...meta() };
             openDrawers.add(groupKeyOf(created));
             await commitOps([
@@ -623,29 +677,57 @@ async function saveAsset(e) {
             ]);
             toast("New asset created");
             closeModal();
+            next.open({ id: newId, ...created });
         } else {
             const it = assetById(id);
-            if (!it) return;
+            if (!it) return assetErr("This asset was deleted meanwhile. Close this window.");
+            const seen = editSeen && editSeen.id === id ? editSeen : it;
             const patch = {};
+            let qtyBad = "";
             ALL_FIELD_KEYS.forEach(k => {
                 if (!canEditCell(it, k) || !canViewCol(k)) return;
-                if (k === "qty") { if (isGeneral(it)) patch.qty = Math.max(0, parseInt(read("qty"), 10) || 0); return; }
-                patch[k] = read(k);
+                if (k === "qty") { if (isGeneral(it) && read("qty") !== String(seen.qty === undefined ? 1 : units(seen))) { qtyBad = qtyProblem(it, read("qty")); patch.qty = +read("qty"); } return; }
+                const v = read(k), had = k === "condition" ? (seen.condition || "Available") : ["category", "brand", "model", "description"].includes(k) ? (seen[k] || "") : dv(seen[k]);
+                if (v !== String(had).trim()) patch[k] = v;       // boxes left as they were are not saved, so nobody's newer change is undone
             });
+            if (qtyBad) return assetErr(qtyBad);
             if (patch.category === "") patch.category = "General";
             if (patch.ips !== undefined) { const ipBad = ipFormProblem(); if (ipBad) return assetErr(ipBad); }
             // Changed to Faulty: save the other edits, then open the fault report (it sets the condition).
             const fault = patch.condition === "Faulty" && faultReportFirst(it);
             if (fault) delete patch.condition;
-            if (!diffFields(it, patch).length) { closeModal(); if (fault) return openFaultFor(it); return toast("No changes to save"); }
+            // Changed to On Loan: the same, with the loan form.
+            const lend = patch.condition === "On Loan" && it.condition !== "On Loan";
+            if (lend) {
+                if (!can("loans", "catalogue")) return assetErr("To lend an item, use Equipment Loans - you can't set On Loan here.");
+                if (!(await condPaperworkOk(it, "On Loan"))) return;
+                delete patch.condition;
+            }
+            const then = () => { const now = assetById(id) || it; if (fault) openFaultFor(now); else if (lend) openCatalogueLoan(now, () => requestRender(true)); };
+            if (!diffFields(it, patch).length) { closeModal(); if (fault || lend) return then(); return toast("No changes to save"); }
             if (patch.condition !== undefined && patch.condition !== it.condition && !(await condPaperworkOk(it, patch.condition))) return;   // v6.8 (B10)
-            const ok = await updateAsset(id, patch, "Edited via asset form");
-            if (ok) { openDrawers.add(groupKeyOf({ ...it, ...patch })); closeModal(); if (fault) openFaultFor(assetById(id) || it); }
+            const ok = await updateAsset(id, patch, "Edited via asset form", seen);
+            if (ok) { openDrawers.add(groupKeyOf({ ...it, ...patch })); closeModal(); then(); }
         }
     } catch (err) {
         console.error(err);
         assetErr("Couldn't save: " + friendlyError(err));
     }
+}
+
+// v7.3.2 (B11): a new asset is never saved as On Loan or Faulty without its paperwork: it is saved as Available, then the loan or
+// fault form opens for it. Changes data.condition; returns { problem } or { open(asset) }.
+function paperworkAfter(data) {
+    const want = data.condition;
+    if (want !== "On Loan" && want !== "Faulty") return { open() {} };
+    if (want === "On Loan" && !can("loans", "catalogue")) return { problem: "Save it as Available, then lend it from Equipment Loans." };
+    if (want === "Faulty" && !can("maintenance", "submit")) return { problem: "Save it as Available, then ask someone who can report faults." };
+    data.condition = "Available";
+    return { async open(a) {
+        for (let i = 0; i < 20 && !assetById(a.id); i++) await new Promise(r => setTimeout(r, 150));     // until it is in this device's list
+        if (want === "Faulty") openFaultFor(assetById(a.id) || a);
+        else openCatalogueLoan(assetById(a.id) || a, () => requestRender(true));
+    } };
 }
 
 // ---------- General (bulk) asset: one record + quantity ----------
@@ -674,7 +756,7 @@ function openAddGeneralModal() {
                 if (m && !v("#ga-cat")) root.querySelector("#ga-cat").value = m.category || "";
                 if (m && !v("#ga-desc")) root.querySelector("#ga-desc").value = m.description || "";
             });
-            root.querySelector("#ga-form").addEventListener("submit", async e => {
+            onSubmit(root.querySelector("#ga-form"), async e => {
                 e.preventDefault();
                 const err = m => { const p = root.querySelector("#ga-error"); p.textContent = m; p.classList.remove("hidden"); };
                 const qty = parseInt(v("#ga-qty"), 10);
@@ -686,10 +768,13 @@ function openAddGeneralModal() {
                 if (!data.model || !data.category) return err("Item name and category are required.");
                 if (!data.description) return err("Add a short description so people can tell what the item is.");
                 if (!data.itemSpace || !data.itemLocation) return err("Item space and location are required.");
-                if (!qty || qty < 1) return err("Quantity must be at least 1.");
+                if (qtyProblem(null, v("#ga-qty"))) return err("Quantity must be a whole number of 1 or more.");
                 if (!isAdmin() && pList("editCats").length && !pList("editCats").includes(data.category))
                     return err(`You can only add assets in: ${pList("editCats").join(", ")}.`);
-                const id = store.newId("inventory");
+                if (await alreadySaved("inventory")) { closeDynModal(); return toast(`Added ${qty} × ${data.model}`); }
+                const id = formId("inventory");
+                const next = paperworkAfter(data);
+                if (next.problem) return err(next.problem);
                 const created = { ...data, ...meta() };
                 openDrawers.add(groupKeyOf(created));
                 try {
@@ -699,6 +784,7 @@ function openAddGeneralModal() {
                     ]);
                     closeDynModal();
                     toast(`Added ${qty} × ${data.model}`);
+                    next.open({ id, ...created });
                 } catch (er) { err(friendlyError(er)); }
             });
         }
@@ -749,9 +835,10 @@ $("form-model").addEventListener("combo:pick", () => {
 // =====================================================================
 // CSV: export, import
 // =====================================================================
-const CSV_HEADERS = ["Type", "Category", "Brand", "Model", "Description", "Code", "Serial No.", "Asset No.", "Internal Asset No.", "Quantity", "Item Space", "Item Location", "Condition", "Year of Purchase", "Remarks", "Designation", "Drawer", "Software Version", "IP addresses"];
-const CSV_FIELDS = ["kind", "category", "brand", "model", "description", "code", "serialNo", "assetNo", "internalAssetNo", "qty", "itemSpace", "itemLocation", "condition", "yearOfPurchase", "remarks", "designation", "drawer", "software", "ips"];
+const CSV_HEADERS = ["Type", "Category", "Brand", "Model", "Description", "Code", "Serial No.", "Asset No.", "Internal Asset No.", "Quantity", "Item Space", "Item Location", "Condition", "Year of Purchase", "Remarks", "Designation", "Drawer", "Software Version", "IP addresses", "Asset ID"];
+const CSV_FIELDS = ["kind", "category", "brand", "model", "description", "code", "serialNo", "assetNo", "internalAssetNo", "qty", "itemSpace", "itemLocation", "condition", "yearOfPurchase", "remarks", "designation", "drawer", "software", "ips", "assetId"];
 const HEADER_ALIASES = {
+    assetid: "assetId",
     type: "kind", kind: "kind", category: "category", brand: "brand", model: "model", modelname: "model", description: "description",
     code: "code", aev: "code", codeaev: "code", serialno: "serialNo", serial: "serialNo", assetno: "assetNo",
     internalassetno: "internalAssetNo", quantity: "qty", qty: "qty", totalqty: "qty", itemspace: "itemSpace", itemlocation: "itemLocation",
@@ -771,25 +858,31 @@ const csvBlob = text => new Blob(["﻿" + text], { type: "text/csv;charset=utf-8
 // v6.4: while stock is loading (or failed to load) `inventory` is empty or out of date, so anything matched against
 // it (import rows) or meant for every asset (export) must wait. People limited to some categories hold only those.
 const stockNotReady = () => invError ? "The stock list couldn't be loaded. Check your connection, then reload the page."
-    : !invLoaded ? "Stock is still loading. Try again in a moment." : "";
+    : !invLoaded ? "Stock is still loading. Try again in a moment."
+    : invShort === "part" ? "Part of the stock list couldn't be loaded, so this has to wait. It is asked for again every 30 seconds."
+    : invShort === "count" ? "This device's stock list is shorter than it should be, so this has to wait. Reload the page; if it stays, ask an Admin to press Rebuild bundles in Settings." : "";
 const seesAllStock = () => isAdmin() || !pList("viewCats").length;
 
 function exportDataCSV() {
     if (!can("catalogue", "export")) return;
     if (stockNotReady()) return toast(stockNotReady(), "err");
     if (!inventory.length) return toast("No data to export");
-    const idx = CSV_FIELDS.map((f, i) => (f === "kind" || canViewCol(f)) ? i : -1).filter(i => i >= 0);
+    const idx = CSV_FIELDS.map((f, i) => (f === "kind" || f === "assetId" || canViewCol(f)) ? i : -1).filter(i => i >= 0);
     const head = idx.map(i => csvCell(CSV_HEADERS[i])).join(",");
-    const rows = getFiltered().map(it => idx.map(i => {
+    // v7.3.2 (B13): the last column is the asset's own ID, so an exported file finds the same assets again on import, whatever was
+    // edited in it. A filtered export says "part" in its name: Replace all refuses it (it would delete everything else).
+    const list = getFiltered(), part = list.length < inventory.length || !seesAllStock();
+    const rows = list.map(it => idx.map(i => {
         const f = CSV_FIELDS[i];
+        if (f === "assetId") return csvCell(it.id);
         if (f === "kind") return csvCell(isGeneral(it) ? "General" : "Detailed");
         if (f === "qty") return csvCell(units(it));
         if (f === "ips") return csvCell(ipsToCsv(it.ips));
         if (f === "software") return csvCell(swToCsv(it.software));
         return csvCell(f === "condition" ? (it.condition || "Available") : dv(it[f]));
     }).join(","));
-    saveFile(`Inventory_Export_${today()}.csv`, csvBlob([head, ...rows].join("\n")));
-    toast(`Exported ${rows.length} rows (current filters)`);
+    saveFile(`Inventory_Export_${part ? "part_" : ""}${today()}.csv`, csvBlob([head, ...rows].join("\n")));
+    toast(part ? `Exported ${rows.length} of ${inventory.length} assets (current filters)` : `Exported all ${rows.length} assets`);
 }
 
 function parseCSV(text) {
@@ -812,6 +905,9 @@ function parseCSV(text) {
     return rows.filter(r => r.some(c => c.trim() !== ""));
 }
 
+// What a row said beyond the asset's own fields: { id (Asset ID column), line, qty (as typed), condBlank }. Kept apart, so it is never saved.
+const importNote = new WeakMap();
+const NEEDS_FORM = ["On Loan", "Faulty"];       // a condition that needs a loan or a fault report behind it (B11)
 function csvRowsToItems(rows) {
     const header = rows[0].map(h => /\d/.test(String(h)) ? null : (HEADER_ALIASES[String(h).toLowerCase().replace(/[^a-z]/g, "")] || null));   // v6.2: helper columns like "Software 1" / "IP 2" are never read; the grey joined columns are
     // No header we know: the built-in column order, but only as far as the rows go, so an old 15 or 17 column file
@@ -820,7 +916,7 @@ function csvRowsToItems(rows) {
     const cols = new Set(fields.filter(Boolean));       // v6.4: the columns this file has (a repeat import updates only these)
     const items = [];
     let skipped = 0, fixedCondition = 0;
-    rows.slice(1).forEach(cells => {
+    rows.slice(1).forEach((cells, at) => {
         const rec = {};
         fields.forEach((f, i) => { if (f) rec[f] = csvUnguard((cells[i] || "").trim()); });
         if (!rec.model && !rec.brand) { skipped++; return; }
@@ -839,6 +935,7 @@ function csvRowsToItems(rows) {
             internalAssetNo: rec.internalAssetNo || (general ? `${rec.model} · bulk` : ""), itemSpace: rec.itemSpace || "", itemLocation: rec.itemLocation || "",
             condition: cond, yearOfPurchase: year, remarks: rec.remarks || "-", designation: rec.designation || "", drawer: rec.drawer || "", software: swFromCsv(rec.software), ips: ipsFromCsv(rec.ips), ...(general ? { qty: qty > 0 ? qty : 1 } : {})
         });
+        importNote.set(items[items.length - 1], { id: String(rec.assetId || "").trim(), line: at + 2, qty: String(rec.qty || "").trim(), condBlank: !rec.condition });
     });
     return { items, skipped, fixedCondition, cols };
 }
@@ -848,7 +945,8 @@ function csvRowsToItems(rows) {
 function openPaperwork(list) {
     const out = [];
     list.forEach(a => {
-        const l = openLoanFor(a.id), t = openTicketFor(a.id), d = pendingDiscFor(a.id), h = hiddenPaperwork(a);
+        const pcs = loanedUnits(a), l = !pcs && openLoanFor(a.id), t = openTicketFor(a.id), d = pendingDiscFor(a.id), h = hiddenPaperwork(a);
+        if (pcs) out.push(`${assetLabel(a)}: ${plural(pcs, "piece")} on loan - receive ${pcs === 1 ? "it" : "them"} in Equipment Loans`);
         if (h) out.push(`${assetLabel(a)}: ${h === "loan" ? "on a loan you can't see - ask someone who runs Equipment Loans" : "repair ticket you can't see - ask someone who runs Maintenance"}`);
         if (l) out.push(`${assetLabel(a)}: on loan to ${loanWho(l) || "someone"} - close the loan in Equipment Loans`);
         if (t) out.push(`${assetLabel(a)}: repair ticket (${stageLabel(t.stage)}) - finish or reject it in Maintenance`);
@@ -869,20 +967,30 @@ const importSame = (it, r, k) => k === "qty" ? (parseInt(it.qty, 10) || 0) === r
     : dv(it[k]).trim() === dv(r[k]).trim();
 function importPlan(items, ids, cols) {
     const byId = new Map(inventory.map(a => [a.id, a]));
-    const plan = { add: [], change: [], same: 0, keptCond: 0, notMine: 0 };
+    const plan = { add: [], change: [], same: 0, keptCond: 0, notMine: 0, forms: [], badQty: [], again: 0 };
     items.forEach((r, i) => {
-        const it = byId.get(ids[i]);
-        if (!it) return void plan.add.push([ids[i], r]);
+        const it = byId.get(ids[i]), said = importNote.get(r) || { qty: "", line: i + 2 };
+        const zero = isGeneral(r) && said.qty !== "" && !(parseInt(said.qty, 10) >= 1);      // B35: 0 is not 1
+        if (!it) {
+            if (zero) plan.badQty.push(`Row ${said.line}: ${dv(r.model)} has quantity ${said.qty}`);
+            if (NEEDS_FORM.includes(r.condition)) { plan.forms.push(`Row ${said.line}: ${dv(r.internalAssetNo) || dv(r.model)} says ${r.condition}, added as To Check`); r = { ...r, condition: "To Check" }; }
+            return void plan.add.push([ids[i], r]);
+        }
         const patch = {};
         [...cols].forEach(k => {
             if (k === "kind" || !(k in r)) return;              // an asset doesn't change kind on import
-            if (k === "qty" && !isGeneral(it)) return;
+            if (k === "qty" && (!isGeneral(it) || said.qty === "")) return;
+            if (k === "condition" && said.condBlank) return;    // an empty box in the file says nothing about an asset that is here already
+            if (k === "qty" && zero) { if (units(it) !== 0) plan.badQty.push(`Row ${said.line}: ${assetLabel(it)} has quantity ${said.qty}`); return; }
             if (importSame(it, r, k)) return;
+            if (k === "qty" && r.qty < tiedUnits(it)) return void plan.badQty.push(`Row ${said.line}: ${assetLabel(it)} has ${[loanedUnits(it) && `${plural(loanedUnits(it), "piece")} on loan`, faultyUnits(it) && plural(faultyUnits(it), "faulty piece")].filter(Boolean).join(" and ")}, so its quantity can't be ${r.qty}`);
+            if (k === "condition" && NEEDS_FORM.includes(r.condition)) return void plan.forms.push(`Row ${said.line}: ${assetLabel(it)} stays ${it.condition || "Available"} (the file says ${r.condition})`);
             if (k === "condition" && (openLoanFor(it.id) || openTicketFor(it.id) || hiddenPaperwork(it))) return void plan.keptCond++;
             if (!isAdmin() && !canEditCell(it, k)) return void plan.notMine++;
             patch[k] = r[k];
         });
-        if (Object.keys(patch).length) plan.change.push([it.id, patch]); else plan.same++;
+        if (Object.keys(patch).length) plan.change.push([it.id, patch]);
+        else { plan.same++; if (isGeneral(it) && !said.id) plan.again++; }
     });
     return plan;
 }
@@ -907,7 +1015,7 @@ function openImportModal() {
     if (!can("catalogue", "import") || !can("catalogue", "addDetailed")) return;
     if (stockNotReady()) return toast(stockNotReady(), "err");
     $("csv-file-input").value = "";
-    $("file-input-label").textContent = "Click to choose a CSV file";
+    $("file-input-label").textContent = "Choose a CSV file";
     document.querySelector('input[name="importMode"][value="append"]').checked = true;
     document.querySelector('input[name="importMode"][value="replace"]').disabled = !isAdmin();
     importErr(""); importProgress("");
@@ -930,9 +1038,12 @@ function importRowId(r, nth) {
     }
     return `imp-${h1.toString(36)}${h2.toString(36)}-${nth}`;
 }
+// v7.3.2 (B13): a row that carries an Asset ID of an asset that is here is that asset.
 function importIds(items) {
-    const seen = new Map();
+    const seen = new Map(), here = new Set(inventory.map(a => a.id));
     return items.map(r => {
+        const own = (importNote.get(r) || {}).id;
+        if (own && here.has(own)) return own;
         const base = importRowId(r, 0);
         const n = seen.get(base) || 0;
         seen.set(base, n + 1);
@@ -953,6 +1064,11 @@ function setImportBusy(on) {
 // Leaving or reloading the page stops an import part-way: ask first.
 window.addEventListener("beforeunload", e => { if (importRunning) { e.preventDefault(); e.returnValue = ""; } });
 
+// v7.1.1: how a big import reaches the backup Sheet (Backup.bigImport): "full" = one Full backup, "ask" = row by row (Co-Admin).
+function bigImportToast(big, n) {
+    if (big === "full") toast(`${n.toLocaleString()} assets imported: one Full backup was asked for instead of ${n.toLocaleString()} backup rows.`, "", 8000);
+    if (big === "ask") toast(`${n.toLocaleString()} assets is a big import. Please ask an Admin to press Full backup, so the backup Sheet is sure to have them all.`, "err", Infinity);
+}
 async function parseCSVAndImport() {
     if (importRunning) return;                 // a second click while saving would run the import twice
     if (!can("catalogue", "import") || !can("catalogue", "addDetailed")) return;
@@ -985,9 +1101,15 @@ async function parseCSVAndImport() {
         }
         const ids = importIds(items);
         const idSet = new Set(ids);
+        if (idSet.size < ids.length) {
+            const twice = items.filter((r, i) => ids.indexOf(ids[i]) !== i).slice(0, 5).map(r => `row ${(importNote.get(r) || {}).line}`);
+            return importErr(`Nothing was imported. These rows carry the same Asset ID as an earlier row: ${twice.join(", ")}. For a new asset, clear its Asset ID box.`);
+        }
+        if (replace && /_part_/i.test(file.name)) return importErr("Nothing was imported. This file is a filtered export (its name says “part”), so Replace all would delete every other asset. Clear the filters, export again, or use Add / update.");
         const gone = replace ? inventory.filter(a => !idSet.has(a.id)) : [];
         const plan = importPlan(items, ids, cols);
         importProgress("");
+        if (plan.badQty.length) return importErr(`Nothing was imported. A quantity must be 1 or more; for an item that is all gone, set its condition to Decommissioned. ${plan.badQty.slice(0, 5).join("; ")}${plan.badQty.length > 5 ? `; and ${plan.badQty.length - 5} more` : ""}.`);
         // v6.4: Replace all can't delete an asset that still has an open loan, ticket or check report.
         const open = openPaperwork(gone);
         if (open.length) return importErr(`Nothing was imported. Replace all would delete assets that still have open paperwork: ${open.slice(0, 5).join("; ")}${open.length > 5 ? `; and ${open.length - 5} more` : ""}. Close these first, then run Replace all again.`);
@@ -997,38 +1119,61 @@ async function parseCSVAndImport() {
             message: `${plural(alike.length, "new row")} ${alike.length === 1 ? "has" : "have"} the same serial no, asset no or internal no as an asset already in the catalogue, for example:\n`
                 + `${paperworkText(alike, 3)}\nImporting adds ${alike.length === 1 ? "it" : "them"} as new assets next to the old ones. To change an asset that's already here, edit it in the catalogue.` }))) return;
         // v6.4: show what will change before anything existing is touched (a first import of new rows just goes ahead).
-        if (plan.change.length || plan.same || gone.length) {
+        if (plan.change.length || plan.same || gone.length || plan.forms.length) {
             const notes = [plan.keptCond && `${plural(plan.keptCond, "condition")} left as they are, because the asset is on an open loan or repair ticket.`,
-                plan.notMine && `${plural(plan.notMine, "value")} in columns you can't edit left as they are.`].filter(Boolean);
+                plan.notMine && `${plural(plan.notMine, "value")} in columns you can't edit left as they are.`,
+                plan.again && `${plural(plan.again, "general row")} already here. If this is a second delivery of the same item, raise its quantity instead.`,
+                plan.forms.length && `On Loan and Faulty need a loan or a fault report, so an import doesn't set them:\n${paperworkText(plan.forms, 5)}`].filter(Boolean);
+            const lots = replace && gone.length > Math.max(20, inventory.length / 5);
             const nothing = !plan.add.length && !plan.change.length && !gone.length;
             const ok = await uiConfirm({ title: replace ? "Replace all inventory?" : "Check before importing", danger: replace && gone.length > 0,
                 confirmText: nothing ? "OK" : replace ? "Replace" : "Import",
+                ...(lots && !nothing ? { input: { label: `This deletes ${gone.length.toLocaleString()} of ${inventory.length.toLocaleString()} assets. Type DELETE to go on.`, required: true, match: "DELETE" } } : {}),
                 message: [`New: ${plan.add.length}`, `Changed: ${plan.change.length} (only the columns in this file; rack positions, fault flags and other columns stay)`,
                     `Unchanged: ${plan.same} (not saved again)`, ...(replace ? [`Removed: ${gone.length} (not in this file)`] : []), ...notes,
                     nothing ? "Nothing to save. Every row is already in." : "If it stops part-way, run the same import again: it finishes the job without duplicates."].join("\n") });
             if (!ok) return;
             if (nothing) { closeImportModal(true); return toast("Nothing to import. Every row is already in."); }
+            // while the window was open someone may have lent or reported one of them
+            const late = openPaperwork(gone);
+            if (late.length) return importErr(`Nothing was imported. Meanwhile paperwork was opened on: ${late.slice(0, 5).join("; ")}. Close it first, then run Replace all again.`);
         }
 
         // Software / IP dates: set when the value is set or really changes (as the asset form and the Sheet import do).
         const stamp = meta();
+        let newer = 0;
         const dates = d => ({ ...d, ...(d.software ? { softwareAt: stamp.updatedAt } : {}), ...(d.ips ? { ipsAt: stamp.updatedAt } : {}) });
         const ops = [...plan.add.map(([id, r]) => ({ op: "set", col: "inventory", id, data: { ...dates(r), ...stamp } })),
-            ...plan.change.map(([id, patch]) => ({ op: "update", col: "inventory", id,
-                data: { ...patch, ...("software" in patch ? { softwareAt: stamp.updatedAt } : {}), ...("ips" in patch ? { ipsAt: stamp.updatedAt } : {}), ...stamp } }))];
+            ...plan.change.map(([id, patch]) => {
+                const was = assetById(id) || {}, full = p => ({ ...p, ...("software" in p ? { softwareAt: stamp.updatedAt } : {}), ...("ips" in p ? { ipsAt: stamp.updatedAt } : {}), ...stamp });
+                // a box someone changed after this list was shown keeps their value (looked at inside the save, no extra reads)
+                return { op: "update", col: "inventory", id, data: full(patch), make: cur => {
+                    const p = Object.fromEntries(Object.entries(patch).filter(([k]) => dv(cur[k]).trim() === dv(was[k]).trim()));
+                    newer += Object.keys(patch).length - Object.keys(p).length;
+                    return Object.keys(p).length ? full(p) : null;
+                } };
+            })];
         gone.forEach(it => ops.push({ op: "delete", col: "inventory", id: it.id }));
+        const all = ops.length, share = await importShare(all);
+        if (!share) return;
+        ops.length = share;
         ops.push(makeLog(replace ? "Inventory replaced (import)" : "Assets imported", { label: file.name }, [],
-            `${items.length} rows from ${file.name}: ${plan.add.length} new, ${plan.change.length} changed, ${plan.same} unchanged${replace ? `, ${gone.length} old assets removed` : ""}`));
+            `${items.length} rows from ${file.name}: ${plan.add.length} new, ${plan.change.length} changed, ${plan.same} unchanged${replace ? `, ${gone.length} old assets removed` : ""}${share < all ? ` (first ${share} of ${all} today)` : ""}`));
         const total = ops.filter(o => o.col === "inventory").length;
         importProgress(`Saving 0 of ${total.toLocaleString()}… Keep this page open.`);
-        await commitOps(ops, { onProgress: (done, all) => importProgress(`Saving ${done.toLocaleString()} of ${all.toLocaleString()}… Keep this page open.`) });
+        const big = Backup.bigImport(total);
+        await commitOps(ops, { fullBackup: big === "full", onProgress: (done, all) => importProgress(`Saving ${done.toLocaleString()} of ${all.toLocaleString()}… Keep this page open.`) });
+        importUsed(total);
         importProgress("");
         closeImportModal(true);
+        if (share < all) { bigImportToast(big, total); return toast(`${share.toLocaleString()} of ${all.toLocaleString()} saved. Import the same file again after ${quotaResetText()} to finish.`, "", Infinity); }
         let msg = `Imported ${items.length} rows (${plan.add.length} new, ${plan.change.length} changed)`;
         if (replace && gone.length) msg += `, removed ${gone.length} old`;
         if (skipped) msg += `, skipped ${skipped} blank`;
+        if (newer) msg += `, ${plural(newer, "value")} left because someone changed ${newer === 1 ? "it" : "them"} meanwhile`;
         if (fixedCondition) msg += `, ${fixedCondition} unknown condition(s) set to To Check`;
         toast(msg);
+        bigImportToast(big, total);
     } catch (err) {
         console.error(err);
         const p = $("import-progress").textContent.match(/Saving ([\d,]+) of ([\d,]+)/);

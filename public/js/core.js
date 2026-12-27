@@ -88,7 +88,9 @@ const crewRoleChoices = () => (settings.app && Array.isArray(settings.app.crewRo
 // (they can still mark when they are free). Admins and Co-Admins who book always see everything. Earlier months are always visible.
 const PUBLISH_FROM = "2027-01";
 const monthPublished = m => !m || m < PUBLISH_FROM || ((settings.app && settings.app.publishedMonths) || []).includes(m);
-const memberBlind = m => !monthPublished(m) && !(typeof can === "function" && (can("avail", "viewAll") || can("avail", "book")));
+// A Member who may see everyone's availability, but not book, sees the others' bookings in published months only.
+const seesHidden = () => typeof can === "function" && (can("avail", "book") || (can("avail", "viewAll") && !(typeof profile === "object" && profile && profile.role === "Member")));
+const memberBlind = m => !monthPublished(m) && !seesHidden();
 
 // ---------- Venue colours: one fixed colour per show venue, used on every page ----------
 // Stored in settings/venues.colors { venue: "#rrggbb" } so it never shifts when venues are added
@@ -148,7 +150,7 @@ function venueColorsFor(list) {
 }
 const venueTag = v => v ? `<span class="vn-tag"><i class="vn-dot" style="--vc:${venueColor(v)}"></i>${esc(v)}</span>` : "";
 const venueStyle = j => j && j.kind === "show" && j.venue ? ` style="--vc:${venueColor(j.venue)}"` : "";
-let invLoaded = false;
+let invLoaded = false, invShort = "";     // invShort: the list on this device isn't whole ("part" | "count"), see bundles.js
 let bundlesLegacy = false;   // true until an Admin builds the inventory bundles (Branding › Inventory bundles)
 let invError = false;
 let editMode = false;
@@ -157,17 +159,25 @@ let currentView = "today";
 // ---------- Helpers ----------
 const $ = id => document.getElementById(id);
 const esc = s => String(s === undefined || s === null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const num0 = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const dv = v => (v === undefined || v === null || v === "-") ? "" : String(v);
 const lc = v => String(v === undefined || v === null ? "" : v).toLowerCase();
 const uniq = arr => Array.from(new Set(arr.filter(Boolean)));
-const nowIso = () => new Date().toISOString();
-const localDate = (d = new Date()) => d.toLocaleDateString("en-CA"); // YYYY-MM-DD in local time
+const clockOff = () => { const c = typeof Bundles !== "undefined" && Bundles.clock; return c && typeof c.off === "number" ? c.off : 0; };
+const nowMs = () => Date.now() + clockOff();      // put right when the device's clock is wrong
+const nowIso = () => new Date(nowMs()).toISOString();
+// v7.2: every date and time in the app is Singapore time (UTC+8, no summer time), whatever the phone or laptop is set to.
+const SG_MS = 8 * 3600000, SG = "Asia/Singapore";
+const localDate = (d = new Date(nowMs())) => isNaN(+d) ? "" : new Date(+d + SG_MS).toISOString().slice(0, 10); // YYYY-MM-DD in Singapore
+const dayMs = ymd => Date.parse(ymd + "T00:00:00Z");                                  // a calendar day, for sums and names of days only
+const isDay = v => String(v).length === 10;
+const msToMidnight = () => 86400000 - ((nowMs() + SG_MS) % 86400000);              // until the next Singapore midnight
 const today = () => localDate();
-const addDays = (n, from = new Date()) => { const d = new Date(from); d.setDate(d.getDate() + n); return localDate(d); };
-const fmtDateTime = iso => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? esc(iso) : d.toLocaleString(undefined, { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }); };
-const fmtDate = iso => { if (!iso) return "—"; const d = new Date(String(iso).length === 10 ? iso + "T00:00:00" : iso); return isNaN(d) ? esc(iso) : d.toLocaleDateString(undefined, { weekday: "short", day: "2-digit", month: "short", year: "numeric" }); };
+const addDays = (n, from = new Date(nowMs())) => { return localDate(new Date(+new Date(from) + n * 86400000)); };
+const fmtDateTime = iso => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? esc(iso) : d.toLocaleString("en-GB", { timeZone: SG, day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }); };
+const fmtDate = iso => { if (!iso) return "—"; const d = new Date(isDay(iso) ? dayMs(iso) : iso); return isNaN(d) ? esc(iso) : d.toLocaleDateString("en-GB", { timeZone: isDay(iso) ? "UTC" : SG, weekday: "short", day: "2-digit", month: "short", year: "numeric" }); };
 const daysSince = iso => iso ? Math.floor((Date.now() - new Date(iso).getTime()) / 86400000) : 0;
-const daysBetween = (a, b) => Math.round((new Date(b + "T00:00:00") - new Date(a + "T00:00:00")) / 86400000);
+const daysBetween = (a, b) => Math.round((dayMs(b) - dayMs(a)) / 86400000);
 const groupKeyOf = it => `${it.category || "Unassigned"} - ${it.brand || "Generic"} - ${it.model || "Unknown Model"}`;
 const assetLabel = a => dv(a.internalAssetNo) || `${dv(a.brand)} ${dv(a.model)}`.trim() || "Unnamed asset";
 const equipName = a => `${dv(a.brand) === "Generic" ? "" : dv(a.brand)} ${dv(a.model)}`.trim();
@@ -180,7 +190,7 @@ const isUsernameEmail = email => String(email || "").toLowerCase().endsWith("@" 
 // What to show instead of the hidden technical address of a username account.
 const loginLabel = (email, name) => isUsernameEmail(email) ? `Username: ${name || String(email).split("@")[0]}` : String(email || "");
 const myName = () => (profile && profile.displayName) || myEmail().split("@")[0];
-const appName = () => (settings.app && settings.app.appName) || window.APP_CONFIG.appName || "Showbase";
+const appName = () => (settings.app && settings.app.appName) || (settings.brand && settings.brand.appName) || window.APP_CONFIG.appName || "Showbase";
 // F3: ready-made look-ups, rebuilt only when their list changes. Every list is replaced (never changed in place) when
 // new data arrives, so "same array" means "same data".
 const lookupOn = build => { let src = null, map = null; return list => { if (list !== src) { src = list; map = build(list); } return map; }; };
@@ -189,7 +199,7 @@ const invById = lookupOn(list => firstBy(list, a => [a.id]));
 const assetById = id => invById(inventory).get(id) || null;
 // open ticket / loan / check report per asset (inventory.js openTicketFor, openLoanFor, pendingDiscFor use these)
 const ticketByAsset = lookupOn(list => firstBy(list, t => [t.assetId]));
-const loanByAsset = lookupOn(list => firstBy(list, l => OPEN_LOAN.includes(l.status) ? (l.assigned || []).map(a => a.assetId) : []));
+const loanByAsset = lookupOn(list => firstBy(list, l => OPEN_LOAN.includes(l.status) ? (l.assigned || []).filter(u => !u.back).map(a => a.assetId) : []));
 const discByAsset = lookupOn(list => firstBy(list, d => d.status === "pending" ? [d.assetId] : []));
 
 // ms: how long it stays (optional; most toasts use the default 3.4 s). ms = Infinity: it stays until the person clicks it or its
@@ -209,7 +219,7 @@ function toast(msg, kind, ms) {
         const x = document.createElement("button");
         x.type = "button"; x.className = "toast-x"; x.setAttribute("aria-label", "Dismiss"); x.textContent = "×";
         t.appendChild(x);
-        t.title = "Click to dismiss";
+        t.title = "Tap to dismiss";
         t.addEventListener("click", () => t.remove());
     } else t.textContent = msg;
     stack.appendChild(t);
@@ -231,6 +241,27 @@ function quotaResetTime(now = new Date()) {
 }
 // Always shown in Singapore time (SGT), whatever time zone the device is set to.
 const quotaResetText = () => quotaResetTime().toLocaleString("en-SG", { timeZone: "Asia/Singapore", weekday: "short", hour: "numeric", minute: "2-digit" }) + " SGT";
+// Codex 27: one import never uses up the day's saves for everyone. The free plan has 20,000 a day; an import takes at most this
+// many (per device and day), stops there by itself and goes on where it stopped when the same file is imported again.
+const IMPORT_DAY = 12000, IMPORT_DAY_KEY = "sb_import_day";
+function importRoom() {
+    if (store.mode !== "cloud") return Infinity;
+    let v = null;
+    try { v = JSON.parse(localStorage.getItem(IMPORT_DAY_KEY) || "null"); } catch (e) { /* storage blocked: counts from zero */ }
+    return Math.max(0, IMPORT_DAY - (v && v.until === quotaResetTime().toISOString() ? +v.n || 0 : 0));
+}
+function importUsed(n) {
+    if (store.mode !== "cloud") return;
+    try { localStorage.setItem(IMPORT_DAY_KEY, JSON.stringify({ until: quotaResetTime().toISOString(), n: IMPORT_DAY - importRoom() + n })); } catch (e) { /* storage blocked */ }
+}
+// Ask before a part import. Answers how many to save now (0 = none).
+async function importShare(total) {
+    const room = importRoom();
+    if (total <= room) return total;
+    if (room < 100) { toast(`Today's room for imports is used up (${IMPORT_DAY.toLocaleString()} assets a day, so everyone else can keep working). Import the same rows again after ${quotaResetText()}.`, "err", Infinity); return 0; }
+    return await uiConfirm({ title: "This import takes more than one day", confirmText: `Import ${room.toLocaleString()} now`,
+        message: `The free plan has 20,000 saves a day for everyone together. To leave room for normal work, ${room.toLocaleString()} of these ${total.toLocaleString()} assets are saved now.\n\nAfter ${quotaResetText()}, run the same import again. It goes on where it stopped, without duplicates.` }) ? room : 0;
+}
 let quotaTimer = null;
 function showQuotaBanner() {
     const el = $("quota-banner");
@@ -243,11 +274,17 @@ function showQuotaBanner() {
     if (typeof setSync === "function") setSync("quota");
     if (!quotaTimer) quotaTimer = setInterval(quotaProbe, 5 * 60 * 1000);
 }
+// v7.3 (B22): reading and saving have separate daily limits, so an answer to a read doesn't prove that saving works. The probe saves a
+// tiny change (this person's own "last seen") and only then says so. Everything that stopped on the error is then started again:
+// the person's own record, the settings, the page's lists and its month.
 async function quotaProbe() {
-    try { await store.getDoc("settings", "app"); } catch (err) { return false; }
+    try {
+        await store.getDoc("settings", "brand");
+        if (typeof appRunning !== "undefined" && appRunning) await store.commit([{ op: "update", col: "users", id: authUser.uid, data: { lastSeen: nowIso() } }]);
+    } catch (err) { if (isQuotaError(err)) return false; }
     clearInterval(quotaTimer); quotaTimer = null;
     const el = $("quota-banner"); if (el) el.classList.add("hidden");
-    if (typeof appRunning !== "undefined" && appRunning) startData();     // listeners stop on the error; start them again
+    if (typeof restartLive === "function") restartLive();
     toast("Back to normal: the daily limit has reset and saving works again.");
     return true;
 }
@@ -293,16 +330,32 @@ async function saveFile(name, blob) {
 }
 
 // ---------- Permissions (UI side - firestore.rules enforces the same thing server-side) ----------
-const isActive = () => !!profile && profile.status === "active";
+const accessEnded = u => !!u && !!u.accessUntil && u.role !== "Admin" && today() > u.accessUntil;       // v7.3: their last day has passed
+const isActive = () => !!profile && profile.status === "active" && !accessEnded(profile);
 const isAdmin = () => isActive() && profile.role === "Admin";
 const isPrimary = () => isAdmin() && !!profile.isPrimary;
+// v7.3: how many months back Members and Co-Admins see (Settings; -1 = no limit, 0 = this month only). Admins see everything.
+const BACK_OPTIONS = [0, 1, 2, 3, 6, 12, -1];
+const backLimit = () => {
+    const v = profile && profile.role !== "Admin" && settings.app ? settings.app[profile.role === "Co-Admin" ? "backCo" : "backMember"] : -1;
+    return Number.isInteger(v) && v >= 0 ? v : -1;
+};
+const firstMonthSeen = () => backLimit() < 0 ? "" : addMonths(thisMonth(), -backLimit());        // "" = no limit
+const tooOld = m => String(m || "").slice(0, 7) < firstMonthSeen();
 let permCache = { src: null, perm: null };
 function myPerm() {
     if (permCache.src !== profile) permCache = { src: profile, perm: profile ? effectivePerm(profile) : permAll(false) };
     return permCache.perm;
 }
 // can("maintenance", "verify") - feature-level permission check. Admins can do everything.
-const can = (mod, feat) => isAdmin() || (isActive() && !!(myPerm()[mod] || {})[feat]);
+const MAX_QTY = 999, MAX_LINES = 200;        // per line and per list (S10; the database refuses more)
+const lineQty = v => Math.min(MAX_QTY, Math.max(1, parseInt(v, 10) || 1));
+const can = (mod, feat) => {
+    if (isAdmin()) return true;
+    if (!isActive() || !(myPerm()[mod] || {})[feat]) return false;
+    const need = permNeeds(mod, feat);
+    return !need || can(...need.split("."));
+};
 const tabOn = k => can(k, "view");
 // v5.4: Admin tools an Admin can hand to a Co-Admin (People & Access › Admin tools). Never Members.
 const coTool = feat => isAdmin() || (!!profile && profile.role === "Co-Admin" && can("admin", feat));
@@ -316,7 +369,7 @@ const canEditNonCondition = () => isAdmin() || pList("editCols").some(k => k !==
 const units = a => a && a.kind === "general" ? Math.max(0, parseInt(a.qty, 10) || 0) : 1;   // general records carry a quantity
 const isGeneral = a => !!a && a.kind === "general";
 // Year of Purchase: next year back to 2010
-const YEARS = (() => { const y = new Date().getFullYear() + 1; return Array.from({ length: y - 2009 }, (_, i) => String(y - i)); })();
+const YEARS = (() => { const y = +today().slice(0, 4) + 1; return Array.from({ length: y - 2009 }, (_, i) => String(y - i)); })();
 const yearOptions = (sel, blank) => `<option value="">${blank || "Not set"}</option>` + uniq([...(sel && !YEARS.includes(String(sel)) ? [String(sel)] : []), ...YEARS])
     .map(y => `<option value="${esc(y)}" ${String(sel) === y ? "selected" : ""}>${esc(y)}</option>`).join("");
 // Bought (year set) but no finance asset code yet -> send to finance
@@ -324,8 +377,8 @@ const needsFinance = a => !!dv(a.yearOfPurchase) && !dv(a.code) && !RETIRED.incl
 // Any asset still in use without a Code / AEV, whatever its purchase year.
 const noCode = a => !dv(a.code) && !RETIRED.includes(a.condition);
 const inlineOn = () => editMode && canEditNonCondition();
-// v5.18: rack positions. Admins always; a Co-Admin unless "Arrange assets in racks" is unticked for them (same rule in firestore.rules).
-const canArrange = () => isAdmin() || (isActive() && !!profile && profile.role === "Co-Admin" && ((myPerm().rack || {}).arrange !== false));
+// v5.18: rack positions. Admins always; a Co-Admin unless "Arrange assets in racks" is unticked for them; a Member once it is ticked (same rule in firestore.rules).
+const canArrange = () => can("rack", "arrange");
 const arrangeOn = () => editMode && canArrange();
 const editToggleOn = () => editMode && (canEditNonCondition() || canArrange());
 const roleTemplate = role => resolveTemplate(role, settings.roles);
@@ -335,7 +388,19 @@ const roleTemplate = role => resolveTemplate(role, settings.roles);
 // =====================================================================
 // onClose runs once when this dialog goes away (saved, cancelled or replaced).
 let dynOnClose = null;
+// When a window closes, the keyboard goes back to the button that opened it (if that button is still there).
+let modalOpener = null;
+const modalOpen = () => !!($("dyn-modal") || !$("asset-modal").classList.contains("hidden"));
+const noteOpener = () => { if (!modalOpen()) { const a = document.activeElement; modalOpener = a && a.matches("button, a, select, [tabindex]") ? a : null; } };
+function backToOpener() {
+    setTimeout(() => {
+        if (modalOpen()) return;
+        const a = document.activeElement, o = modalOpener; modalOpener = null;
+        if (o && o.isConnected && (!a || a === document.body)) o.focus({ preventScroll: true });
+    }, 0);
+}
 function showModal({ title, body, size, onMount, onClose }) {
+    noteOpener();
     closeDynModal();
     dynOnClose = onClose || null;
     const host = $("modal-host");
@@ -345,7 +410,8 @@ function showModal({ title, body, size, onMount, onClose }) {
             <div class="modal-body">${body}</div>
         </div></div>`;
     const root = $("dyn-modal");
-    root.addEventListener("click", e => { if (e.target.closest("[data-close]")) closeDynModal(); });
+    root.addEventListener("click", e => { const x = e.target.closest("[data-close]"); if (x) x.classList.contains("icon-btn") ? leaveModal() : closeDynModal(); });
+    watchTyping(root);
     if (onMount) onMount(root);
     const first = root.querySelector("[autofocus]") || root.querySelector("input:not([type=hidden]):not([type=checkbox]):not([disabled]):not([readonly]), textarea, select");
     if (first) focusSoon(first, 40);
@@ -362,10 +428,78 @@ function focusSoon(el, ms) {
         el.focus();
     }, ms || 30);
 }
+// v7.3 (B38): ✕ and Escape on a form with something typed in it ask first. Cancel is a clear choice and doesn't.
+// Only what the person typed or picked counts (not what the app filled in), and a search box doesn't.
+function watchTyping(box) {
+    ["input", "change"].forEach(t => box.addEventListener(t, e => {
+        const el = e.target;
+        if (e.isTrusted && el.matches && el.matches("input, textarea, select") && el.type !== "search" && !/search|find/i.test((el.id || "") + (el.placeholder || ""))) box.dataset.typed = "1";
+    }));
+}
+const formTyped = box => !!(box && box.dataset.typed && box.querySelector("form"));
+let leaveAsking = false;
+async function leaveModal(box, close) {
+    box = box || $("dyn-modal"); close = close || closeDynModal;
+    if (leaveAsking || !box) return;
+    if (box.querySelector("form[data-busy]")) return toast("Still saving. One moment.");
+    if (formTyped(box)) {
+        leaveAsking = true;
+        const ok = await uiConfirm({ title: "Discard what you typed?", message: "It isn't saved yet.", confirmText: "Discard", cancelText: "Keep editing", danger: true }).finally(() => { leaveAsking = false; });
+        if (!ok || !box.isConnected) return;
+    }
+    delete box.dataset.typed;
+    close();
+}
+
+// v7.3 (R1): the one way a form is saved. A second press while the first is still going does nothing, and the button that was pressed
+// says "Saving…" for as long as the save takes (commitOps below). fn(e) may return early (something missing) or ask a question.
+let busyForm = null;
+function onSubmit(form, fn) {
+    if (!form) return;
+    form.addEventListener("submit", e => { e.preventDefault(); submitOnce(form, e, fn); });
+}
+async function submitOnce(form, e, fn) {
+    if (form.dataset.busy) return;
+    form.dataset.busy = "1";
+    const mine = busyForm = { form, btn: (e && e.submitter) || form.querySelector("button[type=submit], button:not([type])") };
+    try { await fn(e); }
+    finally { delete form.dataset.busy; if (busyForm === mine) busyForm = null; }
+}
+// A new record keeps the number it was first given while its form is open. Should the answer to a save get lost, pressing the button again
+// finds the record already there instead of making a second one (B2). saved(col) is asked before a second try only: 1 read.
+const formId = col => { const f = busyForm && busyForm.form; return f ? f.dataset["new" + col] || (f.dataset["new" + col] = store.newId(col)) : store.newId(col); };
+async function alreadySaved(col) {
+    const f = busyForm && busyForm.form, id = f && f.dataset["new" + col];
+    if (!id || !f.dataset.tried) return false;
+    try { return !!(await store.getDoc(col, id)); } catch (e) { return false; }      // not readable or no answer: just save again
+}
+// While a save is on its way: the pressed button waits, and after 8 seconds the person is told that nothing is saved yet.
+const SLOW_SAVE_MS = 8000;
+let slowSaves = 0;
+function showSaving() {
+    const b = busyForm && busyForm.btn && busyForm.btn.isConnected && !busyForm.btn.dataset.saving ? busyForm.btn : null;
+    const was = b && { html: b.innerHTML, off: b.disabled };
+    if (b) { b.dataset.saving = "1"; b.disabled = true; b.textContent = "Saving…"; }
+    let told = false;
+    const timer = setTimeout(() => { told = true; slowSaves++; slowNote(); }, SLOW_SAVE_MS);
+    return () => {
+        clearTimeout(timer);
+        if (told) { slowSaves--; slowNote(); }
+        if (b) { delete b.dataset.saving; b.disabled = was.off; b.innerHTML = was.html; }
+    };
+}
+function slowNote() {
+    let el = $("slow-save");
+    if (!slowSaves) { if (el) el.remove(); return; }
+    if (el) return;
+    el = document.createElement("div"); el.id = "slow-save"; el.className = "idle-warn"; el.setAttribute("role", "status");
+    el.innerHTML = `<span><b>Not saved yet.</b> The connection is slow or gone. Keep this page open: it saves as soon as the signal is back.</span>`;
+    document.body.appendChild(el);
+}
 function closeDynModal() {
     Combo.close();
     const h = $("modal-host");
-    if (h) h.innerHTML = "";
+    if (h && h.innerHTML) { h.innerHTML = ""; backToOpener(); }
     const cb = dynOnClose; dynOnClose = null;
     if (cb) cb();
 }
@@ -385,6 +519,7 @@ function uiConfirm(opts) {
                         : `<input type="text" id="dlg-input" placeholder="${esc(inp.placeholder || "")}" value="${esc(inp.value || "")}" autocomplete="off">`}</div>` : ""}
                 <p class="error-msg hidden" id="dlg-err"></p>
                 <div class="form-actions">
+                    ${opts.otherText ? `<button type="button" class="btn" id="dlg-other">${esc(opts.otherText)}</button>` : ""}
                     <button type="button" class="btn btn-ghost" id="dlg-cancel">${esc(opts.cancelText || "Cancel")}</button>
                     <button type="submit" class="btn ${opts.danger ? "btn-danger-solid" : "btn-primary"}" id="dlg-ok">${esc(opts.confirmText || "Confirm")}</button>
                 </div>
@@ -393,6 +528,7 @@ function uiConfirm(opts) {
         const onKey = e => { if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(false); } };
         document.addEventListener("keydown", onKey, true);
         $("dlg-cancel").addEventListener("click", () => done(false));
+        if (opts.otherText) $("dlg-other").addEventListener("click", () => done("other"));   // a third way (v7.3); Escape is always "leave it"
         $("dlg-form").addEventListener("submit", e => {
             e.preventDefault();
             if (!inp) return done(true);
@@ -407,8 +543,8 @@ function uiConfirm(opts) {
     });
 }
 
-const condOptions = (sel, extra) => (extra ? `<option value="">${extra}</option>` : "") +
-    CONDITIONS.map(c => `<option value="${esc(c)}" ${c === sel ? "selected" : ""}>${esc(c)}</option>`).join("");
+const condOptions = (sel, extra, without) => (extra ? `<option value="">${extra}</option>` : "") +
+    CONDITIONS.filter(c => !(without || []).includes(c)).map(c => `<option value="${esc(c)}" ${c === sel ? "selected" : ""}>${esc(c)}</option>`).join("");
 
 // Space + location combo pair used by many forms. ids: `${prefix}-space`, `${prefix}-loc`
 function placeFields(prefix, space, location, labels) {
@@ -434,7 +570,7 @@ const LOG_SKIP_BOOKINGS = ["Soft booked", "Booking confirmed", "Booking cleared"
     "Availability reminder sent", "Show created", "Show deleted", "Show details changed", "Maintenance call created", "Maintenance call deleted",
     "Show repeated", "Maintenance call repeated"];
 const LOG_SKIP = new Set([...LOG_SKIP_BOOKINGS,
-    "Loan requested", "Loan cancelled", "Loan return started", "Discrepancy reported", "Check round started",
+    "Loan requested", "Loan request cancelled", "Loan return started", "Discrepancy reported", "Check round started",
     "Password changed", "Branding updated", "Venue added", "Venue removed", "Venue colour changed", "Condition added", "Condition changed", "Condition removed",
     "Inventory bundles built", "Inventory bundles rebuilt", "Booking emails turned on", "Booking emails turned off",
     // v5.11 (MY's pick): asset detail edits (only condition / location changes are logged), show lists, crew ticks, templates, finished rounds
@@ -452,7 +588,7 @@ const Fv = (typeof Bundles !== "undefined" && Bundles.Fv) || (() => {
 })();
 
 // v6.5: a save with a read step has to reach the database (other saves wait on the device until it is back).
-const NO_CONNECTION = "No connection to the database right now. Check your signal and try again.";
+const NO_CONNECTION = "No connection, so nothing was saved. Check your signal and try again. What you typed is still here.";
 const plainlyOffline = () => typeof navigator !== "undefined" && navigator.onLine === false;
 
 // opts.onProgress(doneAssets, totalAssets): called after each saved chunk of a big inventory save (imports).
@@ -462,31 +598,51 @@ const plainlyOffline = () => typeof navigator !== "undefined" && navigator.onLin
 //   only, and dropped at sign-out; after a reload the workflow itself sees what is done (H1, fault reports).
 // A save that stops part-way throws an error with .partial; friendlyError() says what was saved.
 // An op may be a read step (store.js); it needs this load's store.js to know it, or the rest would be saved without it (H11b).
-// With the device plainly offline a read step is refused at once: the database library would take about 9 s to give up.
+// With the device plainly offline every save is refused at once and what was typed stays on screen (v7.3, B24): before, some saves
+// waited unseen on the device and were lost when the app was closed.
+// opts.fullBackup (big imports by an Admin): the assets go to the backup Sheet by one Full backup at the end instead of a
+// row each. Removed assets (Replace all) still go row by row, because that is what writes the Deleted Inventory tab.
+const notAssetRow = i => i.kind !== "asset" || i.op === "delete";
 const unfinishedSaves = new Map();
 async function commitOps(ops, opts) {
+    const done = showSaving();
+    if (busyForm) busyForm.form.dataset.tried = "1";
+    try { return await sendOps(ops, opts); } finally { done(); }
+}
+async function sendOps(ops, opts) {
     opts = opts || {};
     const left = opts.resume && unfinishedSaves.get(opts.resume);
     if (left) unfinishedSaves.delete(opts.resume);
     ops = left || keepUsefulLogs(ops);
     if (!ops.length) return;
+    if (store.mode === "cloud" && plainlyOffline()) { if (left) unfinishedSaves.set(opts.resume, left); throw Object.assign(new Error(NO_CONNECTION), { code: "unavailable" }); }
+    if (ops.some(o => o.book)) await Release.guard();           // v7.3: no booking while the database rules or the Shows script belong to another version
+    if (ops.some(o => o.book)) ops = await Hidden.split(ops);   // v7.3: bookings of a hidden month go to their own place (availability.js)
     const keep = () => { if (left) unfinishedSaves.set(opts.resume, left); };
     if (ops.some(o => o.op === "read") && !Fv.ready()) { keep(); throw new Error("The app is updating on this device. Reload the page and try again."); }
-    if (ops.some(o => o.op === "read") && store.mode === "cloud" && plainlyOffline()) { keep(); throw Object.assign(new Error(NO_CONNECTION), { code: "unavailable" }); }
-    const items = ops.map(o => Backup.fromOps([o])); // built before the snapshot listener replaces the cache
+    const items = ops.map(o => o.make ? [] : Backup.fromOps([o])); // (an asset worked out inside the save is sent as it was written, below)
+    // built before the snapshot listener replaces the cache
     const progress = opts.onProgress || ((done, total, part, parts) => { if (parts > 1 && part < parts) toast(`Saving… ${done} of ${total} assets done`); });
     let res;
-    try { res = await store.commit(ops, { ...opts, onProgress: progress }); }
+    if (opts.fullBackup) Backup.snapshotDue(true);   // should the app be closed part-way, the next opening asks for it
+    await Release.stampReady(ops);
+    try {
+        try { res = await store.commit(ops, { ...opts, onProgress: progress }); }
+        catch (err) { if (err && !err.partial && await Release.stampRefused(err)) res = await store.commit(ops, { ...opts, onProgress: progress }); else throw err; }
+    }
     catch (err) {
         if (err && err.partial) {
             const saved = new Set(err.partial.saved);
-            Backup.push(items.filter((x, i) => saved.has(ops[i])).flat());   // what did reach the database
+            const reached = [...items.filter((x, i) => saved.has(ops[i])).flat(), ...Backup.fromOps(err.made || [])];   // what did reach the database
+            if (opts.fullBackup) { Backup.push(reached.filter(notAssetRow)); Backup.snapshot(); }
+            else Backup.push(reached);
             if (opts.resume) unfinishedSaves.set(opts.resume, err.partial.rest);
             err.partial.say = opts.resume ? "resume" : opts.onProgress ? "" : "count";   // imports say it their own way
-        } else keep();                    // nothing of the rest went through: keep it for the next press
+        } else { if (opts.fullBackup) Backup.snapshotDue(false); keep(); }   // nothing of the rest went through: keep it for the next press
         throw err;
     }
-    Backup.push(items.flat());
+    if (opts.fullBackup) { Backup.push(items.flat().filter(notAssetRow)); Backup.snapshot(); }
+    else Backup.push(items.flat());
     if (res && res.built && res.built.length) Backup.push(Backup.fromOps(res.built));   // writes built inside the save (e.g. a show's sign-out crew)
 }
 
@@ -510,6 +666,7 @@ function diffFields(asset, patch) {
 
 function classifyChange(changes) {
     const f = changes.map(c => c.field);
+    if (f.includes("qty")) return "Quantity change";        // v7.3 (Codex 40): a stock movement, so it is kept in the history
     if (f.includes("condition") && f.some(x => LOCATION_KEYS.includes(x))) return "Condition + location change";
     if (f.includes("condition")) return "Condition change";
     if (f.every(x => LOCATION_KEYS.includes(x))) return "Location change";
@@ -518,7 +675,9 @@ function classifyChange(changes) {
 
 const meta = () => ({ updatedAt: nowIso(), updatedBy: myEmail() });
 
-async function updateAsset(id, patch, note) {
+// v7.3 (B6): saved only while the stored asset still holds, in the fields being changed, what this person was looking at (seen =
+// the asset as it was when they opened it). If someone changed the same field meanwhile, they are asked. No extra reads.
+async function updateAsset(id, patch, note, seen, force) {
     const it = assetById(id);
     if (!it) return false;
     const blocked = Object.keys(patch).filter(k => !canEditCell(it, k));
@@ -529,14 +688,29 @@ async function updateAsset(id, patch, note) {
     if (clean.software !== undefined) clean.softwareAt = nowIso();   // v5.23: "version updated" date; not part of the change log line
     if (clean.ips !== undefined) clean.ipsAt = nowIso();
     if (clean.condition !== undefined && isAdmin() && (it.faultStatus || it.condBefore)) { clean.faultStatus = ""; clean.condBefore = ""; }
+    const was = seen || it, fields = changes.map(c => c.field);
+    const clash = cur => fields.filter(k => dv(cur[k]).trim() !== dv(was[k]).trim() && dv(cur[k]).trim() !== dv(clean[k]).trim());
+    let theirs = null;
     try {
         await commitOps([
-            { op: "update", col: "inventory", id, data: { ...clean, ...meta() } },
+            { op: "update", col: "inventory", id, data: { ...clean, ...meta() }, make: cur => {
+                const c = force ? [] : clash(cur);
+                if (c.length) { theirs = { cur, c }; throw Object.assign(new Error("Changed by someone else."), { code: "changed-meanwhile" }); }
+                return { ...clean, ...meta() };
+            } },
             makeLog(classifyChange(changes), it, changes, note)
         ]);
         toast(changes.length === 1 ? `${FIELD_LABEL[changes[0].field]} updated` : "Asset updated");
         return true;
     } catch (err) {
+        if (theirs) {
+            const show = v => dv(v).trim() || "(blank)";
+            const ok = await uiConfirm({ title: `${assetLabel(it)} was changed by someone else`, confirmText: "Save mine", cancelText: "Keep theirs",
+                message: `${theirs.c.map(k => `${FIELD_LABEL[k] || k}: they saved ${show(theirs.cur[k])}, you entered ${show(clean[k])}`).join("\n")}\n\nNothing is saved yet.` });
+            if (ok) return updateAsset(id, patch, note, seen, true);
+            requestRender(true);
+            return false;
+        }
         console.error(err);
         toast(friendlyError(err), "err");
         requestRender(true); // put the stored value back in the cell
@@ -551,26 +725,40 @@ async function updateAsset(id, patch, note) {
 // are kept by the fault workflow only; they aren't shown as columns.
 // v5.13: general (bulk) assets keep how many units are faulty (faultyQty) and how many of those still await a Co-Admin (faultPendingQty);
 // their condition stays as it is, so the rest of the line remains available.
-const WF_FIELDS = ["condition", "qty", "itemSpace", "itemLocation", "serialNo", "remarks", "faultStatus", "condBefore", "faultyQty", "faultPendingQty"];
+const WF_FIELDS = ["condition", "qty", "itemSpace", "itemLocation", "serialNo", "remarks", "faultStatus", "condBefore", "faultyQty", "faultPendingQty", "loanQty", "loanOut"];
 const faultyUnits = a => isGeneral(a) ? Math.min(units(a), Math.max(0, parseInt(a.faultyQty, 10) || 0)) : 0;
 const pendingUnits = a => isGeneral(a) ? Math.min(faultyUnits(a), Math.max(0, parseInt(a.faultPendingQty, 10) || 0)) : 0;
-const usableUnits = a => units(a) - faultyUnits(a);
+// v7.3 (B29): general assets are lent by the piece. loanOut = { loan id: pieces out on it }, loanQty = all of them together; the line
+// itself stays as it is and several loans can share it. Detailed assets still go On Loan one unit at a time.
+const loanedUnits = a => isGeneral(a) ? Math.min(units(a), Math.max(0, parseInt(a.loanQty, 10) || 0)) : 0;
+const usableUnits = a => Math.max(0, units(a) - faultyUnits(a) - loanedUnits(a));
 const faultNote = a => a && a.condition === "Faulty" ? (a.faultStatus === "pending" ? "pending" : a.faultStatus === "confirmed" ? "confirmed" : "") : "";
-function wfAssetOps(asset, patch, col, ref, step) {
+// live (v7.3, R3) = (stored asset, the fields to change) => the fields to write, or null to leave it alone; worked out inside the save.
+const rawN = v => Math.max(0, parseInt(v, 10) || 0);
+function wfAssetOps(asset, patch, col, ref, step, live) {
     if (!asset) return { ops: [], changes: [] };
     const clean = Object.fromEntries(Object.entries(patch).filter(([k]) => WF_FIELDS.includes(k)));
     // Any other step that changes the condition (a loan, a repair, a check) ends the fault flag.
     if (clean.condition !== undefined && clean.condition !== asset.condition && clean.faultStatus === undefined && (asset.faultStatus || asset.condBefore)) { clean.faultStatus = ""; clean.condBefore = ""; }
-    const QUIET = ["faultStatus", "condBefore", "faultyQty", "faultPendingQty"];
+    const QUIET = ["faultStatus", "condBefore", "faultyQty", "faultPendingQty", "loanQty", "loanOut"];
     const changes = diffFields(asset, clean).filter(c => !QUIET.includes(c.field));
     const data = Object.fromEntries(changes.map(c => [c.field, c.field === "remarks" && !c.to ? "-" : clean[c.field]]));
     ["faultStatus", "condBefore"].forEach(k => { if (clean[k] !== undefined && dv(asset[k]).trim() !== dv(clean[k]).trim()) data[k] = clean[k]; });
     ["faultyQty", "faultPendingQty"].forEach(k => { if (clean[k] !== undefined && (parseInt(asset[k], 10) || 0) !== clean[k]) data[k] = clean[k]; });
-    return {
-        changes,
-        ops: [{ op: "update", col: "inventory", id: asset.id, data: { ...data, wfCol: col, wfRef: ref, wfStep: `${step}:${Date.now()}`, ...meta() } }]
-    };
+    const stamp = { wfCol: col, wfRef: ref, wfStep: `${step}:${Date.now()}`, ...meta() };
+    const op = { op: "update", col: "inventory", id: asset.id, data: { ...data, ...stamp } };
+    if (live) op.make = cur => { const d = live(cur, { ...data }); return d ? { ...d, ...stamp } : null; };
+    return { changes, ops: [op] };
 }
+// Pieces of a general asset that are out on one loan: "this loan now has n of them", worked out inside the save on the stored asset,
+// so pressing twice, or a save that stopped half way, never counts them twice. lost = pieces that won't come back (off the total).
+const loanPieces = (loanId, n, lost) => cur => {
+    const out = { ...(cur.loanOut || {}) }, had = rawN(out[loanId]), free = usableUnits(cur);
+    if (n === had) return null;
+    if (n > had && n - had > free) throw new Error(`${assetLabel(cur)}: only ${plural(free, "piece")} left to lend, someone was a moment faster. Nothing was saved.`);
+    if (n > 0) out[loanId] = n; else delete out[loanId];
+    return { loanOut: out, loanQty: Object.values(out).reduce((s, x) => s + rawN(x), 0), ...(lost ? { qty: Math.max(0, units(cur) - lost) } : {}) };
+};
 const histEntry = (stage, note) => ({ stage, at: nowIso(), by: myEmail(), note: note || "" });
 
 // =====================================================================
@@ -659,10 +847,10 @@ function registerComboSources() {
         const [brand, model] = (inp.dataset.model || "|").split("|");
         const taken = new Set(Array.from(document.querySelectorAll("input[data-combo='loanAsset']"))
             .filter(x => x !== inp && x.dataset.assetId).map(x => x.dataset.assetId));
-        const busy = new Set(loans.filter(l => OPEN_LOAN.includes(l.status)).flatMap(l => (l.assigned || []).map(a => a.assetId)));
+        const busy = unitsOut();
         const opt = (a, group) => ({
-            value: assetLabel(a), group, data: a, disabled: taken.has(a.id),
-            sub: [isGeneral(a) && `Bulk ×${a.qty}`, a.assetNo && `Asset ${a.assetNo}`, a.serialNo && `S/N ${a.serialNo}`, [dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" / ")].filter(Boolean).join(" · ") + (taken.has(a.id) ? " · picked" : ""),
+            value: assetLabel(a), group, data: a, disabled: (taken.has(a.id) && !isGeneral(a)) || (usableUnits(a) < 1 && !aside(a)),
+            sub: [isGeneral(a) && (usableUnits(a) < units(a) ? `Bulk, ${usableUnits(a)} of ${units(a)} free` : `Bulk ×${a.qty}`), a.assetNo && `Asset ${a.assetNo}`, a.serialNo && `S/N ${a.serialNo}`, [dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" / ")].filter(Boolean).join(" · ") + (taken.has(a.id) ? " · picked" : ""),
             search: `${a.assetNo} ${a.serialNo} ${a.code} ${a.brand} ${a.model}`
         });
         // H1: or already set aside for this loan by an approval that stopped part-way (loans.js; absent in an older cached copy)
@@ -675,9 +863,12 @@ function registerComboSources() {
         + "|" + Array.from(document.querySelectorAll("input[data-combo='loanAsset']")).filter(x => x !== inp && x.dataset.assetId).map(x => x.dataset.assetId).sort().join(",") });
 }
 
+// Units out on an open loan. A general asset lent by the piece is not among them: what is left of it can still be lent.
+const unitsOut = () => new Set(loans.filter(l => OPEN_LOAN.includes(l.status)).flatMap(l => (l.assigned || []).filter(u => !u.lent && !u.back).map(u => u.assetId)));
+
 // Distinct equipment by brand + model, with how many units are free to lend.
 function equipmentList() {
-    const busy = new Set(loans.filter(l => OPEN_LOAN.includes(l.status)).flatMap(l => (l.assigned || []).map(a => a.assetId)));
+    const busy = unitsOut();
     const map = {};
     inventory.forEach(a => {
         if (RETIRED.includes(a.condition)) return;
@@ -685,7 +876,7 @@ function equipmentList() {
         if (!name) return;
         const e = map[name] || (map[name] = { name, brand: a.brand || "", model: a.model || "", category: a.category || "", description: a.description || "", total: 0, available: 0, loanable: true });
         e.total += units(a);
-        if (a.condition === "Available" && !busy.has(a.id)) e.available += units(a);
+        if (a.condition === "Available" && !busy.has(a.id)) e.available += usableUnits(a);      // Codex 14, B29: faulty pieces and pieces on loan can't be promised
     });
     return Object.values(map).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 }

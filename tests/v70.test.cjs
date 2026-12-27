@@ -39,7 +39,7 @@ check("a show is confirmed only when everyone on it is", /const showConfirmed = 
 check("Confirm all button on the show editor", /id="je-confirm-all"/.test(jobs));
 check("withdrawing from a soft booking leaves a note for the Today page", /col: "alerts"/.test(avail) && /softAlertsHtml\(\)/.test(today));
 check("alerts close with an X saved in the person's own record", /closeSoftAlert/.test(today) && /col: "prefs"/.test(today));
-check("the alert needs a permission (Co-Admins off by default, Members locked out)", /key: "softAlert"/.test(perms) && /avail: \["softAlert"\]/.test(perms) && /avail: \{ softAlert: false \}/.test(perms));
+check("the alert needs a permission (off for everyone but Admins; a Member's old value doesn't count)", /key: "softAlert"/.test(perms) && /MEMBER_OPENED = \[[^\]]*"avail\.softAlert"/.test(perms) && /avail: \{ softAlert: false/.test(perms));
 check("rules: alerts and prefs blocks exist", /match \/alerts\/\{alertId\}/.test(rules) && /match \/prefs\/\{userId\}/.test(rules));
 check("booking banner has an X and no Got it button", /booking-bar-x/.test(avail) && !/Got it/.test(avail));
 check("phone notifications: service worker shows pushes", /addEventListener\("push"/.test(read("public/sw.js")) && /notificationclick/.test(read("public/sw.js")));

@@ -57,7 +57,7 @@ function fakeFirestore(docs) {
     });
     const db = {
         docs, reads: 0, gets: [], writes: [], txRuns: 0, retryNext: false, failNext: null,
-        collection: c => ({ doc: id => ({ path: c + "/" + id, id }) }),
+        collection: c => { const q = f => ({ where: (k, o, v) => q([...f, [k, o, v]]), get: async () => { const ds = Object.entries(docs).filter(([p, d]) => d && p.startsWith(c + "/") && f.every(([k, o, v]) => o === "==" ? d[k] === v : (d[k] || []).includes(v))).map(([p, d]) => ({ id: p.slice(c.length + 1), data: () => JSON.parse(JSON.stringify(d)) })); return { docs: ds, size: ds.length, forEach: g => ds.forEach(g) }; } }); return { doc: id => ({ path: c + "/" + id, id, get: async () => { const d = docs[c + "/" + id] || (c === "users" ? { status: "active" } : null); return { id, exists: !!d, data: () => d && JSON.parse(JSON.stringify(d)) }; } }), ...q([]) }; },
         apply(w) {
             if (db.failNext) { const e = db.failNext; db.failNext = null; throw e; }
             w.forEach(([op, p, d]) => { if (hasRawMarker(d)) throw new Error("RAW MARKER WRITTEN " + p); });
@@ -113,15 +113,18 @@ function device(db, who, opts) {
         const lc = v => String(v === undefined || v === null ? "" : v).toLowerCase();
         const uniq = arr => Array.from(new Set(arr.filter(Boolean)));
         const memberBlind = () => false, monthPublished = () => true;
+        const Release = { guard: async () => {}, stampReady: async () => {}, stampRefused: async () => false, copiesOn: () => false, rulesOk: () => true };
+        let busyForm = null; const jobShowId = j => "job_" + j.id, showSaving = () => () => {}, alreadySaved = async () => false, formId = col => store.newId(col), onSubmit = () => {}, debounce = f => f, submitOnce = () => {};
+        const PUBLISH_FROM = "2027-01", num0 = v => Number(v) || 0, listCrew = (m, u) => (u || []).slice();
         const crewRoles = () => window.APP_CONFIG.crewRoles, crewRoleChoices = () => crewRoles();
         const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
         const nowIso = () => new Date().toISOString(), today = () => "2026-12-01";
         const myEmail = () => APP.who.email, myName = () => APP.who.name;
         const meta = () => ({ updatedAt: nowIso(), updatedBy: myEmail() });
-        const can = (m, f) => APP.who.role !== "Member" || (m === "avail" && (f === "edit" || f === "view"));
+        const can = (m, f) => APP.who.role !== "Member" || (m === "avail" && (f === "edit" || f === "view" || f === "withdraw"));
         const isAdmin = () => false, effectivePerm = u => ({ avail: { edit: u.role !== "Admin" } });
         const fmtVenues = l => (l || []).join(" + "), jobVenueList = j => j && j.venues && j.venues.length ? j.venues : (j && j.venue ? [j.venue] : []);
-        const venueTag = v => esc(v), venueStyle = () => "", fmtDateTime = v => v;
+        const venueTag = v => esc(v), venueStyle = () => "", findCrewHtml = () => "", fmtDateTime = v => v;
         const Combo = { register() {} };
         const $ = () => null, showModal = () => {}, closeDynModal = () => {}, focusSoon = () => {}, requestRender = () => {}, renderNavBadges = () => {};
         const toast = (msg, kind) => APP.w.toasts.push([msg, kind || ""]);
@@ -181,7 +184,7 @@ const people = [{ id: "mem", role: "Member", status: "active", displayName: "Mar
         const d = db.docs["avail/mem_2026-12"];
         check("two people (a): two bookers book different days for one person: both bookings stay", okA && okB && d.soft.includes("10") && d.conf.includes("12") && d.avail.includes("10") && d.avail.includes("12"));
     });
-    // (a, no read step) the same onto maintenance calls: the day change is sent as union / remove without reading the month
+    // (a, no read step) the same onto maintenance calls: the day is decided on the stored record (1 read)
     await section(async () => {
         const db = world({ "avail/mem_2026-12": rec("mem", { avail: ["10", "12"], soft: ["12"] }), "jobs/K1": job("Call 1", "10", [], "maint"), "jobs/K2": job("Call 2", "12", [], "maint") });
         const A = device(db, BOOKER), B = device(db, BOOKER2);
@@ -190,8 +193,8 @@ const people = [{ id: "mem", role: "Member", status: "active", displayName: "Mar
         await A.saveDay(A.row("mem"), "10", "S", { job: A.get("monthJobs").find(j => j.id === "K1"), role: "ST" }, []);
         await B.saveDay(B.row("mem"), "12", "C", { job: B.get("monthJobs").find(j => j.id === "K2"), role: "ST" }, []);
         const d = db.docs["avail/mem_2026-12"];
-        check("two people (a): two bookers book different days onto calls (no month read): both stay", d.soft.join() === "10" && d.conf.join() === "12" && d.avail.length === 2
-            && db.reads - reads0 === 2 && !db.gets.includes("avail/mem_2026-12"));
+        check("two people (a): two bookers book different days onto calls (the stored month is read): both stay", d.soft.join() === "10" && d.conf.join() === "12" && d.avail.length === 2
+            && db.reads - reads0 === 4);
     });
     // (b) a booker books a day while the member (same old copy) saves a free day
     await section(async () => {
@@ -301,6 +304,36 @@ const people = [{ id: "mem", role: "Member", status: "active", displayName: "Mar
         check("two people (h): removing someone whose stored day isn't booked writes no day change and no notice", A2.w.notes.length === 0
             && !db2.writes.some(([op, p]) => p === "avail/mem_2026-12"));
     });
+    // Rule 3: a confirmed day stays confirmed, whatever the screen of the person adding something still shows
+    await section(async () => {
+        const db = world({ "avail/mem_2026-12": rec("mem", { avail: ["10"], soft: ["10"] }), "jobs/J1": job("Gala", "10", ["mem"]), "jobs/K1": job("Call", "10", [], "maint") });
+        const A = device(db, BOOKER), B = device(db, BOOKER2);
+        A.load(screen(db, { users: people })); B.load(screen(db, { users: people }));
+        await B.saveDay(B.row("mem"), "10", "C", null, B.get("monthJobs").filter(j => j.id === "J1"));
+        let release = null; A.setConfirm(() => new Promise(r => { release = r; }));       // "These times overlap" stays open on A
+        const p = A.saveDay(A.row("mem"), "10", "S", { job: A.get("monthJobs").find(j => j.id === "K1"), role: "ST" }, A.get("monthJobs").filter(j => j.id === "J1"));
+        for (let i = 0; i < 20 && !release; i++) await tick();
+        if (release) release(true);
+        const ok = await p, d = db.docs["avail/mem_2026-12"], last = Object.values(db.docs).filter(x => x.action && x.label && /Marcus/.test(x.label)).map(x => x.action);
+        check("confirmed stays confirmed: a call added from an older screen leaves the day confirmed", ok === true && d.conf.join() === "10" && !d.soft.length && db.docs["jobs/K1"].crewUids.includes("mem") && db.docs["jobs/J1"].crew[0].st === "C");
+        check("...the log and the message say so, and no 'soft booked' notice goes out", !last.includes("Soft booked") && last.filter(a => a === "Booking confirmed").length === 2 && A.w.toasts.some(([t]) => /Confirmed/.test(t)) && A.w.notes.length === 0);
+        const C = device(db, BOOKER2); C.load({ ...screen(db, { users: people }), availGrid: [rec("mem", { id: "mem_2026-12", avail: ["10"], soft: ["10"] })] });
+        const ok2 = await C.saveDay(C.row("mem"), "10", "", null, []);
+        check("...and a day that was confirmed a moment ago can't be cleared from a screen that doesn't show it", ok2 === false && db.docs["avail/mem_2026-12"].conf.join() === "10" && C.w.toasts.some(([t]) => /was confirmed for that day a moment ago/.test(t)));
+    });
+    // Taken off a show while someone else puts them on a call the same day
+    await section(async () => {
+        const db = world({ "avail/mem_2026-12": rec("mem", { avail: ["10"], soft: ["10"] }), "jobs/J1": job("Gala", "10", ["mem"]), "jobs/K1": job("Call", "10", [], "maint"), "jobs/J9": job("Other", "11", ["mem"]) });
+        const A = device(db, BOOKER), B = device(db, BOOKER2);
+        A.load(screen(db, { users: people })); B.load(screen(db, { users: people }));
+        A.setConfirm(async () => { await B.saveDay(B.row("mem"), "10", "S", { job: B.get("monthJobs").find(j => j.id === "K1"), role: "ST" }, B.get("monthJobs").filter(j => j.id === "J1")); return true; });
+        const ok = await A.removeFromJob(A.get("monthJobs").find(j => j.id === "J1"), "mem", "Marcus"), d = db.docs["avail/mem_2026-12"];
+        check("taken off a show: the day stays booked when they were put on a call meanwhile", ok === true && d.soft.join() === "10" && !db.docs["jobs/J1"].crewUids.length && db.docs["jobs/K1"].crewUids.includes("mem"));
+        const A2 = device(db, BOOKER); A2.load({ ...screen(db, { users: people }), monthJobs: jobsOf(db).filter(j => j.id === "K1") });
+        db.docs["jobs/J2"] = job("New", "10", ["mem"]); db.docs["jobs/J2"].crew[0].st = "C";
+        await A2.deleteJob(A2.get("monthJobs")[0]);
+        check("a call deleted: the day takes the status of the show the database still has", db.docs["avail/mem_2026-12"].conf.join() === "10" && !db.docs["avail/mem_2026-12"].soft.length && !("jobs/K1" in db.docs));
+    });
     // Crew role ticks (Availability > Team): two bookers tick different roles for one person from the same old copy
     await section(async () => {
         const db = world({ "crewRoles/all": { roles: { mem: ["SE"] }, updatedAt: "t0", updatedBy: "x" } });
@@ -331,6 +364,7 @@ const people = [{ id: "mem", role: "Member", status: "active", displayName: "Mar
         Mm.mineArrives([]);                              // the list answers: no record for a month that truly has none
         Mm.set("availMonth", "2027-01");
         await Mm.toggleMyDay("15");
+        await new Promise(r => setTimeout(r, 20));   // the picker's save is not waited for (v7.3: it reads the record first)
         const n = db.docs["avail/mem_2027-01"];
         check("month not loaded: once the list has answered, a month with no record is created as before", n && n.avail.join() === "15" && n.uid === "mem" && n.soft.length === 0);
     });
@@ -481,12 +515,12 @@ const people = [{ id: "mem", role: "Member", status: "active", displayName: "Mar
         const r0 = db.reads, w0 = db.writes.length, t0 = db.txRuns;
         const ok = await A.saveDay(A.row("mem"), "10", "S", { job: A.get("monthJobs")[0], role: "ST" }, []);
         check("offline: a booking that must read the stored record is refused at once, in plain words, with nothing read or written",
-            ok === false && db.reads === r0 && db.writes.length === w0 && db.txRuns === t0 && A.w.toasts.some(([t, k]) => k === "err" && /No connection to the database right now/.test(t))
+            ok === false && db.reads === r0 && db.writes.length === w0 && db.txRuns === t0 && A.w.toasts.some(([t, k]) => k === "err" && /No connection, so nothing was saved/.test(t))
             && A.w.notes.length === 0 && A.w.pushed.length === 0);
-        // a save with no read step is left to the database library, which keeps it until the connection is back
+        // v7.3 (B24): every other save is refused as well, so nobody closes the app thinking it was saved
         A.load(screen(db, { users: people }));
         const ok2 = await A.saveDay(A.row("mem"), "10", "S", null, []);
-        check("offline: a save that needs no read is not refused by the app", ok2 === true && db.writes.length > w0);
+        check("offline: a save that needs no read is refused as well, and nothing waits unseen", ok2 === false && db.writes.length === w0);
         A.set("globalThis.navigator", { onLine: true });
         A.load(screen(db, { users: people }));
         const ok3 = await A.saveDay(A.row("mem"), "10", "S", { job: A.get("monthJobs")[0], role: "ST" }, []);

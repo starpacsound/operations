@@ -3,7 +3,9 @@
 #      people list, backup Sheet script, Shows Sheet script, Guides script, Sheet import script).
 #   2. Database rules: tests/rules.test.mjs against the Firestore emulator.
 #   3. Walk-through: tests/e2e_demo.py clicks through the whole app in a real browser, in demo mode
-#      (includes the Guides pages and Import from Google Sheet).
+#      (includes the Guides pages and Import from Google Sheet), then tests/e2e_v70.py does the same for crew roles,
+#      colours, hidden months, show status and the v7.1.1 fixes, and tests/e2e_v73.py, tests/e2e_v732.py, tests/e2e_controls.py and tests/e2e_daily.py for v7.2 and v7.3.
+# Every tool below is pinned to one exact version (W4), so a change made elsewhere can't alter or break a release.
 # The three run side by side. If any of them fails, the site is NOT published and the version that was live stays
 # live. The run shows a red cross under the Actions tab; the walk-through's report can be downloaded there
 # (Summary > Artifacts > walk-through-report). The walk-through is tried twice, because a shared machine can be slow.
@@ -55,10 +57,11 @@ on:
 permissions:
   contents: read
 
-# One publish run at a time. A pull request's checks have their own group, so they never cancel a publish run.
+# One publish run at a time: a second upload waits until the first has finished (a publish is never cut off halfway, W5).
+# A pull request's checks have their own group; there a newer push replaces the older run.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('checks-{0}', github.ref) || 'pages' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   small:
@@ -66,8 +69,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
       # Needs no "npm install". Finds every tests/*.test.cjs by itself, so a new check can never be left out.
@@ -79,39 +82,39 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: 21
       - name: Install the test tools
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: Rules checks
         run: npm run test:rules
 
   walk:
     name: Walk-through in demo mode (whole app, Guides and Sheet import included)
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 110      # more than all the tries below together (release_gate.test.cjs adds them up)
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.13"
       - name: Install the test browser (Playwright + Chromium)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "playwright>=1.40,<2"
+          python -m pip install "playwright==1.66.1"
           python -m playwright install --with-deps chromium
       - name: Walk-through (tried twice before failing)
         run: |
           python -m http.server 8765 --bind 127.0.0.1 --directory public > /dev/null 2>&1 &
           sleep 2
           for attempt in 1 2; do
-            if timeout 1200 python tests/e2e_demo.py "http://127.0.0.1:8765/index.html?demo" > "e2e-attempt-$attempt.log" 2>&1; then
+            if timeout 1500 python tests/e2e_demo.py "http://127.0.0.1:8765/index.html?demo" > "e2e-attempt-$attempt.log" 2>&1; then
               tail -n 1 "e2e-attempt-$attempt.log"
               exit 0
             fi
@@ -121,12 +124,31 @@ jobs:
           done
           echo "::error::The walk-through failed twice, so the site was not published. The version that was live stays live."
           exit 1
+      - name: Second walk-through - roles, colours, hidden months, shared gear (tried twice before failing)
+        run: |
+          python -m http.server 8766 --bind 127.0.0.1 --directory public > /dev/null 2>&1 &
+          sleep 2
+          for attempt in 1 2; do
+            if timeout 300 python tests/e2e_v70.py "http://127.0.0.1:8766/index.html?demo" > "e2e-v70-attempt-$attempt.log" 2>&1 \
+              && timeout 300 python tests/e2e_v73.py "http://127.0.0.1:8766/index.html?demo" >> "e2e-v70-attempt-$attempt.log" 2>&1 \
+              && timeout 300 python tests/e2e_v732.py "http://127.0.0.1:8766/index.html?demo" >> "e2e-v70-attempt-$attempt.log" 2>&1 \
+              && timeout 300 python tests/e2e_controls.py "http://127.0.0.1:8766/index.html?demo" >> "e2e-v70-attempt-$attempt.log" 2>&1 \
+              && timeout 300 python tests/e2e_daily.py "http://127.0.0.1:8766/index.html?demo" >> "e2e-v70-attempt-$attempt.log" 2>&1; then
+              tail -n 1 "e2e-v70-attempt-$attempt.log"
+              exit 0
+            fi
+            echo "::warning::Second walk-through attempt $attempt failed"
+            grep '^FAIL' "e2e-v70-attempt-$attempt.log" || true
+            tail -n 20 "e2e-v70-attempt-$attempt.log"
+          done
+          echo "::error::The second walk-through failed twice, so the site was not published. The version that was live stays live."
+          exit 1
       - name: Keep the walk-through report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: walk-through-report
-          path: e2e-attempt-*.log
+          path: e2e-*attempt-*.log
           if-no-files-found: ignore
           retention-days: 14
 
@@ -134,8 +156,8 @@ jobs:
     name: Publish the site
     needs: [small, rules, walk]
     # Only when all three passed. "Run workflow" with the box ticked publishes even if one failed. Never when the run was
-    # cancelled, and never for a pull request.
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && ((needs.small.result == 'success' && needs.rules.result == 'success' && needs.walk.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_even_if_tests_fail)) }}
+    # cancelled, never for a pull request, and only from the main branch (W7).
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && ((needs.small.result == 'success' && needs.rules.result == 'success' && needs.walk.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_even_if_tests_fail)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -146,10 +168,10 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/configure-pages@v6
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: public
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

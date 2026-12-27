@@ -46,6 +46,8 @@ check("rules: installs Java and the test tools first", /actions\/setup-java@/.te
 
 // 3. Walk-through in demo mode, with its Guides and Sheet import checks.
 check("walk-through: runs tests/e2e_demo.py against the demo page", /python tests\/e2e_demo\.py "http:\/\/127\.0\.0\.1:\d+\/index\.html\?demo"/.test(J("walk")) && /playwright install/.test(J("walk")));
+check("walk-through: also runs tests/e2e_v70.py (roles, colours, hidden months, shared gear)", /python tests\/e2e_v70\.py "http:\/\/127\.0\.0\.1:\d+\/index\.html\?demo"/.test(J("walk")) && has("tests/e2e_v70.py")
+    && /sys\.exit\(1 if bad else 0\)/.test(read("tests/e2e_v70.py")) && (J("walk").match(/\n\s*done\n(?:\s*echo [^\n]*\n)?\s*exit 1\n/g) || []).length === 2);
 check("walk-through: the job fails when both tries fail", /\n\s*done\n(?:\s*echo [^\n]*\n)?\s*exit 1\n/.test(J("walk")));
 const e2e = has("tests/e2e_demo.py") ? read("tests/e2e_demo.py") : "";
 const count = re => (e2e.match(re) || []).length;
@@ -62,15 +64,24 @@ check("publish: only when all three passed (or the owner ticked the box on a man
     && /github\.event_name == 'workflow_dispatch' && inputs\.publish_even_if_tests_fail/.test(cond) && !/always\(\)\s*(\}\}|$)/.test(cond), cond);
 // A pull request to main is tested by GitHub, and is never published.
 check("a pull request to main runs the checks", /\n  pull_request:\n\s+branches:\s*\[main\]\n/.test(head));
-check("publish: never for a pull request", /^\$\{\{\s*!cancelled\(\) && github\.event_name != 'pull_request' && \(/.test(cond), cond);
+check("publish: never for a pull request", /^\$\{\{\s*!cancelled\(\) && github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main' && \(/.test(cond), cond);
 check("a pull request's checks have their own queue, so they cannot cancel a publish run",
     /\nconcurrency:\n\s+group:\s*\$\{\{ github\.event_name == 'pull_request' && format\('checks-\{0\}', github\.ref\) \|\| 'pages' \}\}\n/.test(head));
 check("publish: the manual box is off unless ticked", /publish_even_if_tests_fail:\n(?:\s+.*\n)*?\s+default:\s*false/.test(head));
+// v7.3: the newest walk-throughs are part of the gate, every tool is one exact version, and the tries fit in the time limit.
+["e2e_v73", "e2e_v732"].forEach(f => check(`walk-through: also runs tests/${f}.py, which fails when a check fails`,
+    new RegExp(`&& timeout \\d+ python tests/${f}\\.py "http`).test(J("walk")) && has(`tests/${f}.py`) && /sys\.exit\(/.test(read(`tests/${f}.py`))));
+const uses = [...code.matchAll(/uses:\s*(\S+)/g)].map(m => m[1]);
+check("every GitHub tool is pinned to one exact version", uses.length >= 8 && uses.every(u => /@[0-9a-f]{40}$/.test(u)), uses.filter(u => !/@[0-9a-f]{40}$/.test(u)).join(", "));
+check("the test tools are exact versions too", /playwright==\d+\.\d+\.\d+/.test(J("walk")) && /run: npm ci /.test(J("rules")) && has("package-lock.json"));
+const tries = [...J("walk").matchAll(/timeout (\d+) python/g)].reduce((n, m) => n + 2 * +m[1], 0) / 60, limit = +(J("walk").match(/timeout-minutes:\s*(\d+)/) || [])[1];
+check("walk-through: the job's time limit covers every try", limit >= tries + 5, `${tries} min of tries, limit ${limit}`);
+check("publish: a second upload never cuts off a publish", /cancel-in-progress:\s*\$\{\{ github\.event_name == 'pull_request' \}\}/.test(head));
 const lenient = ["small", "rules", "walk"].filter(n => /continue-on-error:\s*true/.test(J(n)) || /run_small_checks\.cjs.*\|\|/.test(J(n)) || /test:rules.*\|\|/.test(J(n)));
 check("no check job is allowed to fail quietly", !lenient.length, lenient.join(", "));
 const publishers = Object.keys(jobs).filter(n => /deploy-pages@|upload-pages-artifact@|pages:\s*write/.test(J(n)));
 check("only the publish job can publish", publishers.join(",") === "deploy" && !/pages:\s*write/.test(head), publishers.join(", "));
-check("publish: sends the public folder", /upload-pages-artifact@v\d+\n\s+with:\n\s+path:\s*public\s*\n/.test(J("deploy")));
+check("publish: sends the public folder", /upload-pages-artifact@[0-9a-f]{40}[^\n]*\n\s+with:\n\s+path:\s*public\s*\n/.test(J("deploy")));
 
 // 5. It runs for every upload that could change the site or a check.
 const paths = ["public/**", "tests/**", "apps-script/**", "firestore.rules", "package.json", "README.md", ".github/workflows/deploy-pages.yml"];

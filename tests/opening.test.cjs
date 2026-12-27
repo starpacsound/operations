@@ -47,7 +47,8 @@ function session(role, opts = {}) {
         var inventory = [], tickets = [], loans = [], liveLoans = [], oldLoans = [], shows = [], showsOld = [], discrepancies = [], audits = [],
             users = [], availMine = [], availMineSeen = null, reminders = [], myJobs = [], crewRoleMap = {}, settings = {}, checks = {};
         var invLoaded = false, invError = false, bundlesLegacy = false, dataUnsubs = [], mergeShows = () => {}, logWatch = null, pendingRender = false, appRunning = true;
-        var authUser = { uid: "me" };
+        var authUser = { uid: "me" }; const document = { querySelector: () => null, addEventListener() {} }, Hidden = { COL: "bookings", join: (a, b) => b ? { ...(a || {}), ...b } : a, reset() {} };
+        const PUBLISH_FROM = "2027-01", today = () => "2026-12-20";
         const $ = () => null;
         const LOAN_OPEN_STATUSES = ["requested", "approved", "collected", "returnRequested"];
         const SHOWS_LIVE_DAYS = 60, LOG_PAGE = 50;
@@ -55,12 +56,17 @@ function session(role, opts = {}) {
         const can = (m, f) => isAdmin() || !!(perm[m] || {})[f];
         const tabOn = k => can(k, "view");
         const coTool = f => isAdmin() || (profile.role === "Co-Admin" && can("admin", f));
+        const peopleEditor = () => isAdmin() || ["approve", "names", "disable", "ticks"].some(coTool);
         const pList = k => Array.isArray(profile[k]) ? profile[k] : [];
         const canBook = () => can("avail", "book");
         const canSeeAll = () => can("avail", "viewAll") || canBook();
+        const seesHidden = () => canSeeAll();
+        const ListCrew = { again() {} };
         const uniq = a => [...new Set(a)];
         const addDays = n => { const d = new Date(Date.UTC(2026, 11, 15) + n * 86400000); return d.toISOString().slice(0, 10); };
         const thisMonth = () => "2026-12";
+        const addMonths = (m, k) => new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7) - 1 + k, 1)).toISOString().slice(0, 7);
+        const backLimit = () => -1, firstMonthSeen = () => "", tooOld = () => false;                  // no limit on how far back
         const friendlyError = e => String((e && e.message) || e);
         const toast = (m, k) => toasts.push(m);
         const setSync = () => {};
@@ -69,7 +75,7 @@ function session(role, opts = {}) {
         let prevLiveLoanIds = new Set();
         ${KEEP_CLOSED}
         const mergeLoans = () => { const live = new Set(liveLoans.map(l => l.id)); loans = [...liveLoans, ...oldLoans.filter(l => !live.has(l.id))]; dataChanged(); };
-        const maybeAskToast = () => {}; const maybeBookingBanner = () => {}; const memberBlind = () => false; let softAlerts = [], myPrefs = {};
+        const netReset = () => {}, gdPeopleReset = () => {}; const maybeAskToast = () => {}; const maybeBookingBanner = () => {}; const memberBlind = () => false; let softAlerts = [], myPrefs = {};
         const resetLogPages = () => {}, onLiveLogs = () => {}, renderLogs = () => {};
         var auditsLive = []; const keepJustFinished = () => {}, mergeAudits = () => {};
         const syncTicks = () => {}, stopTicks = () => {}, stopToday = () => {}, stopAvailGrid = () => {}, stopMonthJobs = () => {};
@@ -79,7 +85,8 @@ function session(role, opts = {}) {
         const VIEWS = { today: { render() {} }, catalogue: { render() {} }, rack: { render() {} }, check: { render() {} }, ip: { render() {} }, sw: { render() {} },
             guides: { render() {} }, guidesmanage: { render() {} }, maintenance: { render() {} }, loans: { render() {} }, shows: { render() {} },
             availability: { render() {} }, events: { render() {} }, logs: { render() {} }, users: { render() {} }, branding: { render() {} } };
-        const Bundles = { setTrusted() {}, watchInventory(st, o, cb, err) { Bundles.inv = { cb, err }; return () => {}; },
+        const Release = { copiesOn: () => false }; var oldFrom = "", showsOldFrom = ""; const pendingRoles = new Map();
+        const Bundles = { inv: { cb() {}, err() {} }, watchKept: (st, o, cb, err) => st.watchCol(o.col, o.q, cb, err), inGroups: (l, f) => Promise.all(l.map(f)), setTrusted() {}, watchInventory(st, o, cb, err) { Bundles.inv = { cb, err }; return () => {}; },
             setInterest(on) { Bundles.interest = on; return Bundles.catchUpResult || null; }, interest: true };
         const People = { setCanFix() {}, watch(st, o, cb, err) { const c = { kind: "people", opts: o, cb, err, stopped: false }; store._people.push(c); return () => { c.stopped = true; }; } };
         ${DATA_CHANGED}
@@ -160,6 +167,7 @@ const names = s => s.live().map(c => c.kind === "doc" ? `${c.col}/${c.id}` : `${
     check("R2: ...and stops waiting once each has answered", m.viewWaiting("today") === false);
     m.go("catalogue");
     check("R2: the catalogue then waits only for what it adds", m.viewWaiting("catalogue") === true);
+    m.Bundles.inv.cb([], {});
     m.live().filter(c => c.col === "maintenance" || c.col === "discrepancies").forEach(c => c.err(Object.assign(new Error("x"), { code: "unavailable" })));
     check("R2: ...and an error ends the wait too (never stuck on Loading)", m.viewWaiting("catalogue") === false);
 }
@@ -285,11 +293,15 @@ const answerAll = m => { for (let k = 0; k < 3; k++) m.live().forEach(c => { if 
 }
 // ===================================================================== R5: a page that shows no stock pauses stock catch-up
 {
+    // v7.3 (P5): opening on Today reads no stock at all; the first page that shows it starts it.
+    const s = session("Member"); s.Bundles.inv = null; s.open("today");
+    const none = s.Bundles.inv === null; s.go("events"); const still = s.Bundles.inv === null; s.go("loans");
+    check("P5: Today and the calendar read no stock; the first page that shows stock starts it", none && still && !!s.Bundles.inv);
     const m = session("Member");
     m.open("catalogue"); m.followStock("catalogue");
     check("R5: a page that shows stock follows other people's edits", m.Bundles.interest === true);
-    ["availability", "logs", "guides"].forEach(v => { m.go(v); m.followStock(v); check(`R5: ${v} (no stock) pauses them`, m.Bundles.interest === false); });
-    ["today", "catalogue", "rack", "check", "ip", "sw", "maintenance", "loans", "shows", "events"].forEach(v => {
+    ["today", "events", "availability", "logs", "guides"].forEach(v => { m.go(v); m.followStock(v); check(`R5: ${v} (no stock) pauses them`, m.Bundles.interest === false); });
+    ["catalogue", "rack", "check", "ip", "sw", "maintenance", "loans", "shows"].forEach(v => {
         m.followStock("availability"); m.go(v); m.followStock(v);
         check(`R5: ${v} counts as a page that shows stock`, m.Bundles.interest === true);
     });
@@ -298,7 +310,7 @@ const later = [];
 later.push((async () => {
     // Coming back to a stock page with held edits: Loading… until they are fetched.
     const m = session("Member");
-    m.open("availability"); m.followStock("availability");
+    m.open("catalogue"); m.followStock("catalogue"); m.go("availability"); m.followStock("availability");
     answerAll(m); m.Bundles.inv.cb([{ id: "a1" }], {});
     let release;
     m.Bundles.catchUpResult = new Promise(r => { release = r; });
@@ -404,10 +416,13 @@ later.push((async () => {
 {
     const a = session("Admin");
     a.open("today");
-    check("H12: an Admin's people list also follows pending sign-ups", a.store._people.length === 1 && a.store._people[0].opts.pending === true);
+    check("H12: an Admin's people list also follows pending sign-ups", a.store._people.length === 1 && a.String(a.store._people[0].opts.extra) === "pending");
     const c = session("Co-Admin", { ticks: { admin: ["resetPw"] } });
     c.open("users");
-    check("H12: ...a Co-Admin's never does (the rules refuse it)", c.store._people.length === 1 && !c.store._people[0].opts.pending);
+    check("H12: ...a Co-Admin's never does (the rules refuse it)", c.store._people.length === 1 && !(c.store._people[0].opts.extra || []).length);
+    const d = session("Co-Admin", { ticks: { admin: ["approve", "disable"] } });
+    d.open("users");
+    check("v7.3: ...unless an Admin ticked Approve sign-ups or Disable a Member for them", d.store._people.length === 1 && String(d.store._people[0].opts.extra) === "pending,disabled");
 }
 {
     const ctx = { console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout, Promise, Map, Set, JSON, Date, Object, Array };
@@ -418,7 +433,7 @@ later.push((async () => {
     const cols = [];
     const st = { watchCol(col, q, cb, err) { const c = { col, q, cb, err, stopped: false }; cols.push(c); return () => { c.stopped = true; }; } };
     let got = null, n = 0;
-    const stop = ctx.People.watch(st, { all: true, pending: true }, rows => { got = rows; n++; }, () => {});
+    const stop = ctx.People.watch(st, { all: true, extra: ["pending"] }, rows => { got = rows; n++; }, () => {});
     const pend = cols.find(c => c.col === "users" && JSON.stringify(c.q.where) === JSON.stringify([["status", "==", "pending"]]));
     check("H12: one listener on pending sign-ups next to the people copy", !!pend && cols.length === 1 && copySpec.copyId === "all");
     pend.cb([{ id: "slow", status: "pending", email: "s@x.com" }]);

@@ -16,7 +16,7 @@ function sandbox() {
         addEventListener(ev, fn) { (listeners[id] = listeners[id] || {})[ev] = fn; }, querySelector: () => null, querySelectorAll: () => [] });
     const els = {};
     const S = {
-        commits: [], reads: [], toasts: [], confirms: 0, queries: [], getAllFail: null, getAllRows: null,
+        commits: [], reads: [], txReads: [], toasts: [], confirms: 0, queries: [], getAllFail: null, getAllRows: null,
         commitFail: null,               // (ops) => error to throw, or null
         docs: {},                       // "col/id" -> doc for store.getDoc
         getDocFail: null,               // (col, id) => error to throw, or null
@@ -37,18 +37,23 @@ function sandbox() {
         uiConfirm: async () => { S.confirms++; return true; },
         toast: (msg, kind) => { S.toasts.push({ msg, kind }); },
         friendlyError: e => (e && e.code === "permission-denied") ? "Permission denied - your account isn't allowed to make that change." : (e && e.message) || String(e),
-        commitOps: async ops => { const e = S.commitFail && S.commitFail(ops); if (e) throw e; S.commits.push(ops); },
+        // a read step is worked out here as the store does, from S.docs and the ticks on screen, and recorded as the writes it builds
+        commitOps: async list => {
+            const ops = list.flatMap(o => o.op !== "read" ? [o] : o.build(o.reads.map(([c, id], i) => { S.txReads.push(c + "/" + id);
+                return c === "checkTicks" ? (i === 1 ? { ticks: S.lateTicks || ctx.checks } : null) : S.docs[c + "/" + id] ? { id, ...S.docs[c + "/" + id] } : null; })));
+            const e = S.commitFail && S.commitFail(ops); if (e) throw e; S.commits.push(ops); },
         store: {
             getDoc: async (col, id) => { S.reads.push(col + "/" + id); const e = S.getDocFail && S.getDocFail(col, id); if (e) throw e; const d = S.docs[col + "/" + id]; return d ? { id, ...JSON.parse(JSON.stringify(d)) } : null; },
             getAll: async (col, q) => { S.queries.push({ col, q }); const e = S.getAllFail && S.getAllFail(col, q); if (e) throw e; return S.getAllRows ? S.getAllRows(col, q) : []; },
             newId: () => "new-id"
         },
         renderCheck() {}, renderRack() {}, currentView: "check",
-        showModal() {}, closeDynModal() {}, progressHtml: () => "", esc: s => String(s), fmtDateTime: s => String(s), fmtDate: s => String(s),
+        showModal() {}, closeDynModal() {}, progressHtml: () => "", num0: v => Number(v) || 0, esc: s => String(s), fmtDateTime: s => String(s), fmtDate: s => String(s),
         newReport: async () => { const rep = { tables: [], facts() {}, heading() {}, table(t) { rep.tables.push(t); }, save() {} }; S.lastReport = rep; return rep; },
         pdfDate: s => String(s), pdfText: s => String(s), condClass: () => "",
         lc: v => String(v === undefined || v === null ? "" : v).toLowerCase(), meta: () => ({ updatedAt: "2026-12-15T10:00:00.000Z", updatedBy: "co@x.com" }),
         assetById: id => ctx.inventory.find(a => a.id === id) || null, requestRender() { S.renders = (S.renders || 0) + 1; },
+        ticksReady: () => true, tickMap: rows => Object.assign({}, ...rows.map(r => r.ticks)), seesAllStock: () => S.allStock !== false, plural: (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`, syncTicks() {}, authUser: { uid: "co" },
         isChecked: id => !!(ctx.checks[`R1_${id}`] && ctx.checks[`R1_${id}`].checked)
     };
     vm.createContext(ctx);

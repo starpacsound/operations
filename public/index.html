@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://www.gstatic.com/firebasejs/ 'sha256-AAiIT0MG8coWUrUn6ltT8FIs2gIwGybQpXJCNlBRB14='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com https://script.google.com https://script.googleusercontent.com; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Showbase · Gear, Shows &amp; Crew</title>
     <!-- Install as a phone app (v5.3): manifest + service worker (sw.js) -->
@@ -19,6 +20,7 @@
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
     <link rel="stylesheet" href="css/base.css">
     <link rel="stylesheet" href="css/components.css">
+    <link rel="stylesheet" href="css/phone.css">
     <!-- Firebase compat SDK. If it fails to load, the app falls back to offline demo data. -->
     <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js"></script>
@@ -74,6 +76,7 @@
                     <label for="auth-password2">Confirm password *</label>
                     <input type="password" id="auth-password2" placeholder="••••••••" autocomplete="new-password">
                 </div>
+                <label class="check-inline small signin-only" for="auth-own"><input type="checkbox" id="auth-own"> This is my own device <span class="muted">(keeps a copy here so the app opens faster; leave it off on a shared computer)</span></label>
                 <button type="submit" id="auth-submit" class="btn btn-primary btn-block">Sign in</button>
                 <p id="auth-error" class="error-msg hidden"></p>
                 <p id="auth-info" class="info-msg hidden"></p>
@@ -99,7 +102,7 @@
                 <button type="button" class="btn btn-ghost btn-block hidden" id="verify-demo">Demo: pretend I clicked the link</button>
                 <p id="gate-msg" class="info-msg hidden"></p>
             </div>
-            <button type="button" class="btn btn-block" id="gate-signout" onclick="doSignOut()">Sign out</button>
+            <button type="button" class="btn btn-block" id="gate-signout" data-on-click="doSignOut()">Sign out</button>
         </div>
     </div>
 
@@ -114,7 +117,7 @@
                 <div class="field"><label for="pwc-new2">Confirm new password</label><input type="password" id="pwc-new2" autocomplete="new-password"></div>
                 <p id="pwc-error" class="error-msg hidden"></p>
                 <button type="submit" id="pwc-submit" class="btn btn-primary btn-block">Save new password</button>
-                <button type="button" class="btn btn-ghost btn-block" onclick="doSignOut()">Sign out</button>
+                <button type="button" class="btn btn-ghost btn-block" data-on-click="doSignOut()">Sign out</button>
             </form>
         </div>
     </div>
@@ -159,7 +162,7 @@
                     <a href="#availability" class="nav-item" data-view="availability"><span class="ni">▦</span>My Availability<span class="nav-badge hidden" id="badge-avail"></span></a>
                     <a href="#events" class="nav-item" data-view="events"><span class="ni">◷</span>Show Calendar</a>
                 </div>
-                <div class="nav-group" data-group="guides">
+                <div class="nav-group hidden" data-group="guides">
                     <div class="nav-heading">Guides</div>
                     <div id="guides-nav" class="gd-nav"></div>
                 </div>
@@ -177,12 +180,12 @@
                     <span id="sync-badge" class="status-dot warn">Connecting…</span>
                     <span id="backup-badge" class="status-dot off" title="Google Sheets backup">Backup</span>
                 </div>
-                <button type="button" id="backup-now" class="link-btn hidden" onclick="backupNow()">⟳ Full backup to Sheets now</button>
+                <button type="button" id="backup-now" class="link-btn hidden" data-on-click="backupNow()">⟳ Full backup to Sheets now</button>
                 <div id="user-display-tag" class="user-tag"></div>
-                <button type="button" class="link-btn" id="change-pw-btn" onclick="openChangePassword()">🔑 Change password</button>
+                <button type="button" class="link-btn" id="change-pw-btn" data-on-click="openChangePassword()">🔑 Change password</button>
                 <div class="foot-row">
                     <button type="button" class="btn btn-sm theme-btn wide" data-theme-toggle aria-label="Switch light / dark mode"><span class="theme-ico">☾</span><span class="theme-label">Dark mode</span></button>
-                    <button type="button" onclick="doSignOut()" class="btn btn-sm">Sign out</button>
+                    <button type="button" data-on-click="doSignOut()" class="btn btn-sm">Sign out</button>
                 </div>
             </div>
         </aside>
@@ -200,19 +203,20 @@
                 <div class="view-head stick">
                     <div><h1>Asset Catalogue</h1><p class="view-sub">Every asset, grouped by model.</p></div>
                     <div class="toolbar">
+                        <button type="button" class="btn more-tools" data-more-tools aria-expanded="false">More ▾</button>
                         <div class="menu-wrap importer-only" id="import-wrap">
-                            <button type="button" class="btn" id="import-btn" aria-haspopup="menu" aria-expanded="false" onclick="toggleImportMenu()">Import <span aria-hidden="true">▾</span></button>
+                            <button type="button" class="btn" id="import-btn" aria-haspopup="menu" aria-expanded="false" data-on-click="toggleImportMenu()">Import <span aria-hidden="true">▾</span></button>
                             <div class="menu hidden" id="import-menu" role="menu">
                                 <button type="button" class="menu-item" data-imp="device" role="menuitem"><b>Import assets from device</b><span>A CSV file saved on this phone or computer</span></button>
                                 <button type="button" class="menu-item sheetimport-only" data-imp="detailed" role="menuitem"><b>Detailed assets from Sheet</b><span>New rows on your Detailed Google Sheet</span></button>
                                 <button type="button" class="menu-item sheetimport-only-general" data-imp="general" role="menuitem"><b>General assets from Sheet</b><span>New rows on your General Google Sheet</span></button>
                             </div>
                         </div>
-                        <button type="button" class="btn exporter-only" onclick="exportDataCSV()">Export</button>
-                        <button type="button" class="edit-toggle editor-only" aria-pressed="false" onclick="toggleEditMode()" title="Unlock inline editing of table cells (Condition is always editable)">
+                        <button type="button" class="btn exporter-only" data-on-click="exportDataCSV()">Export</button>
+                        <button type="button" class="edit-toggle editor-only" aria-pressed="false" data-on-click="toggleEditMode()" title="Unlock inline editing of table cells (Condition is always editable)">
                             <span class="switch"><span class="knob"></span></span><span class="edit-toggle-label">Edit: Off</span></button>
                         <div class="menu-wrap adder-only" id="add-asset-wrap">
-                            <button type="button" class="btn btn-primary" id="add-asset-btn" aria-haspopup="menu" aria-expanded="false" onclick="toggleAddMenu()">+ Add Asset <span aria-hidden="true">▾</span></button>
+                            <button type="button" class="btn btn-primary" id="add-asset-btn" aria-haspopup="menu" aria-expanded="false" data-on-click="toggleAddMenu()">+ Add Asset <span aria-hidden="true">▾</span></button>
                             <div class="menu hidden" id="add-menu" role="menu">
                                 <button type="button" class="menu-item" data-add="detailed" role="menuitem"><b>Detailed asset</b><span>One unit with serial, asset no, code - the full form</span></button>
                                 <button type="button" class="menu-item" data-add="general" role="menuitem"><b>General asset</b><span>Bulk items like cables or tape: space, location, condition &amp; quantity</span></button>
@@ -222,15 +226,16 @@
                 </div>
                 <div id="ops-strip" class="ops-strip">
                     <div id="ops-tiles" class="ops-tiles"></div>
+                    <div data-fav-strip="cat"></div>
                     <div class="stick-sub" id="cat-sticky">
                         <div id="ops-mix"></div>
                         <div class="filter-bar">
-                    <input type="search" id="search-input" class="filter-input" oninput="handleSearchTyping()" placeholder="Search category, brand, model, asset no, serial, code, space, location…">
-                    <select id="filter-category" class="filter-select" onchange="handleSearch()"><option value="ALL">All categories</option></select>
-                    <select id="filter-location" class="filter-select" onchange="handleSearch()"><option value="ALL">All spaces / locations</option></select>
-                    <select id="filter-condition" class="filter-select" onchange="handleSearch()"><option value="ALL">All conditions</option></select>
-                    <select id="filter-year" class="filter-select" onchange="handleSearch()" aria-label="Year of purchase"><option value="ALL">All purchase years</option></select>
-                    <select id="sort-order" class="filter-select" onchange="handleSearch()">
+                    <input type="search" id="search-input" aria-label="Search assets" class="filter-input" data-on-input="handleSearchTyping()" placeholder="Search category, brand, model, asset no, serial, code, space, location…">
+                    <select id="filter-category" class="filter-select" data-on-change="handleSearch()"><option value="ALL">All categories</option></select>
+                    <select id="filter-location" class="filter-select" data-on-change="handleSearch()"><option value="ALL">All spaces / locations</option></select>
+                    <select id="filter-condition" class="filter-select" data-on-change="handleSearch()"><option value="ALL">All conditions</option></select>
+                    <select id="filter-year" class="filter-select" data-on-change="handleSearch()" aria-label="Year of purchase"><option value="ALL">All purchase years</option></select>
+                    <select id="sort-order" class="filter-select" data-on-change="handleSearch()">
                         <option value="brand_asc">Sort: Brand A → Z</option>
                         <option value="brand_desc">Sort: Brand Z → A</option>
                         <option value="internal_asc">Sort: Internal No ↑</option>
@@ -261,17 +266,18 @@
                 <div class="view-head">
                     <div><h1>Rack Layout</h1><p class="view-sub">Where everything lives: space › location › equipment type.</p></div>
                     <div class="toolbar">
-                        <button type="button" class="btn" onclick="rackExpandAll('rack', true)">Expand all</button>
-                        <button type="button" class="btn" onclick="rackExpandAll('rack', false)">Collapse all</button>
-                        <button type="button" class="edit-toggle editor-only" aria-pressed="false" onclick="toggleEditMode()">
+                        <span class="seg" id="rack-view" role="group" aria-label="View"><button type="button" class="on" data-rackview="list" aria-pressed="true">List</button><button type="button" data-rackview="pic" aria-pressed="false">Rack picture</button></span>
+                        <button type="button" class="btn" data-on-click="rackExpandAll('rack', true)">Expand all</button>
+                        <button type="button" class="btn" data-on-click="rackExpandAll('rack', false)">Collapse all</button>
+                        <button type="button" class="edit-toggle editor-only" aria-pressed="false" data-on-click="toggleEditMode()">
                             <span class="switch"><span class="knob"></span></span><span class="edit-toggle-label">Edit: Off</span></button>
                     </div>
                 </div>
                 <div class="filter-bar">
-                    <input type="search" id="rack-search" class="filter-input" oninput="renderRackSoon()" placeholder="Search model, internal no, serial, location…">
-                    <select id="rack-space" class="filter-select" onchange="renderRack()"><option value="ALL">All spaces</option></select>
-                    <select id="rack-category" class="filter-select" onchange="renderRack()"><option value="ALL">All categories</option></select>
-                    <label class="check-inline"><input type="checkbox" id="rack-retired" onchange="renderRack()"> Show sold / decommissioned</label>
+                    <input type="search" id="rack-search" aria-label="Search racks" class="filter-input" data-on-input="renderRackSoon()" placeholder="Search model, internal no, serial, location…">
+                    <select id="rack-space" class="filter-select" data-on-change="renderRack()"><option value="ALL">All spaces</option></select>
+                    <select id="rack-category" class="filter-select" data-on-change="renderRack()"><option value="ALL">All categories</option></select>
+                    <label class="check-inline"><input type="checkbox" id="rack-retired" data-on-change="renderRack()"> Show sold / decommissioned</label>
                 </div>
                 </div>
                 <div class="edit-banner hidden">Edit mode is on. Changes save when you leave a cell.</div>
@@ -284,7 +290,7 @@
                 <div class="view-head">
                     <div><h1>Inventory Check</h1><p class="view-sub">Walk the racks, tick what you can see, report anything that's different.</p></div>
                     <div class="toolbar">
-                        <button type="button" class="btn rounds-only" onclick="startCheckRound()">Start new round</button>
+                        <button type="button" class="btn rounds-only" data-on-click="startCheckRound()">Start new round</button>
                     </div>
                 </div>
                 <div class="sub-tabs" role="tablist">
@@ -297,10 +303,11 @@
                     <div id="check-round" class="round-banner"></div>
                     <div id="check-review"></div>
                     <div class="filter-bar stick-sub" id="check-filters">
-                        <input type="search" id="check-search" class="filter-input" oninput="renderCheckSoon()" placeholder="Search model, internal no, serial, location…">
-                        <label class="check-inline"><input type="checkbox" id="check-unchecked" onchange="renderCheck()"> Unchecked only</label>
-                        <button type="button" class="btn btn-sm" onclick="rackExpandAll('check', true)">Expand all</button>
+                        <input type="search" id="check-search" aria-label="Search this round" class="filter-input" data-on-input="renderCheckSoon()" placeholder="Search model, internal no, serial, location…">
+                        <label class="check-inline"><input type="checkbox" id="check-unchecked" data-on-change="renderCheck()"> Unchecked only</label>
+                        <button type="button" class="btn btn-sm" data-on-click="rackExpandAll('check', true)">Expand all</button>
                     </div>
+                    <div id="check-go" class="check-go hidden"></div>
                     <div id="check-container" class="asset-zone"></div>
                 </div>
                 <div id="check-history" class="hidden"></div>
@@ -312,13 +319,13 @@
                 <div class="view-top stick">
                 <div class="view-head">
                     <div><h1>IP Allocation</h1><p class="view-sub">Every IP address given to equipment. Pick the next free one for new gear. Press ✎ on a row to change its addresses.</p></div>
-                    <div class="toolbar"><button type="button" class="btn net-manage-only" onclick="openNetworks()">Networks…</button></div>
+                    <div class="toolbar"><button type="button" class="btn net-manage-only" data-on-click="openNetworks()">Networks…</button></div>
                 </div>
                 </div>
                 <div class="filter-bar">
-                    <select id="ip-net" class="filter-select" onchange="renderIp()" aria-label="Network"></select>
-                    <input type="search" id="ip-search" class="filter-input" oninput="renderIp()" placeholder="Search IP, device, what it is for…" aria-label="Search IPs">
-                    <select id="ip-status" class="filter-select" onchange="renderIp()" aria-label="Status"><option value="ALL">All status</option><option value="CLASH">Clashes only</option><option value="OLD">Not checked lately</option><option value="RETIRED">Reserved (retired)</option></select>
+                    <select id="ip-net" class="filter-select" data-on-change="renderIp()" aria-label="Network"></select>
+                    <input type="search" id="ip-search" class="filter-input" data-on-input="renderIp()" placeholder="Search IP, device, what it is for…" aria-label="Search IPs">
+                    <select id="ip-status" class="filter-select" data-on-change="renderIp()" aria-label="Status"><option value="ALL">All status</option><option value="CLASH">Clashes only</option><option value="OLD">Not checked lately</option><option value="RETIRED">Reserved (retired)</option></select>
                 </div>
                 <div id="ip-free" class="ip-free hidden"></div>
                 <div id="ip-body"></div>
@@ -332,9 +339,10 @@
                 </div>
                 </div>
                 <div class="filter-bar">
-                    <input type="search" id="sw-search" class="filter-input" oninput="renderSoftware()" placeholder="Search device, ID, software version…" aria-label="Search software">
-                    <select id="sw-loc" class="filter-select" onchange="renderSoftware()" aria-label="Location"></select>
-                    <select id="sw-sort" class="filter-select" onchange="renderSoftware()" aria-label="Sort"><option value="OLD">Oldest update first</option><option value="NEW">Newest update first</option><option value="NAME">Device name</option></select>
+                    <input type="search" id="sw-search" class="filter-input" data-on-input="renderSoftware()" placeholder="Search device, ID, software version…" aria-label="Search software">
+ <button type="button" class="btn" id="sw-compare" aria-pressed="false">Compare matching models</button>
+                    <select id="sw-loc" class="filter-select" data-on-change="renderSoftware()" aria-label="Location"></select>
+                    <select id="sw-sort" class="filter-select" data-on-change="renderSoftware()" aria-label="Sort"><option value="OLD">Oldest update first</option><option value="NEW">Newest update first</option><option value="NAME">Device name</option></select>
                 </div>
                 <div id="sw-body"></div>
             </section>
@@ -344,18 +352,19 @@
                 <div class="view-top stick">
                 <div class="view-head">
                     <div><h1 id="gd-title">Guides</h1><p class="view-sub" id="gd-sub">Manuals and how-to guides. Tap one to read it here.</p></div>
-                    <div class="toolbar"><button type="button" class="btn gd-manage-only" onclick="switchView('guidesmanage')">✎ Manage guides</button></div>
+                    <div class="toolbar"><button type="button" class="btn gd-manage-only" data-on-click="switchView('guidesmanage')">✎ Manage guides</button></div>
                 </div>
                 </div>
                 <div class="filter-bar">
-                    <input type="search" id="gd-search" class="filter-input" oninput="renderGuides()" placeholder="Search all guides" aria-label="Search all guides">
+                    <input type="search" id="gd-search" class="filter-input" data-on-input="renderGuides()" placeholder="Search all guides" aria-label="Search all guides">
                 </div>
+                <div data-fav-strip="guide"></div>
                 <div id="gd-status" class="gd-status hidden"></div>
                 <div id="gd-reader-mount"></div>
                 <div id="gd-body"></div>
                 <div id="gd-foot" class="gd-foot hidden">
-                    <label class="check-row"><input type="checkbox" id="gd-keep" onchange="gdKeepChanged(this.checked)"> Keep every guide on this device (they open with no signal)</label>
-                    <button type="button" class="link-btn" onclick="gdRemoveSaved()">Remove saved guides from this device</button>
+                    <label class="check-row"><input type="checkbox" id="gd-keep" data-on-change="gdKeepChanged(this.checked)"> Keep every guide on this device (they open with no signal)</label>
+                    <button type="button" class="link-btn" data-on-click="gdRemoveSaved()">Remove saved guides from this device</button>
                 </div>
             </section>
 
@@ -363,15 +372,15 @@
                 <div class="view-top stick">
                 <div class="view-head">
                     <div><h1>Manage guides</h1><p class="view-sub">Choose who sees each guide and keep them up to date. The PDFs themselves live in one Google Drive folder.</p></div>
-                    <div class="toolbar"><button type="button" class="btn" id="gdm-refresh" onclick="gdMgrRefresh()">⟳ Refresh PDFs now</button></div>
+                    <div class="toolbar"><button type="button" class="btn" id="gdm-refresh" data-on-click="gdMgrRefresh()">⟳ Refresh PDFs now</button></div>
                 </div>
                 </div>
                 <div class="panel gd-setup gd-admin-only">
                     <label>Guides script address <span class="muted small">(from Deploy &gt; Manage deployments, ends in /exec)</span>
-                        <span class="gd-inline"><input type="text" id="gdm-url" class="mono" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off"><button type="button" class="btn btn-primary" onclick="gdSaveUrl()">Save</button></span></label>
+                        <span class="gd-inline"><input type="text" id="gdm-url" class="mono" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off"><button type="button" class="btn btn-primary" data-on-click="gdSaveUrl()">Save</button></span></label>
                     <p id="gdm-err" class="error-msg hidden"></p>
                     <label>Drive folder <span class="muted small">(open the folder in Drive, copy its link from the address bar)</span>
-                        <span class="gd-inline"><input type="text" id="gdm-folder" placeholder="https://drive.google.com/drive/folders/…" autocomplete="off"><button type="button" class="btn" id="gdm-fsave" onclick="gdSaveFolder()">Use this folder</button></span></label>
+                        <span class="gd-inline"><input type="text" id="gdm-folder" placeholder="https://drive.google.com/drive/folders/…" autocomplete="off"><button type="button" class="btn" id="gdm-fsave" data-on-click="gdSaveFolder()">Use this folder</button></span></label>
                     <p id="gdm-ferr" class="error-msg hidden"></p>
                 </div>
                 <p id="gdm-health" class="gd-health small"></p>
@@ -382,19 +391,19 @@
                 <div class="view-top stick">
                 <div class="view-head">
                     <div><h1>Faults &amp; Repairs</h1><p class="view-sub">Fault reports flow from Requests → Confirmed Faulty → Repairing → back to the catalogue.</p></div>
-                    <div class="toolbar"><button type="button" class="btn btn-primary maint-submit-only" onclick="openLogMaintenance()">+ Log Maintenance</button></div>
+                    <div class="toolbar"><button type="button" class="btn btn-primary maint-submit-only" data-on-click="openLogMaintenance()">+ Log Maintenance</button></div>
                 </div>
                 </div>
                 <div id="maint-sections"></div>
                 <div class="maint-section stage-repairing" id="maint-repair">
                     <div class="maint-head"><div><h3>Repairing <span class="count" id="repair-count">0</span></h3><p class="muted small">Currently with an external vendor.</p></div></div>
                     <div class="filter-bar repair-filters stick-sub">
-                        <input type="search" id="repair-search" class="filter-input" oninput="renderRepairRows()" placeholder="Search asset, serial, fault, vendor, notes…" aria-label="Search repairs">
-                        <select id="repair-vendor" class="filter-select" onchange="renderRepairRows()" aria-label="Vendor"><option value="ALL">All vendors</option></select>
-                        <label class="date-filter">Sent from <input type="date" id="repair-from" class="filter-select" onchange="renderRepairRows()"></label>
-                        <label class="date-filter">to <input type="date" id="repair-to" class="filter-select" onchange="renderRepairRows()"></label>
-                        <label class="check-inline"><input type="checkbox" id="repair-overdue" onchange="renderRepairRows()"> Overdue only</label>
-                        <button type="button" class="link-btn" id="repair-clear" onclick="clearRepairFilters()">Clear filters</button>
+                        <input type="search" id="repair-search" class="filter-input" data-on-input="renderRepairRows()" placeholder="Search asset, serial, fault, vendor, notes…" aria-label="Search repairs">
+                        <select id="repair-vendor" class="filter-select" data-on-change="renderRepairRows()" aria-label="Vendor"><option value="ALL">All vendors</option></select>
+                        <label class="date-filter">Sent from <input type="date" id="repair-from" class="filter-select" data-on-change="renderRepairRows()"></label>
+                        <label class="date-filter">to <input type="date" id="repair-to" class="filter-select" data-on-change="renderRepairRows()"></label>
+                        <label class="check-inline"><input type="checkbox" id="repair-overdue" data-on-change="renderRepairRows()"> Overdue only</label>
+                        <button type="button" class="link-btn" id="repair-clear" data-on-click="clearRepairFilters()">Clear filters</button>
                     </div>
                     <div class="panel"><div class="table-scroll"><table class="data-table maint-table">
                         <thead><tr><th>Asset</th><th>Fault</th><th>Vendor</th><th>Sent</th><th>Days out</th><th></th></tr></thead>
@@ -408,15 +417,15 @@
                 <div class="view-top stick">
                 <div class="view-head">
                     <div><h1>Equipment Loans</h1><p class="view-sub" id="loans-sub">Borrow gear for rehearsals and events.</p></div>
-                    <div class="toolbar"><button type="button" class="btn btn-primary loan-request-only" onclick="openLoanRequest()">+ Request Loan</button></div>
+                    <div class="toolbar"><button type="button" class="btn hidden" id="loan-handover" aria-pressed="false">Today's handovers</button><button type="button" class="btn btn-primary loan-request-only" data-on-click="openLoanRequest()">+ Request Loan</button></div>
                 </div>
                 <div class="filter-bar">
-                    <input type="search" id="loan-search" class="filter-input" oninput="renderLoans()" placeholder="Search equipment, borrower, requester, reason…" aria-label="Search loans">
-                    <select id="loan-status" class="filter-select" onchange="renderLoans()" aria-label="Status">
+                    <input type="search" id="loan-search" class="filter-input" data-on-input="renderLoans()" placeholder="Search equipment, borrower, requester, reason…" aria-label="Search loans">
+                    <select id="loan-status" class="filter-select" data-on-change="renderLoans()" aria-label="Status">
                         <option value="ALL">All loans</option><option value="requested">Requested</option><option value="returnRequested">Return pending</option>
                         <option value="approved">Ready to collect</option><option value="collected">On loan</option><option value="overdue">Overdue</option><option value="history">Finished (returned / rejected / cancelled)</option>
                     </select>
-                    <button type="button" class="link-btn" onclick="clearLoanFilters()">Clear</button>
+                    <button type="button" class="link-btn" data-on-click="clearLoanFilters()">Clear</button>
                 </div>
                 </div>
                 <div id="loans-container"></div>
@@ -427,11 +436,11 @@
                 <div class="view-top stick">
                 <div class="view-head">
                     <div><h1>Show Sign-Out</h1><p class="view-sub">Sign gear out for a show, then tick it back in afterwards.</p></div>
-                    <div class="toolbar"><button type="button" class="btn btn-primary show-signout-only" onclick="openNewShow()">+ New Show Sign-Out</button></div>
+                    <div class="toolbar"><button type="button" class="btn btn-primary show-signout-only" data-on-click="openNewShow()">+ New Show Sign-Out</button></div>
                 </div>
                 <div class="filter-bar">
-                    <input type="search" id="show-search" class="filter-input" oninput="renderShows()" placeholder="Search by show / event title…">
-                    <select id="show-status" class="filter-select" onchange="renderShows()">
+                    <input type="search" id="show-search" aria-label="Search show lists" class="filter-input" data-on-input="renderShows()" placeholder="Search by show / event title…">
+                    <select id="show-status" class="filter-select" data-on-change="renderShows()">
                         <option value="ALL">All statuses</option><option value="out">Signed out</option><option value="in">Signed in</option><option value="missing">With missing items</option>
                     </select>
                     <label class="check-inline shows-all-only"><input type="checkbox" id="show-mine"> Mine only</label>
@@ -446,15 +455,15 @@
                 <div class="view-head">
                     <div><h1>Activity Log</h1><p class="view-sub">Every change to assets, workflows and access.</p></div>
                     <div class="toolbar">
-                        <button type="button" class="btn logpdf-only" onclick="openLogPdf()">Download PDF</button>
-                        <button type="button" class="btn btn-danger primary-only" onclick="resetLog()">Reset Log</button>
+                        <button type="button" class="btn logpdf-only" data-on-click="openLogPdf()">Download PDF</button>
+                        <button type="button" class="btn btn-danger primary-only" data-on-click="resetLog()">Reset Log</button>
                     </div>
                 </div>
                 <div class="filter-bar">
-                    <input type="search" id="log-search" class="filter-input" oninput="renderLogs()" placeholder="Search user, asset, action, note, value…">
-                    <select id="log-action" class="filter-select" onchange="renderLogs()"><option value="ALL">All actions</option></select>
-                    <label class="date-filter">From <input type="date" id="log-from" class="filter-select" onchange="renderLogs()"></label>
-                    <label class="date-filter">To <input type="date" id="log-to" class="filter-select" onchange="renderLogs()"></label>
+                    <input type="search" id="log-search" aria-label="Search the log" class="filter-input" data-on-input="renderLogs()" placeholder="Search user, asset, action, note, value…">
+                    <select id="log-action" class="filter-select" data-on-change="renderLogs()"><option value="ALL">All actions</option></select>
+                    <label class="date-filter">From <input type="date" id="log-from" class="filter-select" data-on-change="renderLogs()"></label>
+                    <label class="date-filter">To <input type="date" id="log-to" class="filter-select" data-on-change="renderLogs()"></label>
                 </div>
                 </div>
                 <div class="panel"><div class="table-scroll">
@@ -463,7 +472,7 @@
                         <tbody id="log-list"></tbody>
                     </table>
                 </div></div>
-                <div class="log-more-row"><button type="button" id="log-more" class="btn btn-ghost hidden" onclick="loadOlderLogs()">Load 50 older entries</button></div>
+                <div class="log-more-row"><button type="button" id="log-more" class="btn btn-ghost hidden" data-on-click="loadOlderLogs()">Load 50 older entries</button></div>
                 <p id="log-footnote" class="muted small"></p>
             </section>
 
@@ -475,6 +484,7 @@
                 <!-- v5.4: what a Co-Admin with "Reset passwords" sees instead of the Admin page -->
                 <div id="pw-reset-panel" class="hidden"></div>
                 <div id="users-admin">
+                <div id="users-pending">
                 <h2 class="section-title">Pending sign-ups</h2>
                 <div class="panel"><div class="table-scroll">
                     <table class="data-table">
@@ -482,11 +492,15 @@
                         <tbody id="pending-users-list"></tbody>
                     </table>
                 </div></div>
+                </div>
+                <div id="users-access">
                 <div class="section-title-row">
                     <h2 class="section-title">People &amp; access</h2>
                     <p class="muted small">Pick a person or role template, tick what they can do, then <b>Save changes</b>. <span class="legend-srv">●</span> enforced by the server · others hide the feature in the app.</p>
                 </div>
                 <div id="access-editor"></div>
+                </div>
+                <div id="users-inactive">
                 <h2 class="section-title">Rejected / disabled</h2>
                 <div class="panel"><div class="table-scroll">
                     <table class="data-table">
@@ -494,6 +508,7 @@
                         <tbody id="inactive-users-list"></tbody>
                     </table>
                 </div></div>
+                </div>
                 </div>
             </section>
 
@@ -515,7 +530,7 @@
 
             <!-- ---------- Calendar ---------- -->
             <section id="view-events" class="view hidden">
-                <div class="view-head"><div><h1>Show Calendar</h1><p class="view-sub">Shows and maintenance calls, by month. Click one for details and crew.</p></div></div>
+                <div class="view-head"><div><h1>Show Calendar</h1><p class="view-sub">Shows and maintenance calls, by month. Tap one for details and crew.</p></div></div>
                 <div id="events-container"></div>
             </section>
 
@@ -524,6 +539,7 @@
                 <div class="empty-state">This module is planned. It sits here so you can see where it will live in the navigation.</div>
             </section>
         </main>
+        <nav class="tabbar" id="tabbar" aria-label="Main pages"></nav>
     </div>
 
     <!-- ============ Add / Edit asset ============ -->
@@ -531,9 +547,9 @@
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
             <div class="modal-head">
                 <h3 id="modal-title">Add New Asset</h3>
-                <button type="button" class="icon-btn" onclick="closeModal()" title="Close" aria-label="Close">✕</button>
+                <button type="button" class="icon-btn" data-on-click="leaveAsset()" title="Close" aria-label="Close">✕</button>
             </div>
-            <form id="asset-form" class="modal-body" onsubmit="saveAsset(event)" novalidate>
+            <form id="asset-form" class="modal-body" data-on-submit="saveAsset(event)" novalidate>
                 <input type="hidden" id="asset-id">
                 <p id="asset-perm-note" class="muted small hidden">Dimmed fields are outside your edit permissions.</p>
                 <div class="form-grid">
@@ -601,13 +617,13 @@
                         <label>Software versions <span class="hint">optional, one per piece of software. A V is added for you</span></label>
                         <input type="hidden" id="form-software" data-field="software">
                         <div id="sw-rows" class="ip-rows"></div>
-                        <button type="button" class="link-btn" id="sw-add" onclick="swAddRow()">+ Add software</button>
+                        <button type="button" class="link-btn" id="sw-add" data-on-click="swAddRow()">+ Add software</button>
                     </div>
                     <div class="field span2">
                         <label>IP addresses <span class="hint">optional, one per network the unit uses</span></label>
                         <input type="hidden" id="form-ips" data-field="ips">
                         <div id="ip-rows" class="ip-rows"></div>
-                        <button type="button" class="link-btn" id="ip-add" onclick="ipAddRow()">+ Add IP</button>
+                        <button type="button" class="link-btn" id="ip-add" data-on-click="ipAddRow()">+ Add IP</button>
                         <p id="ip-warn" class="ip-warn hidden"></p>
                     </div>
                     <div class="field span2">
@@ -618,7 +634,7 @@
                 <p id="asset-last-edit" class="muted small hidden"></p>
                 <p id="asset-error" class="error-msg hidden"></p>
                 <div class="form-actions">
-                    <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+                    <button type="button" class="btn btn-ghost" data-on-click="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save asset</button>
                 </div>
             </form>
@@ -630,14 +646,14 @@
         <div class="modal sm" role="dialog" aria-modal="true">
             <div class="modal-head">
                 <h3>Import assets from CSV</h3>
-                <button type="button" class="icon-btn" onclick="closeImportModal()" title="Close" aria-label="Close">✕</button>
+                <button type="button" class="icon-btn" data-on-click="closeImportModal()" title="Close" aria-label="Close">✕</button>
             </div>
             <div class="modal-body">
                 <p class="muted">Use a CSV laid out like the template. Columns are matched by header name.</p>
-                <div class="dropzone" onclick="document.getElementById('csv-file-input').click()">
-                    <div class="dropzone-label" id="file-input-label">Click to choose a CSV file</div>
+                <div class="dropzone" role="button" tabindex="0" data-on-click="document.getElementById('csv-file-input').click()">
+                    <div class="dropzone-label" id="file-input-label">Choose a CSV file</div>
                     <div class="muted small">UTF-8 .csv</div>
-                    <input type="file" id="csv-file-input" accept=".csv" hidden onchange="handleFileSelect(event)">
+                    <input type="file" id="csv-file-input" accept=".csv" hidden data-on-change="handleFileSelect(event)">
                 </div>
                 <div class="field" style="margin-top:1rem">
                     <label>Import mode</label>
@@ -647,8 +663,8 @@
                 <p id="import-progress" class="import-progress hidden" role="status" aria-live="polite"></p>
                 <p id="import-error" class="error-msg hidden"></p>
                 <div class="form-actions">
-                    <button type="button" class="btn btn-ghost" id="import-cancel" onclick="closeImportModal()">Cancel</button>
-                    <button type="button" class="btn btn-primary" id="import-go" onclick="parseCSVAndImport()">Import</button>
+                    <button type="button" class="btn btn-ghost" id="import-cancel" data-on-click="closeImportModal()">Cancel</button>
+                    <button type="button" class="btn btn-primary" id="import-go" data-on-click="parseCSVAndImport()">Import</button>
                 </div>
             </div>
         </div>
@@ -657,8 +673,6 @@
     <div id="modal-host"></div>
     <div id="dialog-host"></div>
 
-    <script src="vendor/jspdf.umd.min.js"></script>
-    <script src="vendor/jspdf.plugin.autotable.min.js"></script>
     <script src="js/version.js"></script>
     <script src="js/config.js"></script>
     <script src="js/perms.js"></script>
@@ -684,6 +698,11 @@
     <script src="js/pdf.js"></script>
     <script src="js/logs.js"></script>
     <script src="js/admin.js"></script>
+    <script src="js/release.js"></script>
+    <script src="js/daily.js"></script>
+    <script src="js/extras.js"></script>
+    <script src="js/phone.js"></script>
     <script src="js/shell.js"></script>
+    <script src="js/on.js"></script>
 </body>
 </html>

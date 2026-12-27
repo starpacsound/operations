@@ -7,7 +7,7 @@
  *
  * Setup (once): Extensions > Apps Script (or script.google.com > New project), paste this file,
  * then Deploy > New deployment > Web app: Execute as "Me", Who has access "Anyone".
- * Run "setupTriggers" once (Run button) so the list refreshes by itself every 15 minutes.
+ * Run "setupTriggers" once (Run button) so the list refreshes by itself every hour.
  * Paste the /exec address into the app: Guides > Manage guides.
  * Deploy with the Google account that OWNS the Firebase project and the Drive folder.
  *
@@ -22,11 +22,12 @@ const CFG = {
   REVIEW_MONTHS: 6          // "review by" reminder: every guide is due for a look this many months after its last update / review
 };
 
+const RELEASE = '7.3.2';    // the app compares this with its own number (Settings > Release check)
 const MODES = ['all', 'roles', 'people', 'except', 'hidden'];   // who may see: everyone, chosen crew roles (SE, ST, ...), chosen people, nobody (editors only)
-const CHUNK = 8000;
+const CHUNK = 8000;           // letters per stored piece; everything stored is plain letters (see bigSet_), so this is bytes too
 
 // ------------------------------------------------------------------ web app
-function doGet() { return json_({ ok: true, service: 'showbase-guides' }); }
+function doGet() { return json_({ ok: true, service: 'showbase-guides', release: RELEASE }); }
 
 // { idToken, action: "list"|"get"|"save"|"reviewed"|"refresh"|"setFolder"|"check", ... }
 function doPost(e) {
@@ -35,9 +36,12 @@ function doPost(e) {
     const me = verifyUser_(body.idToken);
     return json_(handle_(me, body));
   } catch (err) {
-    return json_({ ok: false, error: String((err && err.message) || err), busy: err && err.busy ? true : undefined });
+    console.error(err && err.stack ? err.stack : err);
+    return json_({ ok: false, error: sayError_(err), busy: err && err.busy ? true : undefined });
   }
 }
+// Messages written here are plain; Google's own technical ones go to the script's log and the person gets one short line.
+function sayError_(err) { return err && err.name && err.name !== 'Error' ? 'The Guides script had a problem. Try again in a moment.' : String((err && err.message) || err); }
 
 function handle_(me, body) {
   const a = body.action;
@@ -45,13 +49,14 @@ function handle_(me, body) {
   if (a === 'list') return list_(me, body);
   if (a === 'get') return get_(me, body);
   if (a === 'who') { if (!manageOk_(me)) throw new Error('Only Admins, or Co-Admins who were given "Manage guides", can do this'); return who_(body); }
-  if (a === 'check' || a === 'setFolder' || a === 'save' || a === 'reviewed' || a === 'refresh') {
+  if (a === 'check' || a === 'setFolder' || a === 'save' || a === 'reviewed' || a === 'refresh' || a === 'forget') {
     if (!manageOk_(me)) throw new Error('Only Admins, or Co-Admins who were given "Manage guides", can do this');
     if (a === 'check') return check_(me);
     return locked_(function () {
       if (a === 'setFolder') { if (me.role !== 'Admin') throw new Error('Only an Admin can choose the folder'); return setFolder_(body); }
       if (a === 'save') return save_(me, body);
       if (a === 'reviewed') return reviewed_(body);
+      if (a === 'forget') { if (me.role !== 'Admin') throw new Error('Only an Admin can do this'); return forget_(me); }
       return refresh_(me, body);
     });
   }
@@ -66,7 +71,8 @@ function viewOk_(me) {
 }
 function manageOk_(me) {
   if (me.role === 'Admin') return true;
-  return me.role === 'Co-Admin' && !!(me.perm && me.perm.guides && me.perm.guides.manage === true);
+  // v7.3: a Member too, but only when it was ticked for them since then (before, the tick did nothing for a Member)
+  return (me.role === 'Co-Admin' || me.permV >= 2) && !!(me.perm && me.perm.guides && me.perm.guides.manage === true);
 }
 // Who may see a guide: every setting on the way down must allow it: the guide's own, its folder's, and each folder above.
 // A setting left alone is skipped. If nothing at all has been set, the guide is not shared yet (editors only).
@@ -153,6 +159,7 @@ function list_(me, body) {
   }
   const sections = treeOrder_(out0.filter(function (s) { return keep[s.id]; }));
   const out = { ok: true, folderSet: true, me: { manage: mgr, problems: problems }, scanned: idx.at, sections: sections };
+  if (mgr && idx.left) out.me.left = idx.left;       // v7.3.2: say so when the folder holds more than the list can
   out.ver = digest_(JSON.stringify([out.sections, out.me]));
   if (body.have && body.have === out.ver) return { ok: true, same: true, ver: out.ver, me: out.me, folderSet: true };
   return out;
@@ -221,6 +228,8 @@ function check_(me) {
     out.scanned = idx ? idx.at : 0;
     out.count = idx ? idx.sections.reduce(function (n, s) { return n + s.guides.length; }, 0) : 0;
     out.skipped = idx ? idx.skipped || 0 : 0;
+    out.left = idx ? idx.left || null : null;
+    out.kept = idx ? gone_(idx, cfg_()).length : 0;       // settings kept for folders and guides that are not in the list now
   }
   return out;
 }
@@ -279,23 +288,33 @@ function refresh_(me, body) {
 }
 
 // ------------------------------------------------------------------ scanning the Drive folder
-function scheduledScan() { if (PropertiesService.getScriptProperties().getProperty('FOLDER_ID')) { locked_(function () { scan_(); }); } }
+function scheduledScan() {
+  if (!PropertiesService.getScriptProperties().getProperty('FOLDER_ID')) return;
+  const idx = bigGet_('IDX');
+  if (idx && Date.now() - idx.at < 50 * 60000) return;
+  locked_(function () { scan_(); });
+}
 
-const MAX_DEPTH = 5, MAX_SECTIONS = 150;
+// v7.3.2: every hour is enough (Refresh does it at once). A 15-minute timer set up earlier keeps working and simply skips the scans in between.
+const MAX_DEPTH = 5, MAX_SECTIONS = 150, MAX_FILES = 300;
 function scan_() {
   const fid = PropertiesService.getScriptProperties().getProperty('FOLDER_ID');
   if (!fid) throw new Error('Choose the guides folder first');
   const root = DriveApp.getFolderById(fid);
+  const left = { folders: 0, files: [] };       // what did not fit, so an editor is told instead of guides going missing silently
   const pdfs = function (folder) {
     const out = [];
+    let more = false;
     // PDF files, and live Google Docs (turned into a PDF when someone opens them; size is unknown until then, so 0)
     [[MimeType.PDF, false], [MimeType.GOOGLE_DOCS, true]].forEach(function (kind) {
       const it = folder.getFilesByType(kind[0]);
-      while (it.hasNext() && out.length < 300) {
+      while (it.hasNext()) {
+        if (out.length >= MAX_FILES) { more = true; break; }
         const f = it.next();
         out.push({ id: f.getId(), name: f.getName().replace(/\.pdf$/i, ''), updated: f.getLastUpdated().getTime(), size: kind[1] ? 0 : f.getSize(), doc: kind[1] });
       }
     });
+    if (more) left.files.push(folder.getName());
     out.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
     return out;
   };
@@ -308,8 +327,8 @@ function scan_() {
       const subs = folder.getFolders(), list = [];
       while (subs.hasNext()) list.push(subs.next());
       list.sort(function (a, b) { return a.getName().toLowerCase() < b.getName().toLowerCase() ? -1 : 1; });
-      list.forEach(function (sf) { if (count < MAX_SECTIONS) node.kids.push(walk(sf, path.concat(sf.getName()), node.id, depth + 1)); });
-    }
+      list.forEach(function (sf) { if (count < MAX_SECTIONS) node.kids.push(walk(sf, path.concat(sf.getName()), node.id, depth + 1)); else left.folders++; });
+    } else if (folder.getFolders().hasNext()) left.folders++;
     node.has = node.guides.length > 0 || node.kids.some(function (k) { return k.has; });
     return node;
   };
@@ -323,22 +342,29 @@ function scan_() {
   };
   flat(tree, true);
   const idx = { at: Date.now(), sections: sections, skipped: skipped };
+  if (left.folders || left.files.length) idx.left = { folders: left.folders, files: left.files.slice(0, 5) };
   bigSet_('IDX', idx);
-  // forget settings for guides / sections that are gone, so the list stays small
-  const cfg = cfg_();
+  return idx;       // v7.3.2: who-can-see settings are kept, also for a folder that is empty or missing just now (see forget_)
+}
+// Settings of folders and guides that are not in the list at the moment. They stay until an Admin removes them:
+// a Hidden folder that looked empty for one scan must still be hidden when its files are back.
+function gone_(idx, cfg) {
   const ids = {};
-  sections.forEach(function (s) { ids[s.id] = 1; s.guides.forEach(function (g) { ids[g.id] = 1; }); });
-  let changed = false;
-  Object.keys(cfg.s).forEach(function (k) { if (!ids[k]) { delete cfg.s[k]; changed = true; } });
-  Object.keys(cfg.g).forEach(function (k) { if (!ids[k]) { delete cfg.g[k]; changed = true; } });
-  if (changed) bigSet_('CFG', cfg);
-  return idx;
+  idx.sections.forEach(function (s) { ids[s.id] = 1; s.guides.forEach(function (g) { ids[g.id] = 1; }); });
+  return Object.keys(cfg.s).filter(function (k) { return !ids[k]; }).map(function (k) { return ['s', k]; })
+    .concat(Object.keys(cfg.g).filter(function (k) { return !ids[k]; }).map(function (k) { return ['g', k]; }));
+}
+function forget_(me) {
+  const idx = scan_(), cfg = cfg_(), list = gone_(idx, cfg);
+  list.forEach(function (x) { delete cfg[x[0]][x[1]]; });
+  if (list.length) bigSet_('CFG', cfg);
+  return check_(me);
 }
 
-// Run this once from the editor (Run > setupTriggers): refreshes the list every 15 minutes.
+// Run this once from the editor (Run > setupTriggers): refreshes the list every hour.
 function setupTriggers() {
   ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'scheduledScan') ScriptApp.deleteTrigger(t); });
-  ScriptApp.newTrigger('scheduledScan').timeBased().everyMinutes(15).create();
+  ScriptApp.newTrigger('scheduledScan').timeBased().everyHours(1).create();
 }
 
 // ------------------------------------------------------------------ small stores (script properties, in chunks)
@@ -356,7 +382,8 @@ function bigGet_(key) {
 }
 function bigSet_(key, obj) {
   const p = PropertiesService.getScriptProperties();
-  const s = JSON.stringify(obj);
+  const s = JSON.stringify(obj).replace(/[\u0080-\uffff]/g, function (c) { return '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4); });   // Chinese names: one letter can take 3 bytes, a stored piece holds 9 KB
+  if (s.length > 230000) throw new Error('The guides list is too big to keep. Use fewer or shorter folder and file names.');       // Google keeps 500 KB for the whole script
   const n = Math.ceil(s.length / CHUNK) || 1;
   const old = +p.getProperty(key + '_n') || 0;
   const put = {};
@@ -395,7 +422,9 @@ function verifyUser_(idToken) {
   if (!u.emailVerified && !/@showbase\.local$/i.test(u.email || '')) throw new Error('Email not verified');
   const p = fsGet_('users/' + u.localId);
   if (!p || p.status !== 'active') throw new Error('Account is not approved');
-  const me = { uid: u.localId, role: p.role, status: p.status, perm: { guides: (p.perm && p.perm.guides) || null }, crew: crewOf_(u.localId) };
+  if (p.mustChangePassword === true) throw new Error('Choose your own password first');
+  if (p.accessUntil && p.role !== 'Admin' && new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10) > p.accessUntil) throw new Error('Access has ended');
+  const me = { uid: u.localId, role: p.role, status: p.status, permV: +p.permV || 0, perm: { guides: (p.perm && p.perm.guides) || null }, crew: crewOf_(u.localId) };
   cache.put(ck, JSON.stringify(me), 300);
   return me;
 }
@@ -414,7 +443,7 @@ function crewOf_(uid) {
 function fsGet_(path) {
   const r = UrlFetchApp.fetch(FS_BASE() + '/' + path, { headers: auth_(), muteHttpExceptions: true });
   if (r.getResponseCode() === 404) return null;
-  if (r.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + r.getContentText());
+  if (r.getResponseCode() !== 200) { console.error('Firestore answered ' + r.getResponseCode() + ': ' + r.getContentText()); throw new Error('Firestore read failed (' + r.getResponseCode() + ')'); }
   return fromFields_(JSON.parse(r.getContentText()).fields || {});
 }
 function fromFields_(f) { const o = {}; Object.keys(f).forEach(function (k) { o[k] = fromValue_(f[k]); }); return o; }

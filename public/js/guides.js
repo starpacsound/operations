@@ -9,12 +9,12 @@
 const GD_LOCK_DAYS = 30;                 // offline copies stop opening after this long without going online
 const GD_FRESH_MS = 10 * 60 * 1000;      // the list is re-checked at most this often while the app stays open
 const GD_AUD = { all: "Everyone", co: "Co-Admins and Admins", admin: "Admins only" };
-const gd = { list: null, sel: "", open: null, at: 0, tried: 0, loading: false, err: "", locked: false, offline: false, q: "", saved: new Set(), gen: 0, prefetch: "", mgr: null, mgrLoading: false, mgrErr: "", chk: null, busy: false, demo: null };
+const gd = { list: null, sel: "", open: null, at: 0, tried: 0, loading: false, err: "", locked: false, offline: false, q: "", saved: new Set(), gen: 0, prefetch: "", mgr: null, mgrLoading: false, mgrErr: "", chk: null, busy: false, demo: null, noRoom: false };
 
 const gdUrl = () => String((settings.app && settings.app.guidesUrl) || "").trim();
 const gdOn = () => store.mode !== "cloud" || !!gdUrl();
 const gdUid = () => (authUser && authUser.uid) || "";
-const gdCanManage = () => isAdmin() || (!!profile && profile.role === "Co-Admin" && can("guides", "manage"));
+const gdCanManage = () => isAdmin() || (!!profile && can("guides", "manage"));   // v7.3: a Member too, once it is ticked for them
 const gdSleep = ms => new Promise(r => setTimeout(r, ms));
 const gdKeep = () => { try { return localStorage.getItem("sb_gd_keep_" + gdUid()) === "1"; } catch (e) { return false; } };
 const gdLastOk = () => { try { return +localStorage.getItem("sb_gd_ok_" + gdUid()) || 0; } catch (e) { return 0; } };
@@ -55,11 +55,11 @@ async function gdWipe() {
     try { indexedDB.deleteDatabase("sb_guides_v1"); } catch (e) { /* ignore */ }
     try { Object.keys(localStorage).filter(k => k.startsWith("sb_gd_")).forEach(k => localStorage.removeItem(k)); } catch (e) { /* ignore */ }
 }
-function gdReset() { const nv = document.getElementById("guides-nav"); if (nv) nv.innerHTML = ""; gd.gen++; Object.assign(gd, { list: null, sel: "", open: null, at: 0, tried: 0, loading: false, err: "", locked: false, offline: false, q: "", saved: new Set(), prefetch: "", mgr: null, mgrLoading: false, mgrErr: "", chk: null, busy: false, demo: null }); gdCloseReader(); }
+function gdReset() { gdPeopleOn = false; const nv = document.getElementById("guides-nav"); if (nv) nv.innerHTML = ""; gd.gen++; Object.assign(gd, { list: null, sel: "", open: null, at: 0, tried: 0, loading: false, err: "", locked: false, offline: false, q: "", saved: new Set(), prefetch: "", mgr: null, mgrLoading: false, mgrErr: "", chk: null, busy: false, demo: null, noRoom: false }); gdCloseReader(); }
 
 // ---------- talking to the guides script ----------
 async function gdCall(action, extra, tries) {
-    if (store.mode !== "cloud") { const r = gdDemoCall(action, extra || {}); gdMarkOk(); return r; }
+    if (store.mode !== "cloud") { await loadPdfMaker(); const r = gdDemoCall(action, extra || {}); gdMarkOk(); return r; }
     const url = gdUrl();
     if (!url) throw new Error("The Guides script address has not been set yet.");
     const idToken = await store.getIdToken();
@@ -112,6 +112,7 @@ async function gdLoad(force) {
     gd.loading = false;
     gdPaint();
 }
+window.addEventListener("online", () => { if (gd.locked && appRunning) gdLoad(); });
 // On sign-in: draw the menu from this device's saved list at once; ask the script only when that list is over an hour old (or missing).
 async function gdBoot() {
     if (!gdOn() || !tabOn("guides") || !gdUid()) return;
@@ -148,24 +149,24 @@ async function gdBytes(g) {
     }
     const out = await gdCall("get", { id: g.id });
     const bytes = gdB64(out.b64);
-    await gdPut(gdKey("pdf", g.id), bytes.buffer.slice(0));
-    await gdPut(gdKey("pdfmeta", g.id), { ver: g.ver, at: Date.now() });
-    gd.saved.add(g.id);
+    // v7.3.2: only say "saved" once this device has really kept it (a full or private phone can refuse without a word)
+    const kept = await gdPut(gdKey("pdf", g.id), bytes.buffer.slice(0)) !== undefined && await gdPut(gdKey("pdfmeta", g.id), { ver: out.ver || g.ver, at: Date.now() }) !== undefined;
+    if (kept) { gd.saved.add(g.id); gd.noRoom = false; } else gd.noRoom = true;
     gdPaint();
     return bytes;
 }
 let gdPrefetching = false;
 async function gdPrefetch(manual) {
     if (gdPrefetching || !gd.list) return;
-    gdPrefetching = true; const gen = gd.gen;
+    gdPrefetching = true; const gen = gd.gen; let failed = 0;
     const todo = gdAllGuides(gd.list).filter(g => !g.tooBig && !gd.saved.has(g.id));
     try {
         for (let i = 0; i < todo.length; i++) {
             if (gen !== gd.gen || !navigator.onLine) break;
             gd.prefetch = `Saving guides to this device… ${i + 1} of ${todo.length}`; gdPaint();
-            try { await gdBytes(todo[i]); } catch (e) { if (manual) toast(`Couldn't save "${todo[i].name}": ${e.message}`, "err"); }
+            try { await gdBytes(todo[i]); if (gd.noRoom) { failed = todo.length - i; break; } } catch (e) { failed++; if (manual) toast(`Couldn't save "${todo[i].name}": ${e.message}`, "err"); }
         }
-    } finally { gdPrefetching = false; if (gen === gd.gen) { gd.prefetch = ""; gdPaint(); if (manual) toast("Guides saved on this device"); } }
+    } finally { gdPrefetching = false; if (gen === gd.gen) { gd.prefetch = ""; gdPaint(); if (gd.noRoom) toast("This device has no room to keep the guides. They still open when you are online.", "err"); else if (manual && !failed) toast("Guides saved on this device"); else if (manual) toast(`${failed} of ${todo.length} guides could not be saved`, "err"); } }
 }
 
 // ---------- the menu and the Guides page ----------
@@ -220,7 +221,7 @@ function renderGuides() {
     // Load when never tried; re-check a list we already hold every 10 minutes. After a failure with nothing to show, wait for "Try again".
     if (!gd.loading && !gd.locked && (!gd.tried || (gd.list && Date.now() - gd.tried > GD_FRESH_MS))) gdLoad();
     const msgs = [];
-    if (gd.locked) msgs.push(`<b>Guides are locked.</b> This device has not been online for ${GD_LOCK_DAYS} days. Connect to the internet once to open them again.`);
+    if (gd.locked) msgs.push(`<b>Guides are locked.</b> This device has not been online for ${GD_LOCK_DAYS} days. Connect to the internet once to open them again. <button type="button" class="btn btn-sm" data-do="gdLoad">Try again</button>`);
     else if (gd.err && gd.list) msgs.push(`Showing the saved list. ${esc(gd.err)}`);
     if (gd.prefetch) msgs.push(esc(gd.prefetch));
     st.innerHTML = msgs.join("<br>");
@@ -231,9 +232,10 @@ function renderGuides() {
     if (gd.locked) { body.innerHTML = ""; $("gd-title").textContent = "Guides"; return; }
     if (!gd.list) {
         $("gd-title").textContent = "Guides";
-        body.innerHTML = gd.loading ? `<div class="empty-state">Loading guides…</div>` : `<div class="empty-state">${esc(gd.err || "No guides yet.")}<br><button type="button" class="btn btn-sm" onclick="gdLoad(true)" style="margin-top:.6rem">Try again</button></div>`;
+        body.innerHTML = gd.loading ? `<div class="empty-state">Loading guides…</div>` : `<div class="empty-state">${esc(gd.err || "No guides yet.")}<br><button type="button" class="btn btn-sm" data-do="gdLoad" style="margin-top:.6rem">Try again</button></div>`;
         return;
     }
+    Fav.paint("guide");
     const l = gd.list, secs = l.sections, byId = new Map(secs.map(x => [x.id, x]));
     if (!l.folderSet) { $("gd-title").textContent = "Guides"; body.innerHTML = `<div class="empty-state">No guides folder has been chosen yet.${mgr ? " Open Manage guides." : " Ask an Admin."}</div>`; return; }
     if (!secs.some(x => x.guides.length)) { $("gd-title").textContent = "Guides"; body.innerHTML = `<div class="empty-state">No guides have been shared with you yet.</div>`; return; }
@@ -326,6 +328,7 @@ async function gdOpenReader(g) {
     el.classList.remove("hidden", "full"); $("gd-exit").classList.add("hidden");
     const sec = gd.list && gd.list.sections.find(x => x.guides.some(y => y.id === g.id));
     if (sec) gd.sel = sec.id;
+    Fav.used("guide", g.id, g.name);
     $("view-guides").classList.add("gd-reading");
     $("gd-close").textContent = "← " + (sec ? sec.name : "Guides");
     $("gd-rtitle").textContent = g.name; $("gd-pg").textContent = ""; $("gd-pages").innerHTML = "";
@@ -338,7 +341,7 @@ async function gdOpenReader(g) {
         const bytes = await gdBytes(g);
         await gdLoadPdfJs();
         if (gdR !== me) return;
-        me.doc = await window.pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+        me.doc = await window.pdfjsLib.getDocument({ data: bytes.slice(), isEvalSupported: false }).promise;
         if (gdR !== me) { me.doc.destroy(); return; }
         const n = me.doc.numPages;
         const sizes = await Promise.all(Array.from({ length: n }, async (_, i) => { const p = await me.doc.getPage(i + 1); const v = p.getViewport({ scale: 1 }); return v.height / v.width; }));
@@ -454,6 +457,7 @@ async function gdMgrLoad() {
     gd.mgrLoading = false;
     gdPaint();
 }
+const gdOpen = new Set();        // guides whose settings are open for editing
 function renderGuidesManage() {
     if (!$("view-guidesmanage") || !gdCanManage()) return;
     document.querySelectorAll("#view-guidesmanage .gd-admin-only").forEach(b => b.classList.toggle("hidden", !isAdmin()));
@@ -466,7 +470,10 @@ function renderGuidesManage() {
         `<span class="ok">✓ Script connected</span>`,
         c.folderSet ? (c.folderError ? `<span class="bad">✗ ${esc(c.folderError)}</span>` : `<span class="ok">✓ Folder “${esc(c.folderName || "")}”: ${c.count} guide${c.count === 1 ? "" : "s"}</span>`) : `<span class="bad">✗ No folder chosen yet</span>`,
         c.scanned ? `Last checked ${esc(fmtDateTime(new Date(c.scanned).toISOString()))}` : "",
-        c.trigger ? `<span class="ok">✓ Refreshes every 15 minutes</span>` : `<span class="warn">! Not refreshing by itself: run <b>setupTriggers</b> once in the script</span>`
+        c.trigger ? `<span class="ok">✓ Refreshes every hour</span>` : `<span class="warn">! Not refreshing by itself: run <b>setupTriggers</b> once in the script</span>`,
+        c.left && c.left.folders ? `<span class="bad">✗ Some folders are not shown: at most 150 folders, 5 levels deep</span>` : "",
+        c.left && c.left.files && c.left.files.length ? `<span class="bad">✗ Only the first 300 files are shown in: ${esc(c.left.files.join(", "))}</span>` : "",
+        c.kept && isAdmin() ? `Who-can-see settings kept for ${c.kept} folder${c.kept === 1 ? " or guide" : "s and guides"} not in the folder now <button type="button" class="link-btn" data-do="gdForget">Remove them</button>` : ""
     ].filter(Boolean).join(" · ") : "";
     const l = gd.list;
     if (!l) { body.innerHTML = gd.mgrLoading || gd.loading ? `<div class="empty-state">Loading…</div>` : ""; return; }
@@ -475,18 +482,20 @@ function renderGuidesManage() {
     const probs = all.filter(g => g.tooBig || g.overdue);
     body.innerHTML = `<div class="gd-sum"><span><b>${all.length}</b> guides</span><span><b>${hid}</b> hidden or not shared yet</span><span class="${probs.length ? "bad" : ""}"><b>${probs.length}</b> need attention</span></div>`
     + (l.sections.length ? l.sections.map(s => `<div class="gd-sec" style="margin-left:${Math.max(0, (s.path || [1]).length - 1) * 1.1}rem"><div class="gd-sec-head"><h3>${esc(gdPathOf(s))}</h3>
-        <span class="gd-vis">${gdMv("s", s.id)}${gdPill(s.lbl)} <button type="button" class="link-btn" data-gdvis="s:${esc(s.id)}">Change</button></span></div>
+        <span class="gd-vis">${gdMv("s", s.id, l.sections.filter(x => (x.parent || "") === (s.parent || "")))}${gdPill(s.lbl)} <button type="button" class="link-btn" data-gdvis="s:${esc(s.id)}">Change</button></span></div>
         ${s.guides.length ? `<div class="panel"><div class="gd-list">${s.guides.map(g => `<div class="gd-mrow">
             <div class="gd-mtop"><div class="gd-name">${esc(g.name)}${g.doc ? ` <span class="gd-chip">Google Doc</span>` : ""}${g.tooBig ? ` <span class="gd-chip bad">too big to open</span>` : ""}${g.overdue ? ` <span class="gd-chip bad">review due</span>` : ""}</div>
-            <span class="gd-vis">${gdMv("g", g.id)}${gdPill(g.lbl)} <button type="button" class="link-btn" data-gdvis="g:${esc(g.id)}">Change</button></span></div>
+            <span class="gd-vis">${gdPill(g.lbl)} <button type="button" class="btn btn-sm" data-gdedit="${esc(g.id)}" aria-expanded="${gdOpen.has(g.id)}">${gdOpen.has(g.id) ? "Done" : "Edit"}</button></span></div>
             <div class="gd-meta">Updated ${esc(sgDate(new Date(g.updated).toISOString()))}${g.reviewed ? ` · reviewed ${esc(sgDate(new Date(g.reviewed).toISOString()))}` : ""} · next review ${esc(sgDate(new Date(g.due).toISOString()))}</div>
-            <div class="gd-ctl">
+            <div class="gd-ctl ${gdOpen.has(g.id) ? "" : "hidden"}">
+                ${gdMv("g", g.id, s.guides)}
+                <button type="button" class="btn btn-sm" data-gdvis="g:${esc(g.id)}">Who can see it</button>
                 <label>Review every <select data-gdg="${esc(g.id)}" data-f="months">${[3, 6, 12, 24].map(m => `<option value="${m}"${g.months === m ? " selected" : ""}>${m} months</option>`).join("")}</select></label>
                 <button type="button" class="btn btn-sm" data-gdrev="${esc(g.id)}">Mark as reviewed</button>
             </div></div>`).join("")}</div></div>` : ""}</div>`).join("")
         : `<div class="empty-state">No PDF files or Google Docs were found in the folder yet. Add some (in the folder or in sub-folders), then press Refresh.</div>`);
 }
-const gdMv = (k, id) => `<span class="gd-mv"><button type="button" class="btn btn-sm" data-gdmv="${k}:${esc(id)}:-1" title="Move up" aria-label="Move up">▲</button><button type="button" class="btn btn-sm" data-gdmv="${k}:${esc(id)}:1" title="Move down" aria-label="Move down">▼</button></span> `;
+const gdMv = (k, id, sibs) => `<span class="gd-mv"><button type="button" class="btn btn-sm"${sibs && sibs[0] && sibs[0].id === id ? " disabled" : ""} data-gdmv="${k}:${esc(id)}:-1" title="Move up" aria-label="Move up">▲</button><button type="button" class="btn btn-sm"${sibs && sibs.length && sibs[sibs.length - 1].id === id ? " disabled" : ""} data-gdmv="${k}:${esc(id)}:1" title="Move down" aria-label="Move down">▼</button></span> `;
 // Move a folder or guide up or down among the ones beside it; the new order of all of them is saved in the script.
 async function gdMove(kind, id, dir) {
     const l = gd.list; if (!l) return;
@@ -518,6 +527,8 @@ document.addEventListener("click", async e => {
         catch (er) { toast(er.message, "err"); }
         gdPaint(); return;
     }
+    const ed = e.target.closest && e.target.closest("#view-guidesmanage [data-gdedit]");
+    if (ed) { const id = ed.dataset.gdedit; gdOpen.has(id) ? gdOpen.delete(id) : gdOpen.add(id); return renderGuidesManage(); }
     const mv = e.target.closest && e.target.closest("#view-guidesmanage [data-gdmv]");
     if (mv) { const [k, id, d] = mv.dataset.gdmv.split(":"); gdMove(k, id, +d); return; }
     const ch = e.target.closest && e.target.closest("#view-guidesmanage [data-gdvis]");
@@ -525,6 +536,7 @@ document.addEventListener("click", async e => {
 });
 // The people picker: Admins already have the list; a ticked Co-Admin loads the active people once (the saved copy, 1 read).
 let gdPeopleOn = false;
+function gdPeopleReset() { gdPeopleOn = false; }
 function gdPeople() {
     if (!gdPeopleOn && !(typeof users !== "undefined" && users.length)) { gdPeopleOn = true; dataUnsubs.push(People.watch(store, { all: false }, rows => { users = rows; dataChanged(); }, () => {})); }
     return (typeof users !== "undefined" ? users : []).filter(u => u.status === "active").sort((a, b) => (a.displayName || a.email || "").localeCompare(b.displayName || b.email || ""));
@@ -592,6 +604,12 @@ async function gdMgrRefresh() {
     try { await gdCall("refresh"); gd.chk = await gdCall("check"); gd.loading = false; await gdLoad(true); toast("PDFs refreshed"); }
     catch (e) { toast(e.message, "err"); }
     btn.disabled = false; btn.textContent = "⟳ Refresh PDFs now"; gdPaint();
+}
+// Settings of folders and guides that are gone stay until an Admin says so: a folder may only look empty for a moment.
+async function gdForget() {
+    if (!isAdmin() || !confirm("Remove the kept settings? If one of those folders or guides comes back, it starts as “Not shared yet”.")) return;
+    try { gd.chk = await gdCall("forget"); toast("Removed"); } catch (e) { toast(e.message, "err"); }
+    gdPaint();
 }
 async function gdSaveUrl() {
     const v = ($("gdm-url").value || "").trim();
@@ -662,6 +680,7 @@ function gdDemoCall(action, x) {
         case "who": { const sec = D.secs.find(q => q.id === x.id) || D.secs.find(q => q.guides.some(g => g.id === x.id)); const g = x.kind === "g" ? sec.guides.find(q => q.id === x.id) : null; const ch = chain(sec, g); const can = {}; (x.people || []).forEach(p => { can[p.id] = !!p.ed || (ch.length > 0 && ch.every(v => okFor(v, p.id, crewRoleMap[p.id] || []))); }); return { ok: true, shared: ch.length > 0, can }; }
         case "save": (x.items || []).forEach(it => { const bag = it.t === "s" ? D.cfg.s : D.cfg.g; const c = bag[it.id] || (bag[it.id] = {}); if ("ord" in it) c.ord = it.ord; if ("vis" in it) { if (it.vis === null) delete c.vis; else c.vis = it.vis; } if ("months" in it) c.months = it.months; }); return view();
         case "reviewed": (D.cfg.g[x.id] || (D.cfg.g[x.id] = {})).rev = now; return { ok: true };
+        case "forget": return gdDemoCall("check");
         case "refresh": D.scanned = now; return view();
         case "setFolder": D.folder = true; return gdDemoCall("check");
         default: throw new Error("Unknown action");

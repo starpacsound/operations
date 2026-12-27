@@ -36,6 +36,9 @@ const CFG = {
   USERNAME_DOMAIN: 'showbase.local'
 };
 
+// Settings > Release check in the app reads this number.
+const RELEASE = '7.3.2';
+
 // Calls made with YOUR Google login. X-Goog-User-Project bills them to the Firebase project; without it
 // Google uses the script's hidden default project, where the Identity Toolkit / Firestore APIs are off.
 function ownerAuth_() {
@@ -51,7 +54,7 @@ const TABS = {
   asset: {
     name: 'Inventory',
     cols: ['id', 'kind', 'category', 'brand', 'model', 'description', 'internalAssetNo', 'qty', 'assetNo', 'serialNo', 'code',
-           'itemSpace', 'itemLocation', 'condition', 'yearOfPurchase', 'remarks', 'updatedAt', 'updatedBy', 'deletedAt', 'faultStatus', 'faultyQty', 'rackPos', 'designation', 'drawer', 'software', 'ips']
+           'itemSpace', 'itemLocation', 'condition', 'yearOfPurchase', 'remarks', 'updatedAt', 'updatedBy', 'deletedAt', 'faultStatus', 'faultyQty', 'rackPos', 'designation', 'drawer', 'software', 'ips', 'loanQty']
   },
   ticket: {
     name: 'Maintenance',
@@ -85,7 +88,7 @@ const TABS = {
   assetDeleted: {
     name: 'Deleted Inventory',
     cols: ['id', 'kind', 'category', 'brand', 'model', 'description', 'internalAssetNo', 'qty', 'assetNo', 'serialNo', 'code',
-           'itemSpace', 'itemLocation', 'condition', 'yearOfPurchase', 'remarks', 'updatedAt', 'updatedBy', 'deletedAt', 'faultStatus', 'faultyQty', 'rackPos', 'designation', 'drawer', 'software', 'ips']
+           'itemSpace', 'itemLocation', 'condition', 'yearOfPurchase', 'remarks', 'updatedAt', 'updatedBy', 'deletedAt', 'faultStatus', 'faultyQty', 'rackPos', 'designation', 'drawer', 'software', 'ips', 'loanQty']
   },
   log: {
     name: 'Log',
@@ -96,14 +99,19 @@ const TABS = {
 
 // ------------------------------------------------------------------ web app
 function doGet() {
-  return json_({ ok: true, service: 'showbase-sheets-backup' });
+  return json_({ ok: true, service: 'showbase-sheets-backup', release: RELEASE });
 }
 
 function doPost(e) {
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     if (body.action === 'resetPassword') return json_(resetPassword_(body));
+    if (body.action === 'passwordChanged') {      // "password" in the answer tells the app that this script knows the question
+      try { return json_(passwordChanged_(body)); }
+      catch (err) { console.error(err); return json_({ ok: false, password: true, error: sayError_(err) }); }
+    }
     const user = verifyUser_(body.idToken);
+    askedTooOften_(user.uid);
     const sent = Array.isArray(body.items) ? body.items.slice(0, 200) : [];
     // v6.7: the lock is taken BEFORE Firestore is read, so requests are written in the order they were read (an
     // older copy can't land last) and a full snapshot never overlaps another request's load-and-save of a tab.
@@ -119,6 +127,7 @@ function doPost(e) {
       stats = applyItems_(ss, items) || {};
       const s = items.filter(function (it) { return it.op === 'snapshot'; })[0];
       if (s) snap = noteSnapshot_(ss, s.rows.length, 'Backup now by ' + user.email, s.rows.twice);
+      SpreadsheetApp.flush();   // everything is really in the Sheet before the next request may read it
     } finally {
       lock.releaseLock();
     }
@@ -128,10 +137,31 @@ function doPost(e) {
     return json_(out);
   } catch (err) {
     console.error(err);
-    const out = { ok: false, error: String((err && err.message) || err) };
+    const out = { ok: false, error: sayError_(err) };
     if (err && err.snapshotSkipped) { if (!err.held) skipSnapshot_(err.snapshotSkipped, 'Backup now'); out.snapshotSkipped = true; }
     return json_(out);
   }
+}
+
+// What the person is told. The script's own messages are plain; anything technical (Google's, or a slip in the code) stays in
+// the script's log and the app hears only that it should try again.
+function sayError_(err) {
+  const msg = String((err && err.message) || err);
+  if (err && err.name && err.name !== 'Error') return /lock|time-?out|timed out/i.test(msg) ? 'The backup is busy. It will try again.' : 'The backup script had a problem. It will try again.';
+  return msg;
+}
+function dbFailed_(res) {
+  console.error('Firestore answered ' + res.getResponseCode() + ': ' + res.getContentText());
+  return new Error('Firestore read failed (' + res.getResponseCode() + ')');
+}
+// One person's requests in ten minutes: far above normal use, so nobody can use up the day's reads by asking again and again.
+const ASK_MAX_ = 90;
+function askedTooOften_(uid) {
+  try {
+    const cache = CacheService.getScriptCache(), key = 'ask_' + uid + '_' + Math.floor(Date.now() / 600000), n = (+cache.get(key) || 0) + 1;
+    cache.put(key, String(n), 700);
+    if (n > ASK_MAX_) { const e = new Error('Too many backup requests in a short time. It will try again later.'); e.tooMany = true; throw e; }
+  } catch (e) { if (e && e.tooMany) throw e; /* no cache: nothing is counted */ }
 }
 
 // ------------------------------------------------------------------ auth
@@ -141,7 +171,8 @@ function verifyUser_(idToken) {
   const key = 'tok_' + Utilities.base64EncodeWebSafe(
     Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, idToken)).slice(0, 40);
   const hit = cache.get(key);
-  if (hit) return JSON.parse(hit);
+  // The sign-in is remembered for 5 minutes; whether the account is still active is asked every time (1 read).
+  if (hit) return withRole_(JSON.parse(hit), idToken);
 
   const res = UrlFetchApp.fetch(
     'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + CFG.FIREBASE_API_KEY,
@@ -151,7 +182,10 @@ function verifyUser_(idToken) {
   if (!u) throw new Error('Unknown user');
   if (!u.emailVerified) throw new Error('Email not verified');
   const user = { uid: u.localId, email: u.email, role: '' };
-
+  cache.put(key, JSON.stringify(user), 300); // 5 min
+  return withRole_(user, idToken);
+}
+function withRole_(user, idToken) {
   if (CFG.REQUIRE_ACTIVE_PROFILE) {
     // Read the caller's own profile *as the caller* - Firestore rules allow that.
     const r = UrlFetchApp.fetch(
@@ -161,10 +195,11 @@ function verifyUser_(idToken) {
     if (r.getResponseCode() !== 200) throw new Error('No app profile for this account');
     const fields = JSON.parse(r.getContentText()).fields || {};
     if (!fields.status || fields.status.stringValue !== 'active') throw new Error('Account is not approved');
+    if (fsBool_(fields, 'mustChangePassword')) throw new Error('Choose your own password first');
+    if (accessEnded_(fields)) throw new Error('Access has ended');
     user.role = (fields.role && fields.role.stringValue) || '';
+    user.fullBackup = user.role === 'Admin' || (user.role === 'Co-Admin' && fsPerm_(fields, 'admin', 'fullBackup'));
   }
-
-  cache.put(key, JSON.stringify(user), 300); // 5 min
   return user;
 }
 
@@ -172,9 +207,9 @@ function verifyUser_(idToken) {
 const BACKUP_COL = { asset: 'inventory', ticket: 'maintenance', loan: 'loans', show: 'shows', discrepancy: 'discrepancies', audit: 'audits', log: 'logs' };
 function trustedItems_(sent, user) {
   const out = [];
-  // Full Inventory rewrite: Admins only, and built here from Firestore - the browser's rows are ignored.
+  // Full Inventory rewrite: Admins, and Co-Admins an Admin ticked "Run a Full backup" for (v7.3). It is built here from Firestore - the browser's rows are ignored.
   if (sent.some(function (it) { return it && it.op === 'snapshot'; })) {
-    if (user.role !== 'Admin') throw new Error('Only Admins can run a full backup');
+    if (!user.fullBackup) throw new Error('Only Admins can run a full backup');
     const held = snapHeld_();
     if (held) { const again = new Error(held); again.snapshotSkipped = held; again.held = true; throw again; }
     out.push({ kind: 'asset', op: 'snapshot', rows: listInventory_() });
@@ -189,7 +224,7 @@ function trustedItems_(sent, user) {
     method: 'post', contentType: 'application/json', muteHttpExceptions: true,
     headers: ownerAuth_(), payload: JSON.stringify({ documents: names })
   });
-  if (res.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + res.getContentText());
+  if (res.getResponseCode() !== 200) throw dbFailed_(res);
   const found = {};
   JSON.parse(res.getContentText()).forEach(function (x) {
     if (!x.found) return;
@@ -199,12 +234,26 @@ function trustedItems_(sent, user) {
   });
   addRoundLines_(wanted.filter(function (it) { return it.kind === 'audit' && found[path(it)]; })
     .map(function (it) { return Object.assign(found[path(it)], { id: it.id }); }));
+  const hidden = hiddenMonths_(wanted.map(function (it) { return it.kind === 'show' && user.role === 'Member' ? found[path(it)] : null; }));
   wanted.forEach(function (it) {
     const d = found[path(it)];
+    if (d && it.kind === 'show' && user.role === 'Member' && hidden(d)) return;   // a hidden month's show is not copied for a Member
     if (d) out.push({ kind: it.kind, op: it.kind === 'log' ? 'append' : 'upsert', data: Object.assign({}, d, { id: it.id }) });
     else if (it.op === 'delete' && it.kind !== 'log') out.push({ kind: it.kind, op: 'delete', data: { id: it.id } });   // gone: keep the old row, stamp deletedAt
   });
   return out;
+}
+
+// Which of these gear lists belong to a month that is not published? From January 2027 on; 1 read, only when there is one.
+const HIDE_FROM_ = '2027-01';
+function hiddenMonths_(lists) {
+  const later = function (d) { return !!d && !!d.jobId && String(d.showDate || '').slice(0, 7) >= HIDE_FROM_; };
+  if (!lists.some(later)) return function () { return false; };
+  const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID + '/databases/(default)/documents/settings/app', { headers: ownerAuth_(), muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200 && res.getResponseCode() !== 404) throw dbFailed_(res);
+  const f = res.getResponseCode() === 200 ? JSON.parse(res.getContentText()).fields || {} : {};
+  const open = f.publishedMonths ? fromValue_(f.publishedMonths) : [];
+  return function (d) { return later(d) && open.indexOf(String(d.showDate).slice(0, 7)) < 0; };
 }
 
 // v6.8 (B5): a big finished round keeps its item lines in part records beside it (auditLines/{roundId}_{n},
@@ -220,7 +269,7 @@ function addRoundLines_(rounds) {
     method: 'post', contentType: 'application/json', muteHttpExceptions: true,
     headers: ownerAuth_(), payload: JSON.stringify({ documents: names })
   });
-  if (res.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + res.getContentText());
+  if (res.getResponseCode() !== 200) throw dbFailed_(res);
   const parts = {};
   JSON.parse(res.getContentText()).forEach(function (x) {
     if (x.found) parts[x.found.name.split('/').pop()] = fromValue_((x.found.fields || {}).items || { arrayValue: {} });
@@ -242,6 +291,8 @@ function fsGet_(path, idToken) {
 }
 const fsStr_ = (f, k) => (f && f[k] && f[k].stringValue) || '';
 const fsBool_ = (f, k) => !!(f && f[k] && f[k].booleanValue);
+// v7.3: a person's last day of access, in Singapore days (Admins have none).
+const accessEnded_ = f => !!fsStr_(f, 'accessUntil') && fsStr_(f, 'role') !== 'Admin' && new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10) > fsStr_(f, 'accessUntil');
 // perm.<mod>.<feat> on a profile read through the REST API (nested maps).
 const fsPerm_ = (f, mod, feat) => {
   const m = f && f.perm && f.perm.mapValue && f.perm.mapValue.fields && f.perm.mapValue.fields[mod];
@@ -268,13 +319,16 @@ function resetPassword_(body) {
   const isAdmin = myRole === 'Admin';
   const coAdminTool = myRole === 'Co-Admin' && fsPerm_(me, 'admin', 'resetPw');
   if (!me || fsStr_(me, 'status') !== 'active' || !(isAdmin || coAdminTool)) throw new Error('You are not allowed to reset passwords');
+  if (fsBool_(me, 'mustChangePassword')) throw new Error('Choose your own password first');
+  if (accessEnded_(me)) throw new Error('Access has ended');
   if (caller.localId === uid) throw new Error('Use "Change password" for your own account');
 
   // Read the target as the admin (rules allow it). The primary admin can't be reset by others.
   const target = fsGet_('users/' + uid, body.idToken);
   if (!target) throw new Error('That person has no app profile');
   if (fsBool_(target, 'isPrimary')) throw new Error("The primary admin's password can't be reset by others");
-  if (!isAdmin && fsStr_(target, 'role') === 'Admin') throw new Error("Only Admins can reset an Admin's password");
+  if (fsStr_(target, 'role') === 'Admin' && !fsBool_(me, 'isPrimary')) throw new Error("Only the primary Admin can reset an Admin's password");
+  if (!isAdmin && fsStr_(target, 'role') !== 'Member') throw new Error('Co-Admins can reset Members only');
   // The app flags the account first, so the person is forced to pick their own password at next sign-in.
   if (!fsBool_(target, 'mustChangePassword')) throw new Error('Account is not flagged for a password change');
 
@@ -288,13 +342,57 @@ function resetPassword_(body) {
     throw new Error('Firebase refused the change (' + res.getResponseCode() + '). Is this script deployed by the Firebase project owner?');
   }
   console.log('Password reset for ' + uid + ' by ' + caller.email);
-  return { ok: true };
+  // When Google says the temporary password was set: only a password set after this moment counts as the person's own (passwordChanged_).
+  try { PropertiesService.getScriptProperties().setProperty('tp_' + uid, String(+(idt_('/accounts:lookup', { localId: [uid] }).users || [{}])[0].passwordUpdatedAt || Date.now())); }
+  catch (e) { console.error(e); }
+  return { ok: true, logged: writeLog_(caller, fsStr_(me, 'displayName'), 'Password reset', fsStr_(target, 'email'), 'Temporary password issued - must set a new one at next sign-in') };
+}
+
+// The activity log line is written here, not by the browser, so a reset can't be left out of the log or signed with another name.
+function writeLog_(caller, name, action, label, note) {
+  try {
+    const s = function (v) { return { stringValue: String(v) }; };
+    const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID + '/databases/(default)/documents/logs',
+      { method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: ownerAuth_(), payload: JSON.stringify({ fields: {
+        at: s(new Date().toISOString()), by: s(caller.email), byName: s(name || caller.email), byUid: s(caller.localId), action: s(action), assetId: s(''), assetLabel: s(label),
+        category: s(''), changes: { arrayValue: {} }, note: s(note), ticketId: s('') } }) });
+    return res.getResponseCode() === 200;
+  } catch (e) { console.error(e); return false; }
+}
+
+// The person chose their own password: Google is asked when it was last set, and only then is the "choose a new password" mark taken
+// off. The database refuses to let anyone take it off by themselves.
+function passwordChanged_(body) {
+  if (!body.idToken) throw new Error('Missing sign-in token');
+  const look = UrlFetchApp.fetch('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + CFG.FIREBASE_API_KEY,
+    { method: 'post', contentType: 'application/json', payload: JSON.stringify({ idToken: body.idToken }), muteHttpExceptions: true });
+  if (look.getResponseCode() !== 200) throw new Error('Invalid or expired sign-in token');
+  const u = (JSON.parse(look.getContentText()).users || [])[0];
+  if (!u) throw new Error('Unknown user');
+  const me = fsGet_('users/' + u.localId, body.idToken);
+  if (!me) throw new Error('No app profile for this account');
+  if (!fsBool_(me, 'mustChangePassword')) return { ok: true, password: true };
+  const props = PropertiesService.getScriptProperties(), key = 'tp_' + u.localId;
+  // A temporary password given before this version left no such time: then it is the time the reset was asked for, plus a minute.
+  const since = +props.getProperty(key) || Date.parse(fsStr_(me, 'tempPasswordSetAt')) + 60000 || Date.now() - 600000;
+  if (!(+u.passwordUpdatedAt > since)) throw new Error('Choose your own password first');
+  const now = new Date().toISOString();
+  const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID + '/databases/(default)/documents/users/' + u.localId +
+    '?updateMask.fieldPaths=mustChangePassword&updateMask.fieldPaths=passwordChangedAt&updateMask.fieldPaths=updatedAt&currentDocument.exists=true',
+    { method: 'patch', contentType: 'application/json', muteHttpExceptions: true, headers: ownerAuth_(),
+      payload: JSON.stringify({ fields: { mustChangePassword: { booleanValue: false }, passwordChangedAt: { stringValue: now }, updatedAt: { stringValue: now } } }) });
+  if (res.getResponseCode() !== 200) { console.error(res.getContentText()); throw new Error('Your new password is saved, but the app could not note it. Sign out, sign in with the new password and try again.'); }
+  props.deleteProperty(key);
+  return { ok: true, password: true };
 }
 
 // ------------------------------------------------------------------ sheet writing
 function applyItems_(ss, items) {
   const tables = {};
-  const table = kind => tables[kind] || (tables[kind] = loadTable_(ss, TABS[kind]));
+  // A handful of edited records: only the tab's list of numbers and those very rows are read and written, not the whole tab.
+  const few = {};
+  items.forEach(function (it) { if (it.op !== 'upsert') few[it.kind] = null; else if (few[it.kind] !== null) (few[it.kind] = few[it.kind] || []).push(String((it.data && it.data.id) || '')); });
+  const table = kind => tables[kind] || (tables[kind] = few[kind] && few[kind].length <= FEW_ ? loadFew_(ss, TABS[kind], few[kind]) : loadTable_(ss, TABS[kind]));
   const received = new Date().toISOString();
   const stats = { logSkipped: 0 };
 
@@ -340,11 +438,12 @@ function applyItems_(ss, items) {
         del.rows[del.index[id]] = del.rows[del.index[id]].map(function (v, i) { return v === '' ? row[i] : v; });
         del.dirty = true;
       } else {
-        moveToDeleted(toRow_(def, it.data), received);   // never reached the Sheet before: keep what we know
+        stats.unknown = (stats.unknown || 0) + 1;        // the Sheet never had it: a delete for a made-up record adds no row
       }
     } else if (it.op === 'delete') {
-      upsert_(t, def, Object.assign({}, it.data, { deletedAt: received }));
+      if (t.index[String(it.data.id || '')] !== undefined) upsert_(t, def, Object.assign({}, it.data, { deletedAt: received }));
     } else if (it.op === 'snapshot') {
+      tooSmall_((it.rows || []).length, t.rows.filter(function (r) { return r[0] !== ''; }).length);
       const live = {};
       (it.rows || []).forEach(function (r) { live[String(r.id)] = true; });
       // Rows no longer in the database (or marked deleted by an older version) go to Deleted Inventory.
@@ -361,6 +460,22 @@ function applyItems_(ss, items) {
   Object.keys(tables).sort(function (a, b) { return (b === 'assetDeleted') - (a === 'assetDeleted'); })
     .forEach(function (k) { saveTable_(tables[k]); });
   return stats;
+}
+
+// A stock list that is empty, or less than half of what the Sheet holds, is a list that was half read or half built far more often
+// than a real clear-out: nothing is written. After a real clear-out the owner allows it once from the Sheet's own menu.
+function tooSmall_(now, had) {
+  if (now >= had / 2 && (now || !had)) return;
+  if (had < 20 && now) return;
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('allowSmaller') === 'yes') { props.deleteProperty('allowSmaller'); return; }
+  const e = new Error('The stock list has ' + now + ' assets but the Sheet has ' + had + ', so nothing was written. If that many were really removed, open the backup Sheet, choose Showbase admin, then "Allow a smaller full backup once", and press Full backup again.');
+  e.snapshotSkipped = 'the stock list was much smaller than the Sheet (' + now + ' against ' + had + ')';
+  throw e;
+}
+function allowSmallerBackup() {
+  PropertiesService.getScriptProperties().setProperty('allowSmaller', 'yes');
+  SpreadsheetApp.getUi().alert('The next full backup may be smaller than the Sheet. Press Full backup in the app now.');
 }
 
 // Log lines whose ids are checked before appending (one read of up to this many cells, only when a batch has Log lines).
@@ -390,7 +505,25 @@ function sgt_(v) {
 const isTimeCol_ = c => c === 'at' || /At$/.test(c);
 const headerOf_ = c => isTimeCol_(c) ? c + ' (SGT)' : c;
 
-function loadTable_(ss, def) {
+const FEW_ = 25;
+function loadFew_(ss, def, ids) {
+  const t = loadTable_(ss, def, true), n = def.cols.length, last = t.sheet.getLastRow();
+  t.few = {};
+  if (last > 1) t.sheet.getRange(2, 1, last - 1, 1).getValues().forEach(function (r, i) { t.rows.push(null); if (r[0] !== '') t.index[String(r[0])] = i; });
+  ids.forEach(function (id) {
+    const i = t.index[id];
+    if (i !== undefined && !t.rows[i]) t.rows[i] = t.sheet.getRange(2 + i, 1, 1, n).getValues()[0];
+  });
+  return t;
+}
+function saveFew_(t) {
+  const n = t.def.cols.length;
+  Object.keys(t.few).map(Number).sort(function (a, b) { return a - b; }).forEach(function (i) {
+    t.sheet.getRange(2 + i, 1, 1, n).setNumberFormat('@').setValues([safeRow_(t.rows[i])]);
+  });
+}
+
+function loadTable_(ss, def, headOnly) {
   let sheet = ss.getSheetByName(def.name);
   if (!sheet) {
     sheet = ss.insertSheet(def.name);
@@ -400,11 +533,12 @@ function loadTable_(ss, def) {
   header.setValues([def.cols.map(headerOf_)]).setFontWeight('bold');
   sheet.setFrozenRows(1);
 
-  const t = { sheet: sheet, def: def, rows: [], index: {}, appends: [], dirty: false, origCount: 0 };
-  if (!def.append) {
+  const t = { sheet: sheet, def: def, rows: [], index: {}, appends: [], dirty: false, origCount: 0, was: [] };
+  if (!def.append && !headOnly) {
     const last = sheet.getLastRow();
     if (last > 1) t.rows = sheet.getRange(2, 1, last - 1, def.cols.length).getValues();
     t.origCount = t.rows.length;
+    t.was = t.rows.map(function (r) { return JSON.stringify(r); });   // v7.3: to write only what changed (saveTable_)
     reindex_(t);
   }
   return t;
@@ -422,14 +556,34 @@ function upsert_(t, def, data) {
     t.index[id] = t.rows.length;
     t.rows.push(row);
   }
+  if (t.few) t.few[t.index[id]] = true;
   t.dirty = true;
 }
 
+// v7.3: the stretches of rows that differ from what the tab holds ([first, last] row numbers, from 0), so one edited asset
+// writes one row and not the whole tab. Stretches a few rows apart are written as one; with very many of them, everything
+// from the first to the last is written in one go (each write is one slow call to the Sheet).
+const RUN_GAP_ = 10, RUNS_MAX_ = 25;
+function changedRuns_(t) {
+  const runs = [];
+  t.rows.forEach(function (r, i) {
+    if (i < t.was.length && t.was[i] === JSON.stringify(r)) return;
+    const last = runs[runs.length - 1];
+    if (last && i - last[1] <= RUN_GAP_) last[1] = i; else runs.push([i, i]);
+  });
+  return runs.length > RUNS_MAX_ ? [[runs[0][0], runs[runs.length - 1][1]]] : runs;
+}
+
+// Neighbouring rows are written back as they were read, and Sheets reads "'=1+1" back as "=1+1": every text is made safe again.
+const safeRow_ = function (r) { return r.map(function (v) { return typeof v === 'string' ? cell_(v) : v; }); };
 function saveTable_(t) {
+  if (t.few) return saveFew_(t);
   const n = t.def.cols.length;
   if (t.dirty) {
-    if (t.origCount > t.rows.length) t.sheet.getRange(2, 1, t.origCount, n).clearContent();
-    if (t.rows.length) t.sheet.getRange(2, 1, t.rows.length, n).setNumberFormat('@').setValues(t.rows);
+    changedRuns_(t).forEach(function (run) {
+      t.sheet.getRange(2 + run[0], 1, run[1] - run[0] + 1, n).setNumberFormat('@').setValues(t.rows.slice(run[0], run[1] + 1).map(safeRow_));
+    });
+    if (t.origCount > t.rows.length) t.sheet.getRange(2 + t.rows.length, 1, t.origCount - t.rows.length, n).clearContent();
   }
   if (t.appends.length) {
     const start = t.sheet.getLastRow() + 1;
@@ -503,6 +657,7 @@ function json_(obj) {
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Showbase admin')
     .addItem('Set up / recover host account…', 'setupOrRecoverHost')
+    .addItem('Allow a smaller full backup once', 'allowSmallerBackup')
     .addToUi();
 }
 
@@ -710,7 +865,7 @@ function metaDoc_() {
   const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID +
     '/databases/(default)/documents/invMeta/changes', { headers: ownerAuth_(), muteHttpExceptions: true });
   if (res.getResponseCode() === 404) return null;
-  if (res.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + res.getContentText());
+  if (res.getResponseCode() !== 200) throw dbFailed_(res);
   const fields = JSON.parse(res.getContentText()).fields || {};
   const o = {};
   Object.keys(fields).forEach(function (k) { o[k] = fromValue_(fields[k]); });
@@ -762,7 +917,7 @@ function listCollection_(col, pageSize) {
   do {
     const res = UrlFetchApp.fetch(base + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''),
       { headers: ownerAuth_(), muteHttpExceptions: true });
-    if (res.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + res.getContentText());
+    if (res.getResponseCode() !== 200) throw dbFailed_(res);
     const body = JSON.parse(res.getContentText());
     (body.documents || []).forEach(function (d) {
       const obj = { id: d.name.split('/').pop() };

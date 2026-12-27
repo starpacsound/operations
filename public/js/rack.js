@@ -19,7 +19,7 @@ const closedRounds = () => audits.filter(a => a.status === "closed").sort((a, b)
 const HIST_PAGE = 20;
 let auditsLive = [], roundHist = new Map(), histState = "", histGen = 0;   // "" not loaded · "loading" · "more" (older exist) · "all" · "error"
 let prevOpenRoundIds = new Set();
-function resetRoundHistory() { roundHist = new Map(); histState = ""; prevOpenRoundIds = new Set(); histGen++; }
+function resetRoundHistory() { roundSeen.clear(); roundHist = new Map(); histState = ""; prevOpenRoundIds = new Set(); histGen++; }
 function mergeAudits() {
     const live = new Set(auditsLive.map(a => a.id));
     audits = [...auditsLive, ...[...roundHist.values()].filter(a => !live.has(a.id))];
@@ -142,7 +142,7 @@ function condMiniBar(items) {
     items.forEach(a => { c[a.condition] = (c[a.condition] || 0) + units(a); });
     return `<span class="mini-bar" title="${esc(Object.entries(c).map(([k, v]) => `${k}: ${v}`).join(" · "))}">${CONDITIONS.filter(k => c[k]).map(k => `<span class="${condClass(k)}" style="flex:${c[k]}"></span>`).join("")}</span>`;
 }
-function progressHtml(done, total, cls) {
+function progressHtml(done, total, cls) { done = num0(done); total = num0(total);
     const pct = total ? Math.round(done * 100 / total) : 0;
     return `<span class="progress ${done === total && total ? "done" : ""} ${cls || ""}"><span class="bar"><span style="width:${pct}%"></span></span>${done}/${total}</span>`;
 }
@@ -196,6 +196,7 @@ function renderTree(mode) {
             ${sortKeys(locs).map(loc => locHtml(ctx, space, loc)).join("")}
         </section>`;
     }).join("");
+    condWatch(host);
 }
 
 // Locations start open when there are only a few; with hundreds the page lists them closed.
@@ -215,8 +216,8 @@ function locHtml(ctx, space, loc) {
             <span class="loc-meta">${plural(locItems.length, "item")} · ${plural(cats.size, "type")}</span>
             <span class="loc-right">${isCheck ? progressHtml(doneOf(locItems), locItems.length) : condMiniBar(locItems)}</span>
         </button>
-        ${lOpen && !isCheck && rackPicture.has(lKey) ? `<div class="rack-loc-body">${viewBarHtml(lKey, true)}${rackPicHtml(space, loc, locItems)}</div>`
-        : lOpen ? `<div class="rack-loc-body">${isCheck ? "" : viewBarHtml(lKey, false)}${sortKeys(cats).map(cat => {
+        ${lOpen && !isCheck && rackPicture ? `<div class="rack-loc-body">${viewBarHtml(true)}${rackPicHtml(space, loc, locItems)}</div>`
+        : lOpen ? `<div class="rack-loc-body">${isCheck ? "" : viewBarHtml(false)}${sortKeys(cats).map(cat => {
             const cKey = `C|${space}|${loc}|${cat}`;
             const cOpen = searching || nodeOpen(mode, cKey, isCheck);
             // Only an open category needs its rows in order.
@@ -236,7 +237,7 @@ function locHtml(ctx, space, loc) {
 }
 // ---------- v5.18: rack positions (1 = top). List is the default view; "Rack picture" shows the order like the real rack. ----------
 // v5.19: assets with the same Drawer name (in the same location) are one block in the rack: the block has one position, all its items share it.
-const rackPicture = new Set();   // location keys shown as a picture
+let rackPicture = false;         // the switch at the top of the page: the list, or the rack picture, for every open location
 const drawerOpen = new Set();    // "space|loc|drawer" blocks opened in the picture
 const rackSel = new Set();       // asset ids ticked in the list (for "Move to drawer")
 const fineMouse = () => !!(window.matchMedia && matchMedia("(pointer: fine)").matches);
@@ -331,9 +332,9 @@ function selBarHtml() {
 function refreshSelBars() {
     document.querySelectorAll(".rack-selbar").forEach(el => { el.outerHTML = selBarHtml(); });
 }
-function viewBarHtml(lKey, pic) {
-    return `<div class="rack-viewbar"><span class="muted small">View</span>
-        <span class="seg"><button type="button" class="${pic ? "" : "on"}" data-rackview="list" data-lkey="${esc(lKey)}">List</button><button type="button" class="${pic ? "on" : ""}" data-rackview="pic" data-lkey="${esc(lKey)}">Rack picture</button></span>
+function viewBarHtml(pic) {
+    if (pic && arrangeOn()) return "";
+    return `<div class="rack-viewbar">
         ${pic && !arrangeOn() ? `<span class="muted small">Front view. Turn on Edit mode to change the order.</span>` : ""}${pic ? "" : selBarHtml()}</div>`;
 }
 function rackPicHtml(space, loc, shown) {
@@ -527,9 +528,8 @@ async function setDrawer(list, name) {
 document.addEventListener("click", e => {
     const v = e.target.closest("[data-rackview]");
     if (v) {
-        v.dataset.rackview === "pic" ? rackPicture.add(v.dataset.lkey) : rackPicture.delete(v.dataset.lkey);
-        redrawLoc("rack", v);
-        return;
+        rackPicture = v.dataset.rackview === "pic";
+        return renderRack();
     }
     const dt = e.target.closest("[data-drawer-toggle]");
     if (dt) { const k = dt.dataset.drawerToggle; drawerOpen.has(k) ? drawerOpen.delete(k) : drawerOpen.add(k); redrawLoc("rack", dt); return; }
@@ -642,10 +642,15 @@ function redrawLoc(mode, el) {
     const box = el.closest(".rack-loc"), ctx = treeCtx[mode];
     const locs = ctx && box && ctx.tree.get(box.dataset.space);
     if (!locs || !locs.has(box.dataset.loc)) return renderTree(mode);
-    box.outerHTML = locHtml(ctx, box.dataset.space, box.dataset.loc);
+    const at = [box.dataset.space, box.dataset.loc];
+    box.outerHTML = locHtml(ctx, ...at);
+    condWatch($(`${ctx.mode}-container`));
 }
 
-function renderRack() { renderTree("rack"); }
+function renderRack() {
+    document.querySelectorAll("#rack-view [data-rackview]").forEach(b => { const on = (b.dataset.rackview === "pic") === rackPicture; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+    renderTree("rack");
+}
 
 document.addEventListener("click", e => {
     const more = e.target.closest("[data-cat-all]");
@@ -680,11 +685,12 @@ function tickShard(assetId, n) {
 function isChecked(id) { const c = checks[tickId(id)]; return !!(c && c.checked); }
 
 function renderCheck() {
+    syncTicks();      // the round on screen may have changed (started, finished, chosen): follow its ticks
     document.querySelectorAll("[data-check-tab]").forEach(b => b.classList.toggle("active", b.dataset.checkTab === checkTab));
     $("check-current").classList.toggle("hidden", checkTab !== "current");
     $("check-history").classList.toggle("hidden", checkTab !== "history");
     if (checkTab === "history") return renderCheckHistory();
-    renderRoundPicker(); renderRoundBanner(); renderReview(); renderTree("check");
+    renderRoundPicker(); renderRoundBanner(); renderReview(); renderTree("check"); paintCheckGo();
     $("check-filters").classList.toggle("hidden", !curRound());
 }
 
@@ -692,22 +698,28 @@ document.addEventListener("click", e => {
     const t = e.target.closest("[data-check-tab]");
     if (t) { checkTab = t.dataset.checkTab; renderCheck(); return; }
     const r = e.target.closest("[data-round]");
-    if (r) { selectedRound = r.dataset.round; renderCheck(); }
+    if (r) { flushTicks(); selectedRound = r.dataset.round; syncTicks(); renderCheck(); }
 });
+
+// v7.2: only the round on screen is followed (shell.js syncTicks). The other rounds' buttons show their progress as last
+// seen here, or none until they are opened.
+const roundSeen = new Map();   // round id -> records verified when last on screen
 
 function renderRoundPicker() {
     const el = $("check-rounds");
     const open = openRounds();
     const cur = curRound();
     if (!open.length) {
-        el.innerHTML = `<div class="empty-state">No check round is running.${can("check", "rounds") ? ` Use <b>Start new round</b> and pick a venue or an item to check.` : " Ask an Admin / Co-Admin to start one for your venue."}</div>`;
+        el.innerHTML = `<div class="empty-state">No check round is running.${can("check", "roundStart") ? ` Use <b>Start new round</b> and pick a venue or an item to check.` : " Ask an Admin / Co-Admin to start one for your venue."}</div>`;
         return;
     }
     el.innerHTML = `<span class="muted small">Open rounds</span>` + open.map(r => {
         const scope = roundScope(r);
-        const done = scope.filter(a => checks[`${r.id}_${a.id}`] && checks[`${r.id}_${a.id}`].checked).length;
+        const here = ticksReady(r.id);
+        if (here) roundSeen.set(r.id, scope.filter(a => checks[`${r.id}_${a.id}`] && checks[`${r.id}_${a.id}`].checked).length);
+        const done = roundSeen.get(r.id);
         return `<button type="button" class="round-chip ${cur && cur.id === r.id ? "active" : ""}" data-round="${esc(r.id)}">
-            <b>${esc(r.venue)}</b><span>${esc(r.name)}</span>${stockNotReady() ? "" : progressHtml(done, scope.length)}</button>`;
+            <b>${esc(r.venue)}</b><span>${esc(r.name)}</span>${stockNotReady() || done === undefined ? "" : `<span${here ? "" : ` title="As last seen on this device"`}>${progressHtml(done, scope.length)}</span>`}</button>`;
     }).join("");
 }
 
@@ -720,6 +732,7 @@ function renderRoundBanner() {
             <span>Started ${fmtDateTime(r.startedAt)} by ${esc(r.startedByName || r.startedBy)}</span></div>`;
     // P6: no counts from an empty list while the stock is loading (and no Finish button: a finish would save 0 of 0)
     if (stockNotReady()) { el.innerHTML = head + `<div class="stat"><span class="muted">${invError ? "Stock list not loaded" : "Loading stock…"}</span></div>`; return; }
+    if (!ticksReady(r.id)) { el.innerHTML = head + `<div class="stat"><span class="muted">Loading ticks…</span></div>`; return; }   // v7.2: no counts before this round's ticks are here
     const scope = roundScope(r);
     const done = scope.filter(x => isChecked(x.id)).length;
     const pending = discrepancies.filter(d => d.status === "pending" && scope.some(a => a.id === d.assetId)).length;
@@ -729,28 +742,118 @@ function renderRoundBanner() {
         ${progressHtml(done, scope.length)}
         <div class="stat"><b>${scope.length - done}</b><span>still to check</span></div>
         <div class="stat"><b>${pending}</b><span>discrepancies pending</span></div>
-        ${can("check", "rounds") ? `<button type="button" class="btn btn-ok btn-sm" onclick="finishRound()">Finish round</button>` : ""}`;
+        ${can("check", "roundFinish") ? `<button type="button" class="btn btn-ok btn-sm" data-do="finishRound" ${seesAllStock() ? "" : `disabled title="${esc(allStockOnly())}"`}>Finish round</button>` : ""}`;
 }
 
 async function toggleCheck(id, on) {
     const r = curRound();
     if (!tabOn("check") || !r) return;
-    try {
-        // A merge that only touches this asset's tick, so people ticking the same record at once don't clash.
-        const shard = tickShard(id, r.shards);
-        await store.commit([{ op: "merge", col: "checkTicks", id: `${r.id}_${shard}`, data: { roundId: r.id, shard, last: id,
-            ticks: { [id]: { checked: !!on, at: nowIso(), by: myEmail(), byName: myName(), byUid: authUser.uid } } } }]);
-    } catch (err) { toast(friendlyError(err), "err"); renderCheck(); }
+    // v7.2: the tick shows at once and is saved with the others made in the same moment (flushTicks).
+    const key = `${r.id}_${id}`, t = { checked: !!on, at: nowIso(), by: myEmail(), byName: myName(), byUid: authUser.uid };
+    tickWaiting.set(key, { r: { id: r.id, shards: r.shards }, id, t });
+    checks[key] = { roundId: r.id, assetId: id, ...t };
+    paintTicks([id]);
+    clearTimeout(tickTimer);
+    if (!tickFirst) tickFirst = Date.now();
+    tickTimer = setTimeout(flushTicks, Math.max(0, Math.min(TICK_WAIT, tickFirst + TICK_MAX_WAIT - Date.now())));
+}
+// v7.2: ticks made within a moment of each other are saved together: one write per tick record (about 200 assets) instead
+// of one per tick, so everyone else on the page gets one update instead of ten. Each write is a merge that touches only the
+// ticks it names, so people ticking the same record at once don't clash. The database rules before v7.3 accept one tick per
+// write: a refused group is saved tick by tick, as before.
+const TICK_WAIT = 700, TICK_MAX_WAIT = 2500, TICK_GROUP = 6;     // the rules take up to 10; 6 stays well inside their work limit per save
+const tickWaiting = new Map();   // `${roundId}_${assetId}` -> a tick not saved yet
+const tickSaving = new Map();    // ... being saved now
+const ticksUnsaved = () => new Set([...tickWaiting.keys(), ...tickSaving.keys()]).size;
+let tickTimer = 0, tickFirst = 0, tickRefused = 0, tickBusy = Promise.resolve(null);
+const tickOp = (r, shard, list) => ({ op: "merge", col: "checkTicks", id: `${r.id}_${shard}`, data: { roundId: r.id, shard, last: list[list.length - 1].id,
+    ...(list.length > 1 ? { many: list.map(x => x.id) } : {}), ticks: Object.fromEntries(list.map(x => [x.id, x.t])) } });
+function flushTicks() {
+    clearTimeout(tickTimer); tickTimer = 0; tickFirst = 0;
+    const list = [...tickWaiting.entries()];
+    if (!list.length) return tickBusy;                 // (still saving the ones before: the same answer)
+    tickWaiting.clear();
+    list.forEach(([k, x]) => tickSaving.set(k, x));
+    const shards = new Map();
+    list.forEach(([, x]) => { const n = tickShard(x.id, x.r.shards), k = `${x.r.id}_${n}`; if (!shards.has(k)) shards.set(k, { r: x.r, n, list: [] }); shards.get(k).list.push(x); });
+    const save = async (r, n, part) => {
+        if (part.length > 1 && tickRefused < 2) {
+            try { await store.commit([tickOp(r, n, part)]); return; }
+            catch (err) { if (!err || err.code !== "permission-denied") throw err; tickRefused++; }
+        }
+        for (const x of part) await store.commit([tickOp(r, n, [x])]);
+    };
+    const go = async () => {
+        let failed = null;       // the answer: null when every tick was saved, else the reason
+        for (const g of shards.values()) for (let i = 0; i < g.list.length; i += TICK_GROUP) {
+            try { await save(g.r, g.n, g.list.slice(i, i + TICK_GROUP)); } catch (err) { failed = err; }
+        }
+        list.forEach(([k, x]) => { if (tickSaving.get(k) === x) tickSaving.delete(k); });
+        if (failed) { toast(friendlyError(failed), "err"); if (typeof reloadTicks === "function") reloadTicks(); }   // show what is really stored
+        return failed;
+    };
+    // one after another, so an untick can never be overtaken by the tick before it
+    return tickBusy = tickBusy.then(go);
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) flushTicks(); });
+if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("pagehide", () => flushTicks());
+
+// v7.2: ticks that came in (own or others'): only those rows and the progress bars around them are redrawn.
+const PAINT_MAX = 60;
+function paintTicks(ids) {
+    const ctx = treeCtx.check, host = $("check-container");
+    if (currentView !== "check" || checkTab !== "current" || !host) return;
+    if (!ctx || !curRound() || ids.length > PAINT_MAX || $("check-unchecked").checked || !host.querySelector(".rack-loc")) return renderCheck();
+    const want = new Set(ids), locs = new Map();
+    inventory.forEach(a => {
+        if (!want.has(a.id)) return;
+        const s = dv(a.itemSpace) || UNASSIGNED, l = dv(a.itemLocation) || UNASSIGNED;
+        locs.set(JSON.stringify([s, l]), [s, l]);
+    });
+    host.querySelectorAll(".check-box").forEach(box => {
+        if (!want.has(box.dataset.id)) return;
+        const t = checks[tickId(box.dataset.id)], done = !!(t && t.checked), tr = box.closest("tr"), by = tr.querySelector(".check-by");
+        box.checked = done;
+        tr.classList.toggle("is-checked", done);
+        if (by) by.textContent = done ? `✓ ${t.byName || t.by} · ${fmtDateTime(t.at)}` : "";
+    });
+    const bar = (el, list) => { const p = el && el.querySelector(".progress"); if (p) p.outerHTML = progressHtml(list.filter(a => isChecked(a.id)).length, list.length); };
+    host.querySelectorAll(".rack-loc").forEach(box => {
+        const s = box.dataset.space, l = box.dataset.loc;
+        if (!locs.has(JSON.stringify([s, l]))) return;
+        const cats = ctx.tree.has(s) && ctx.tree.get(s).get(l);
+        if (!cats) return;
+        bar(box.querySelector(".rack-loc-head"), [...cats.values()].flat());
+        box.querySelectorAll(".rack-cat-head").forEach(h => {
+            const cat = [...cats.keys()].find(c => h.dataset.node === `C|${s}|${l}|${c}`);
+            if (cat === undefined) return;
+            bar(h, cats.get(cat));
+            const subs = subsOf(cats.get(cat));
+            if (subs) h.parentElement.querySelectorAll(".rack-sub-head").forEach(sh => {
+                const k = [...subs.keys()].find(n => sh.dataset.node === `S|${s}|${l}|${cat}|${n}`);
+                if (k !== undefined) bar(sh, subs.get(k));
+            });
+        });
+        const sec = box.closest(".rack-space");
+        if (sec) bar(sec.querySelector(".rack-space-head"), [...ctx.tree.get(s).values()].flatMap(m => [...m.values()].flat()));
+    });
+    renderRoundPicker(); renderRoundBanner();
 }
 
+// v7.3.2 (B9): someone who only sees some categories would start and finish a round over those alone, and History would keep just that.
+const allStockOnly = () => seesAllStock() ? "" : "Only people who see every category can start or finish a check round, or the results would leave out the rest. Ask an Admin.";
+// The assets a round began with (Codex 20), kept in the round as one line of text: moves during the count are then told apart from
+// things that weren't found. A round over more than SCOPE_MAX assets keeps none and is counted by what is there at the end, as before.
+const SCOPE_MAX = 5000;
 function startCheckRound() {
-    if (!can("check", "rounds")) return;
+    if (!can("check", "roundStart")) return;
+    if (allStockOnly()) return toast(allStockOnly(), "err", 8000);
     const spaces = allSpaces();
     const openBy = new Map(openRounds().map(r => [r.venue, r]));
     const count = s => inventory.filter(a => inVenue(a, s)).length;
     const cats = uniq(inventory.filter(a => !RETIRED.includes(a.condition)).map(a => a.category).filter(Boolean)).sort((x, y) => byNum(x, y));
     const itemCount = (c, m) => inventory.filter(a => inItemScope(a, c, m)).length;
-    const month = new Date().toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    const month = new Date().toLocaleDateString("en-GB", { timeZone: SG, month: "long", year: "numeric" });
     showModal({
         title: "Start a new check round", size: "sm", body: `
         <form id="nr-form" class="form-stack" novalidate>
@@ -793,7 +896,7 @@ function startCheckRound() {
                 root.querySelector("#nr-note").innerHTML = r ? `<b>${esc(venue.value)}</b> already has “${esc(r.name)}” open. Starting a new round finishes that one first and saves it to History.`
                     : "Only assets in this venue are counted. Other venues can run their own rounds at the same time.";
             });
-            root.querySelector("#nr-form").addEventListener("submit", async e => {
+            onSubmit(root.querySelector("#nr-form"), async e => {
                 e.preventDefault();
                 const err = m => { const p = root.querySelector("#nr-error"); p.textContent = m; p.classList.remove("hidden"); };
                 const item = byItem();
@@ -801,18 +904,19 @@ function startCheckRound() {
                 if (!v) return err(item ? "Choose the category to check." : "Choose the venue to check.");
                 if (!name) return err("Give the round a name.");
                 if (stockNotReady()) return err(stockNotReady());   // P6: the round's size and the one it replaces come from the stock list
-                const total = item ? itemCount(cat.value, model.value) : count(v);
+                const mine = inventory.filter(a => item ? inItemScope(a, cat.value, model.value) : inVenue(a, v)), total = mine.length;
                 try {
                     const prev = openBy.get(v);
                     if (prev) await finishRound(prev, true);
                     const id = store.newId("audits");
                     await commitOps([
-                        { op: "set", col: "audits", id, data: { name, venue: v, ...(item ? { scopeType: "item", category: cat.value, model: model.value } : {}), status: "open", shards: tickRecords(total), startedBy: myEmail(), startedByName: myName(), startedAt: nowIso() } },
+                        { op: "set", col: "audits", id, data: { name, venue: v, ...(item ? { scopeType: "item", category: cat.value, model: model.value } : {}), status: "open", shards: tickRecords(total), ...(total && total <= SCOPE_MAX ? { scopeIds: mine.map(a => a.id).join(",") } : {}), startedBy: myEmail(), startedByName: myName(), startedAt: nowIso() } },
                         makeLog("Check round started", { label: `${v} · ${name}` }, [], `${plural(total, "record")} to check`)
                     ]);
                     selectedRound = id;
                     checkTab = "current";
                     closeDynModal();
+                    if (currentView === "check") renderCheck();
                     toast(`Round started for ${v}`);
                 } catch (er) { err(friendlyError(er)); }
             });
@@ -856,42 +960,68 @@ async function roundLines(r) {
     return (await roundLinesRead.get(r.id)).slice();
 }
 
+// What a round comes to with these ticks: { items (counted), done, moved (began in the round, somewhere else or retired now, not ticked),
+// arrived (came in after it started, not ticked: a number) }.
+function roundResult(r, ticks) {
+    const now = roundScope(r), here = new Set(now.map(a => a.id));
+    const began = r.scopeIds ? new Set(r.scopeIds.split(",")) : null;
+    const tick = a => { const t = ticks[`${r.id}_${a.id}`]; return t && t.checked ? t : null; };
+    const line = (a, extra) => { const t = tick(a); return { id: a.id, label: assetLabel(a), model: equipName(a), category: a.category || "", location: dv(a.itemLocation), condition: a.condition,
+        qty: units(a), checked: !!t, by: t ? (t.byName || t.by) : "", at: t ? t.at : "", ...(extra || {}) }; };
+    const order = (x, y) => byNum(x.location, y.location) || byNum(x.label, y.label);
+    const gone = began ? inventory.filter(a => began.has(a.id) && !here.has(a.id)) : [];
+    const items = [...now.filter(a => !began || began.has(a.id) || tick(a)), ...gone.filter(tick)].map(a => line(a)).sort(order);
+    return { items, done: items.filter(i => i.checked).length, arrived: began ? now.filter(a => !began.has(a.id) && !tick(a)).length : 0,
+        moved: gone.filter(a => !tick(a)).map(a => line(a, { moved: RETIRED.includes(a.condition) ? a.condition : `now in ${dv(a.itemSpace) || UNASSIGNED}` })).sort(order) };
+}
 // Freeze the round's results into its audit record (History), then clear its ticks.
 async function finishRound(round, silent) {
     const r = round || curRound();
-    if (!r || !can("check", "rounds")) return;
+    if (!r || !can("check", "roundFinish")) return;
     // P6: before the stock list has loaded (or when it failed to load) the round's scope is empty: a finish would freeze
     // it as 0 of 0 and delete every tick.
     const wait = stockNotReady();
     if (wait) { if (silent) throw new Error(wait); toast(wait, "err"); return; }
-    const scope = roundScope(r);
-    const tick = a => checks[`${r.id}_${a.id}`];
-    const done = scope.filter(a => tick(a) && tick(a).checked).length;
+    if (allStockOnly()) { if (silent) throw new Error(allStockOnly()); toast(allStockOnly(), "err", 8000); return; }
+    // v7.2: waiting ticks are saved first, and a round that isn't the one on screen has its ticks read now.
+    let ticks = checks;
+    try {
+        const bad = await flushTicks();
+        if (bad) throw bad;                  // Codex 21: a tick that couldn't be saved must not end up as "not found"
+        if (!ticksReady(r.id)) ticks = tickMap(await store.getAll("checkTicks", { where: [["roundId", "==", r.id]] }));
+    } catch (er) { const m = `Some ticks couldn't be saved or loaded, so nothing was finished: ${friendlyError(er)}`; if (silent) throw new Error(m); toast(m, "err"); return; }
+    if (ticks === checks) ticks = { ...checks };
+    const seen = roundResult(r, ticks), left = seen.items.length - seen.done;
     if (!silent && !(await uiConfirm({ title: `Finish “${r.name}” for ${r.venue}?`, confirmText: "Finish & save to History",
-        message: `${done} of ${scope.length} records verified. ${scope.length - done ? `${scope.length - done} will be recorded as not found.` : "Everything was found."}\nThe summary is saved to History and can be downloaded as a PDF.` }))) return;
-    const items = scope.map(a => {
-        const t = tick(a);
-        return { id: a.id, label: assetLabel(a), model: equipName(a), category: a.category || "", location: dv(a.itemLocation), condition: a.condition,
-            qty: units(a), checked: !!(t && t.checked), by: t && t.checked ? (t.byName || t.by) : "", at: t && t.checked ? t.at : "" };
-    }).sort((x, y) => byNum(x.location, y.location) || byNum(x.label, y.label));
+        message: `${seen.done} of ${seen.items.length} records verified. ${left ? `${left} will be recorded as not found.` : "Everything was found."}${seen.moved.length ? `\n${plural(seen.moved.length, "record")} moved away or retired during the check, listed on their own, not as not found.` : ""}${seen.arrived ? `\n${plural(seen.arrived, "record")} came in after the round started and ${seen.arrived === 1 ? "is" : "are"} not counted.` : ""}\nTicks made until you press Finish still count. The summary is saved to History and can be downloaded as a PDF.` }))) return;
     // Only pending reports stay live now, so count this round's reports (any status) with one read of just those.
     let roundDisc = discrepancies;
     try { roundDisc = await store.getAll("discrepancies", { where: [["at", ">=", String(r.startedAt)]] }); } catch (e) { /* not allowed to list them: use what's loaded */ }
-    const disc = roundDisc.filter(d => scope.some(a => a.id === d.assetId) && String(d.at) >= String(r.startedAt)).length;
+    const inRound = new Set([...seen.items, ...seen.moved].map(i => i.id));
+    const disc = roundDisc.filter(d => inRound.has(d.assetId) && String(d.at) >= String(r.startedAt)).length;
     // B5: a round whose lines fit in its own record is finished as before (one record, readable by every app version).
     // A bigger one keeps the totals in the round and its lines in part records beside it, in the same batch (all or
     // nothing): those need the auditLines database rules (v6.8).
     const closing = { status: "closed", closedBy: myEmail(), closedByName: myName(), closedAt: nowIso() };
-    const summary = { total: items.length, checked: done, discrepancies: disc };
-    const tail = [makeLog("Check round finished", { label: `${r.venue} · ${r.name}` }, [], `${done}/${items.length} verified${items.length - done ? `, ${items.length - done} not found` : ""}`)];
-    for (let n = 0; n < (r.shards || 1); n++) tail.push({ op: "delete", col: "checkTicks", id: `${r.id}_${n}` });
-    const inline = jsonBytes(items) <= ROUND_LINES.inlineMax;
-    const parts = inline ? [] : splitLines(items);
-    const ops = inline ? [{ op: "update", col: "audits", id: r.id, data: { ...closing, summary: { ...summary, items } } }, ...tail]
-        : [{ op: "update", col: "audits", id: r.id, data: { ...closing, summary: { ...summary, parts: parts.length } } },
-            ...parts.map((p, n) => ({ op: "set", col: "auditLines", id: `${r.id}_${n}`, data: { roundId: r.id, part: n, items: p } })), ...tail];
+    const tail = [makeLog("Check round finished", { label: `${r.venue} · ${r.name}` }, [], `${seen.done}/${seen.items.length} verified${left ? `, ${left} not found` : ""}`)];
+    const tickIds = Array.from({ length: r.shards || 1 }, (_, n) => `${r.id}_${n}`);
+    // Codex 21: the round and its ticks are read inside the save that closes it, so a tick that lands while this window is open is
+    // counted, and one that comes later is refused, never lost in between. 1 read for the round and 1 per 200 assets.
+    let inline = true, last = null;
+    const finish = oldWay => ({ op: "read", reads: [["audits", r.id], ...tickIds.map(id => ["checkTicks", id])], build: ([round, ...docs]) => {
+        if (!round || round.status !== "open") throw Object.assign(new Error("This round is not open any more."), { code: "permission-denied" });   // told apart below, as when the rules refuse it
+        const { items, done, moved, arrived } = last = roundResult(r, tickMap(docs.filter(Boolean)));
+        const summary = { total: items.length, checked: done, discrepancies: disc, ...(moved.length ? { moved: moved.length } : {}), ...(arrived ? { arrived } : {}) };
+        const lines = items.concat(moved), size = jsonBytes(lines);
+        inline = size <= ROUND_LINES.inlineMax; last.size = size;
+        const parts = inline || oldWay ? [] : splitLines(lines), close = { ...closing, ...(round.scopeIds ? { scopeIds: "" } : {}) };
+        return [{ op: "update", col: "audits", id: r.id, data: { ...close, summary: { ...summary, ...(parts.length ? { parts: parts.length } : { items: lines }) } } },
+            ...parts.map((p, n) => ({ op: "set", col: "auditLines", id: `${r.id}_${n}`, data: { roundId: r.id, part: n, items: p } })),
+            ...tickIds.map(id => ({ op: "delete", col: "checkTicks", id }))];
+    } });
+    const saved = () => { if (!silent) toast(`Round finished: ${last ? `${last.done} of ${last.items.length} verified, ` : ""}saved to History`); };
     try {
-        try { await commitOps(ops); }
+        try { await commitOps([finish(false), ...tail]); }
         catch (er) {
             if (!(er && er.code === "permission-denied")) throw er;
             // P5: refused also when someone else finished this round meanwhile (the rules only let an open round close):
@@ -911,14 +1041,14 @@ async function finishRound(round, silent) {
             }
             // B5: the round is still open, so the database rules from before v6.8 refused the part records. Nothing was saved.
             // Lines that may still fit one record are saved the v6.7 way (one more try, this path only).
-            if (!inline && jsonBytes(items) <= ROUND_LINES.oldMax) {
-                try { await commitOps([{ op: "update", col: "audits", id: r.id, data: { ...closing, summary: { ...summary, items } } }, ...tail]); if (!silent) toast(`Round finished - saved to History`); return; }
+            if (!inline && last && last.size <= ROUND_LINES.oldMax) {
+                try { await commitOps([finish(true), ...tail]); saved(); return; }
                 catch (e2) { /* too big for one record after all: say what to do */ }
             }
             if (!inline) throw new Error("This round is too big to save until the new database rules are published. Ask the Admin to publish them, then finish the round again. Nothing is lost: the ticks are kept.");
             throw er;
         }
-        if (!silent) toast(`Round finished - saved to History`);
+        saved();
     } catch (er) { if (silent) throw er; toast(friendlyError(er), "err", 10000); }
 }
 
@@ -941,7 +1071,7 @@ function renderCheckHistory() {
                 <td><div class="who">${fmtDate(r.closedAt)}<span>${esc(r.closedByName || r.closedBy)}</span></div></td>
                 <td>${progressHtml(s.checked, s.total)} <span class="muted small">${pct}%</span></td>
                 <td>${s.total - s.checked ? `<span class="st st-missing">${s.total - s.checked}</span>` : `<span class="st st-ok">0</span>`}</td>
-                <td>${s.discrepancies || 0}</td>
+                <td>${num0(s.discrepancies)}</td>
                 <td class="nowrap"><button type="button" class="btn btn-sm" data-hist="view" data-id="${esc(r.id)}">View</button>
                     <button type="button" class="btn btn-sm" data-hist="pdf" data-id="${esc(r.id)}">PDF</button>
                     ${can("check", "deleteHistory") ? `<button type="button" class="btn btn-danger btn-sm" data-hist="delete" data-id="${esc(r.id)}">Delete</button>` : ""}</td>
@@ -988,10 +1118,11 @@ async function viewRound(r) {
     showModal({
         title: `${esc(r.venue)} · ${esc(r.name)}`, size: "lg", body: `
         <div class="round-banner flat">
-            <div class="stat"><b>${s.checked} / ${s.total}</b><span>verified</span></div>
+            <div class="stat"><b>${num0(s.checked)} / ${num0(s.total)}</b><span>verified</span></div>
             ${progressHtml(s.checked, s.total)}
             <div class="stat"><b>${s.total - s.checked}</b><span>not found</span></div>
-            <div class="stat"><b>${s.discrepancies || 0}</b><span>discrepancies</span></div>
+            <div class="stat"><b>${num0(s.discrepancies)}</b><span>discrepancies</span></div>
+            ${s.moved ? `<div class="stat"><b>${num0(s.moved)}</b><span>moved during the check</span></div>` : ""}${s.arrived ? `<div class="stat"><b>${num0(s.arrived)}</b><span>came in after it started, not counted</span></div>` : ""}
             <div class="stat"><span>Started ${fmtDateTime(r.startedAt)} · ${esc(r.startedByName || r.startedBy)}</span><span>Finished ${fmtDateTime(r.closedAt)} · ${esc(r.closedByName || r.closedBy)}</span></div>
         </div>
         ${Object.keys(byLoc).sort(byNum).map(loc => `<h4 class="hist-loc">${esc(loc)}</h4>
@@ -999,7 +1130,7 @@ async function viewRound(r) {
             <thead><tr><th>Asset</th><th>Model</th><th>Condition</th><th>Result</th><th>Checked by</th></tr></thead>
             <tbody>${byLoc[loc].map(i => `<tr><td><b>${esc(i.label)}</b>${i.qty > 1 ? ` <span class="muted small">× ${i.qty}</span>` : ""}</td><td>${esc(i.model)}</td>
                 <td><span class="pill ${condClass(i.condition)}">${esc(i.condition)}</span></td>
-                <td>${i.checked ? `<span class="st st-ok">Verified</span>` : `<span class="st st-missing">Not found</span>`}</td>
+                <td>${i.checked ? `<span class="st st-ok">Verified</span>` : i.moved ? `<span class="st">Moved: ${esc(i.moved)}</span>` : `<span class="st st-missing">Not found</span>`}</td>
                 <td class="muted small">${i.checked ? `${esc(i.by)} · ${fmtDateTime(i.at)}` : "—"}</td></tr>`).join("")}</tbody></table></div></div>`).join("")}
         <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Close</button><button type="button" class="btn btn-primary" id="vr-pdf">Download PDF</button></div>`,
         onMount(root) { root.querySelector("#vr-pdf").addEventListener("click", async () => { try { await buildAuditPdf(r); toast("PDF ready"); } catch (er) { toast(friendlyError(er), "err"); } }); }
@@ -1011,10 +1142,10 @@ async function buildAuditPdf(r) {
     const rep = await newReport({ title: `Inventory Check · ${r.venue}`, orientation: "portrait", meta: [
         `Round: ${r.name}`, `${pdfDate(r.startedAt)} - ${pdfDate(r.closedAt)}` ] });
     const pct = s.total ? Math.round(s.checked * 100 / s.total) : 0;
-    rep.facts([[r.scopeType === "item" ? "Item" : "Venue", r.venue], ["Verified", `${s.checked} / ${s.total}`], ["Completion", `${pct}%`], ["Not found", String(s.total - s.checked)], ["Discrepancies", String(s.discrepancies || 0)],
+    rep.facts([[r.scopeType === "item" ? "Item" : "Venue", r.venue], ["Verified", `${num0(s.checked)} / ${num0(s.total)}`], ["Completion", `${pct}%`], ["Not found", String(s.total - s.checked)], ["Discrepancies", String(s.discrepancies || 0)], ...(s.moved ? [["Moved during the check", String(num0(s.moved))]] : []),
         ["Started", pdfDate(r.startedAt, true)], ["Started by", r.startedByName || r.startedBy], ["Finished", pdfDate(r.closedAt, true)], ["Finished by", r.closedByName || r.closedBy]]);
     const lines = await roundLines(r);
-    const missing = lines.filter(i => !i.checked);
+    const missing = lines.filter(i => !i.checked && !i.moved);
     if (missing.length) {
         rep.heading(`Not found (${missing.length})`);
         rep.table({ head: [["Location", "Asset", "Model", "Category", "Condition", "Qty"]],
@@ -1023,7 +1154,7 @@ async function buildAuditPdf(r) {
     }
     rep.heading(`All records (${lines.length})`);
     rep.table({ head: [["Location", "Asset", "Model", "Condition", "Result", "Checked by", "When"]],
-        body: lines.map(i => [i.location, i.label + (i.qty > 1 ? ` (x${i.qty})` : ""), i.model, i.condition, i.checked ? "Verified" : "NOT FOUND", i.by || "-", i.at ? pdfDate(i.at, true) : "-"].map(pdfText)),
+        body: lines.map(i => [i.location, i.label + (i.qty > 1 ? ` (x${i.qty})` : ""), i.model, i.condition, i.checked ? "Verified" : i.moved ? `Moved: ${i.moved}` : "NOT FOUND", i.by || "-", i.at ? pdfDate(i.at, true) : "-"].map(pdfText)),
         didParseCell: d => { if (d.section === "body" && d.column.index === 4 && d.cell.raw === "NOT FOUND") { d.cell.styles.textColor = [201, 54, 54]; d.cell.styles.fontStyle = "bold"; } },
         columnStyles: { 0: { cellWidth: 26 }, 1: { cellWidth: 34, fontStyle: "bold" }, 4: { cellWidth: 22 }, 6: { cellWidth: 30 } } });
     return rep.save(`Inventory_Check_${String(r.venue).replace(/[^A-Za-z0-9]+/g, "_")}_${String(r.closedAt || r.startedAt).slice(0, 10)}.pdf`);
@@ -1038,16 +1169,17 @@ function openDiscrepancy(id) {
     const a = assetById(id);
     if (!a || !can("check", "report")) return;
     if (pendingDiscFor(id)) return toast("This asset already has a report waiting for review");
+    const onLoan = loanedUnits(a);              // B29: pieces lent out are not on the shelf, and not missing either
     showModal({
         title: `Report discrepancy · ${esc(assetLabel(a))}`, body: `
         <form id="dc-form" class="form-stack" novalidate>
-            <div class="ticket-summary"><div class="asset-cell"><b>${esc(assetLabel(a))}</b><span>${esc(a.brand)} ${esc(a.model)} · ${esc(a.category)}${isGeneral(a) ? ` · ${a.qty} pcs` : ""}</span>
+            <div class="ticket-summary"><div class="asset-cell"><b>${esc(assetLabel(a))}</b><span>${esc(a.brand)} ${esc(a.model)} · ${esc(a.category)}${isGeneral(a) ? ` · ${num0(a.qty)} pcs` : ""}</span>
                 <span>Recorded at ${esc([dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › ") || "no location")} · ${esc(a.condition)}</span></div></div>
             <label class="radio-row box"><input type="checkbox" id="dc-missing"> <span><b>I can't find this asset</b> - mark it as Missing</span></label>
             <p class="muted small" style="margin:0">Otherwise, change whatever is different from what you see. Only changed fields are sent for review.</p>
             <div class="form-grid" id="dc-fields">
-                <div class="field"><label for="dc-cond">Condition</label><select id="dc-cond">${condOptions(a.condition)}</select></div>
-                ${isGeneral(a) ? `<div class="field"><label for="dc-qty">Counted quantity</label><input type="number" id="dc-qty" min="0" value="${esc(a.qty)}"></div>`
+                <div class="field"><label for="dc-cond">Condition</label><select id="dc-cond">${condOptions(a.condition, "", NEEDS_FORM.filter(c => c !== a.condition))}</select><span class="muted small">Broken? Use “Report a faulty item” instead.</span></div>
+                ${isGeneral(a) ? `<div class="field"><label for="dc-qty">Counted quantity</label><input type="number" id="dc-qty" min="${onLoan ? 0 : 1}" value="${esc(units(a) - onLoan)}">${onLoan ? `<span class="muted small">Count what is here. The ${onLoan} on loan ${onLoan === 1 ? "is" : "are"} added for you.</span>` : ""}</div>`
                     : canViewCol("serialNo") ? `<div class="field"><label for="dc-serial">Serial no</label><input type="text" id="dc-serial" class="mono" value="${esc(dv(a.serialNo))}"></div>` : `<div></div>`}
                 ${placeFields("dc", dv(a.itemSpace), dv(a.itemLocation), { space: "Found in space", location: "Found at location" })}
                 <div class="field span2"><label for="dc-remarks">Remarks</label><input type="text" id="dc-remarks" value="${esc(dv(a.remarks))}"></div>
@@ -1059,7 +1191,7 @@ function openDiscrepancy(id) {
         onMount(root) {
             const missing = root.querySelector("#dc-missing");
             missing.addEventListener("change", () => root.querySelectorAll("#dc-fields input, #dc-fields select").forEach(el => { el.disabled = missing.checked; }));
-            root.querySelector("#dc-form").addEventListener("submit", async e => {
+            onSubmit(root.querySelector("#dc-form"), async e => {
                 e.preventDefault();
                 const err = m => { const p = root.querySelector("#dc-error"); p.textContent = m; p.classList.remove("hidden"); };
                 const note = root.querySelector("#dc-note").value.trim();
@@ -1070,7 +1202,10 @@ function openDiscrepancy(id) {
                 if (isMissing) proposed.condition = "Missing";
                 else {
                     const vals = { condition: val("#dc-cond"), qty: val("#dc-qty"), itemSpace: val("#dc-space"), itemLocation: val("#dc-loc"), serialNo: val("#dc-serial"), remarks: val("#dc-remarks") };
-                    DISC_FIELDS.forEach(k => { if (vals[k] !== undefined && dv(vals[k]) !== dv(a[k])) proposed[k] = k === "qty" ? Math.max(0, parseInt(vals[k], 10) || 0) : vals[k]; });
+                    // B34: an empty or zero count is asked about, never read as "none left"
+                    if (vals.qty !== undefined && !(onLoan ? /^\d{1,5}$/ : /^[1-9]\d{0,4}$/).test(vals.qty)) return err("Type the number you counted (1 or more). If there are none at all, tick “I can't find this asset”.");
+                    if (vals.qty !== undefined) vals.qty = +vals.qty + onLoan;
+                    DISC_FIELDS.forEach(k => { if (vals[k] !== undefined && (k === "qty" ? +vals.qty !== units(a) : dv(vals[k]) !== dv(a[k]))) proposed[k] = k === "qty" ? +vals.qty : vals[k]; });
                 }
                 if (!Object.keys(proposed).length) return err("Change at least one field, or tick “I can't find this asset”.");
                 const id = store.newId("discrepancies");
@@ -1091,6 +1226,27 @@ function openDiscrepancy(id) {
     });
 }
 
+// S8, B34, Codex 18: what a report would really do to the stored asset. A report names an asset and carries what its writer saw;
+// the reviewer sees the real asset, its values now, and is told where the two differ or paperwork is open.
+function discCheck(d, a) {
+    const p = Object.fromEntries(Object.entries(d.proposed || {}).filter(([k]) => DISC_FIELDS.includes(k)));
+    if (p.qty !== undefined) p.qty = +p.qty;
+    const warn = [], stop = [];
+    if (!a) return { p, warn, stop: ["This asset is no longer in the inventory. Reject the report instead."] };
+    if (d.assetLabel && lc(d.assetLabel) !== lc(assetLabel(a))) warn.push(`The report calls it “${d.assetLabel}”, but it would change ${assetLabel(a)} (${[a.brand, a.model].filter(Boolean).join(" ")}).`);
+    Object.keys(p).forEach(k => { const was = dv((d.current || {})[k]).trim(), now = dv(a[k]).trim(); if (d.current && was !== now) warn.push(`${FIELD_LABEL[k] || k} was ${was || "blank"} when reported and is ${now || "blank"} now.`); });
+    const l = openLoanFor(a.id), t = openTicketFor(a.id);
+    if (loanedUnits(a)) { if (p.qty !== undefined) warn.push(`${plural(loanedUnits(a), "piece")} of it ${loanedUnits(a) === 1 ? "is" : "are"} on loan now. The number above counts them too.`); }
+    else if (l) warn.push(`It is on an open loan to ${loanWho(l)}.`);
+    if (t) warn.push(`It has an open fault report (${stageLabel(t.stage)}).`);
+    if (p.qty !== undefined) { if (!isGeneral(a)) delete p.qty; else { const bad = qtyProblem(a, p.qty); if (bad) stop.push(bad); } }
+    if (p.condition !== undefined && p.condition !== a.condition) {
+        if (NEEDS_FORM.includes(p.condition)) stop.push(`${p.condition} needs its own form (a loan or a fault report), so it can't be set from here.`);
+        else if (!CONDITIONS.includes(p.condition)) stop.push(`“${p.condition}” is not a condition in use.`);
+    }
+    return { p, warn, stop };
+}
+
 function diffList(d) {
     return Object.entries(d.proposed || {}).map(([k, v]) =>
         `<div class="diff"><span>${esc(FIELD_LABEL[k] || k)}</span> <s>${esc((d.current || {})[k] || "∅")}</s> → <b>${esc(v || "∅")}</b></div>`).join("");
@@ -1104,14 +1260,14 @@ function renderReview() {
         el.innerHTML = list.length ? `<div class="review-panel"><h3>Discrepancies to review <span class="count">${list.length}</span></h3>
             <div class="panel"><div class="table-scroll"><table class="data-table">
                 <thead><tr><th>Asset</th><th>Reported</th><th>Suggested change</th><th>Note</th><th></th></tr></thead>
-                <tbody>${list.map(d => `<tr>
-                    <td><div class="asset-cell"><b>${esc(d.assetLabel)}</b><span>${esc(d.brand)} ${esc(d.model)} · ${esc(d.category)}</span>${assetById(d.assetId) ? "" : `<span class="warn-text">asset no longer in inventory</span>`}</div></td>
+                <tbody>${list.map(d => { const a = assetById(d.assetId), ck = discCheck(d, a); return `<tr>
+                    <td><div class="asset-cell"><b>${esc(a ? assetLabel(a) : d.assetLabel)}</b><span>${a ? `${esc(a.brand)} ${esc(a.model)} · ${esc(a.category)}` : `${esc(d.brand)} ${esc(d.model)} · ${esc(d.category)}`}</span>${a ? `<span>Now: ${esc([a.condition, isGeneral(a) && `${num0(a.qty)} pcs`, [dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › ")].filter(Boolean).join(" · "))}</span>` : ""}${[...ck.warn, ...ck.stop].map(w => `<span class="warn-text">${esc(w)}</span>`).join("")}</div></td>
                     <td><div class="who">${esc(d.byName || d.by)}<span>${fmtDateTime(d.at)}</span></div></td>
                     <td>${d.missing ? `<span class="st st-missing">Reported missing</span>` : ""}${diffList(d)}</td>
                     <td class="desc">${esc(d.note)}</td>
                     <td class="nowrap"><button type="button" class="btn btn-ok btn-sm" data-disc="approve" data-id="${esc(d.id)}">Approve</button>
                         <button type="button" class="btn btn-danger btn-sm" data-disc="reject" data-id="${esc(d.id)}">Reject</button></td>
-                </tr>`).join("")}</tbody>
+                </tr>`; }).join("")}</tbody>
             </table></div></div></div>` : "";
     } else {
         const mine = discrepancies.filter(d => d.byUid === authUser.uid).sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 6);
@@ -1131,19 +1287,23 @@ $("check-review").addEventListener("click", async e => {
     if (!d) return;
     const a = assetById(d.assetId);
     if (b.dataset.disc === "approve") {
-        if (!a) return toast("That asset no longer exists - reject the report instead", "err");
-        const note = await uiConfirm({ title: `Apply change to ${d.assetLabel}?`, confirmText: "Approve & apply", html: true,
-            message: `${d.missing ? "Asset will be marked <b>Missing</b>." : ""}${diffList(d)}`,
+        const ck = discCheck(d, a);
+        if (ck.stop.length) return toast(ck.stop[0], "err", 8000);
+        const seen = { ...a };
+        const note = await uiConfirm({ title: `Apply change to ${assetLabel(a)}?`, confirmText: "Approve & apply", html: true,
+            message: `${ck.warn.map(w => `<p class="warn-text">⚠ ${esc(w)}</p>`).join("")}${d.missing ? "Asset will be marked <b>Missing</b>." : ""}${diffList({ current: seen, proposed: ck.p })}`,
             input: { label: "Note (optional)", placeholder: "e.g. Confirmed on site" } });
         if (note === false) return;
-        const m = wfAssetOps(a, d.proposed || {}, "discrepancies", d.id, "approved");
+        const m = wfAssetOps(assetById(d.assetId) || seen, ck.p, "discrepancies", d.id, "approved");
+        // saved only while the asset still holds what the reviewer was shown, and while nobody else has answered this report
+        m.ops.forEach(o => { o.must = Object.fromEntries(Object.keys(ck.p).map(k => [k, seen[k] === undefined ? "" : seen[k]])); o.mustSay = assetLabel(seen); });
         try {
             await commitOps([
-                { op: "update", col: "discrepancies", id: d.id, data: { status: "approved", reviewedBy: myEmail(), reviewedAt: nowIso(), reviewNote: note || "" } },
+                { op: "update", col: "discrepancies", id: d.id, must: { status: "pending" }, mustSay: "This report", data: { status: "approved", reviewedBy: myEmail(), reviewedAt: nowIso(), reviewNote: note || "" } },
                 ...m.ops,
                 makeLog("Discrepancy approved", a, m.changes, [d.note, note].filter(Boolean).join(" · "), { ticketId: d.id })
             ]);
-            toast(`${d.assetLabel} updated`);
+            toast(`${assetLabel(seen)} updated`);
         } catch (er) { toast(friendlyError(er), "err"); }
     } else {
         const reason = await uiConfirm({ title: `Reject report on ${d.assetLabel}?`, confirmText: "Reject", danger: true,
@@ -1151,7 +1311,7 @@ $("check-review").addEventListener("click", async e => {
         if (!reason) return;
         try {
             await commitOps([
-                { op: "update", col: "discrepancies", id: d.id, data: { status: "rejected", reviewedBy: myEmail(), reviewedAt: nowIso(), reviewNote: reason } },
+                { op: "update", col: "discrepancies", id: d.id, must: { status: "pending" }, mustSay: "This report", data: { status: "rejected", reviewedBy: myEmail(), reviewedAt: nowIso(), reviewNote: reason } },
                 makeLog("Discrepancy rejected", a || { label: d.assetLabel }, [], reason, { ticketId: d.id })
             ]);
             toast("Report rejected");

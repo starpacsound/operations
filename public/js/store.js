@@ -34,10 +34,15 @@ const PLAIN_TX_MAX = 450;
 // Tolerant of an older bundles.js from the browser's cache (no Fv there, so no change can have been made).
 const fvIn = data => !!(Bundles.hasFv && Bundles.hasFv(data));
 const fvToFs = (data, ns) => Bundles.toFs ? Bundles.toFs(data, ns) : data;
+// v7.3 (P7): the database's own time on records people keep a copy of (bundles.js watchKept).
+const stampChg = (o, data, ns) => Bundles.withChg ? Bundles.withChg(o, data, ns) : data;
 function checkStoreOps(ops) {
     if (ops.some(o => o.col === "inventory") && ops.some(o => o.op === "read" || fvIn(o.data)))
         throw new Error("Developer error: a save with inventory changes can't also carry a read step or a list change (Fv). Nothing was saved.");
 }
+// v7.3.2: "only while the record still says ..." (must) on a save without assets: looked at inside the save, 1 extra read.
+const mustAsRead = ops => !ops.some(o => o.must && o.op !== "read") ? ops : ops.map(o => !o.must || o.op === "read" ? o
+    : { op: "read", reads: [[o.col, o.id]], build: ([d]) => { Bundles.checkMust([o], () => d); const { must, mustSay, ...plain } = o; return [plain]; } });
 function checkBuilt(built) {
     if (built.some(o => !o || o.op === "read" || o.col === "inventory" || !o.col || !o.id))
         throw new Error("Developer error: a read step may only build plain writes (no inventory, no read step). Nothing was saved.");
@@ -45,10 +50,19 @@ function checkBuilt(built) {
 }
 // One Firestore transaction: read every listed record (each once), build, then write the plain ops and the built ones.
 // Returns { built } (the ops the read steps built, as written) for the Sheets backup.
+// v7.3: when someone else saves the same record in the same instant, the database judges this save against their newer record
+// before it notices the clash, and may answer "not allowed" (a list that seems to lose the line they just added). The save is
+// then tried again from the newer record, at most twice; a real refusal is refused again and reported as before.
 async function commitReadTx(db, ns, ops) {
-    let built = [];
+    for (let left = 2; ; left--) {
+        const step = { built: [] };
+        try { await readTx(db, ns, ops, step); if (ReadStats.rule) ReadStats.rule(); return { built: step.built }; }   // R9: the rules' look-up for the save itself
+        catch (err) { if (!left || !step.sent || !err || err.code !== "permission-denied") throw err; }
+    }
+}
+async function readTx(db, ns, ops, step) {
     await db.runTransaction(async t => {
-        built = [];
+        const built = step.built = []; step.sent = false;
         const seen = new Map();
         const get = async (col, id) => {
             const key = col + "/" + id;
@@ -69,15 +83,14 @@ async function commitReadTx(db, ns, ops) {
         if (writes.length > PLAIN_TX_MAX) throw new Error(`Too many changes for one save (${writes.length}). Nothing was saved.`);
         writes.forEach(o => {
             const ref = db.collection(o.col).doc(o.id);
-            const data = fvToFs(o.data, ns);
+            const data = stampChg(o, fvToFs(o.data, ns), ns);
             if (o.op === "set") t.set(ref, data);
             else if (o.op === "merge") t.set(ref, data, { merge: true });
             else if (o.op === "update") t.update(ref, data);
             else if (o.op === "delete") t.delete(ref);
         });
+        step.sent = built.length > 0;      // everything was read; a refusal now is about the save
     });
-    if (ReadStats.rule) ReadStats.rule();   // R9: the rules' look-up for the save itself
-    return { built };
 }
 
 // ---------------------------------------------------------------------
@@ -128,6 +141,22 @@ function createFirebaseStore() {
                 out = await res.json();
             } catch (e) { throw new Error("Couldn't reach the Apps Script web app. Check your connection and the URL in config.js."); }
             if (!out.ok) throw new Error(out.error || "Password reset failed");
+            return out;
+        },
+        // v7.3.2: after a temporary password, the script checks with Google that a new password was really chosen and opens the account.
+        // (Earlier the person's own app could clear that mark, also without choosing a password.)
+        async passwordChanged() {
+            const url = String((window.APP_CONFIG && window.APP_CONFIG.sheetsWebAppUrl) || "").trim(), uid = auth.currentUser.uid;
+            const idToken = await auth.currentUser.getIdToken(true);
+            let out = null;
+            if (url) {
+                try { out = await (await fetch(url, { method: "POST", body: JSON.stringify({ action: "passwordChanged", idToken }) })).json(); }
+                catch (e) { throw new Error("Your new password is saved, but the app couldn't finish. Check your connection and press the button again."); }
+                if (out && out.password) { if (out.ok) return; throw new Error(out.error || "Your new password is saved, but the app couldn't finish. Press the button again."); }
+            }
+            // A script from before this version doesn't know the question: the old way, which the old database rules still allow.
+            try { await db.collection("users").doc(uid).update({ mustChangePassword: false, passwordChangedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); }
+            catch (e) { throw new Error("Your new password is saved, but the app couldn't finish. Ask an Admin to check Settings › Release check."); }
         },
         // Signed-in user replaces their password (checks the current / temporary one first).
         async changePassword(current, next) {
@@ -170,7 +199,9 @@ function createFirebaseStore() {
                 cb(rows(s), s.metadata.fromCache);
             }, onErr);
         },
-        getAll: async (col, q) => { const r = rows(await query(col, q).get()); ReadStats.add(col, r.length || 1); if (ReadStats.rule) ReadStats.rule(); return r; },
+        // v7.3.2 (B21): always the database's own answer. Without a connection this fails, instead of returning whatever few records this
+        // browser remembers (an Admin's Rebuild would then have emptied the stock for everyone).
+        getAll: async (col, q) => { const r = rows(await query(col, q).get({ source: "server" })); ReadStats.add(col, r.length || 1); if (ReadStats.rule) ReadStats.rule(); return r; },
         // How many docs match (1 read per 1,000 counted). Null where this SDK build can't count.
         async count(col, q) {
             const ref = query(col, q);
@@ -179,6 +210,7 @@ function createFirebaseStore() {
             return (await ref.count().get()).data().count;
         },
         async getDoc(col, id) { const s = await db.collection(col).doc(id).get(); ReadStats.add(col, 1); if (ReadStats.rule) ReadStats.rule(); return s.exists ? { id: s.id, ...s.data() } : null; },
+        timeOf: ms => firebase.firestore.Timestamp.fromMillis(ms),
         newId: col => db.collection(col).doc().id,
         // ops: [{ op: "set" | "merge" | "update" | "delete", col, id, data }]
         // Atomic up to 450 ops (Firestore caps a batch at 500); bigger jobs (imports) are chunked.
@@ -189,8 +221,8 @@ function createFirebaseStore() {
             checkStoreOps(ops);
             ops = People.stamp(ops);
             let res;
-            if (ops.some(o => o.col === "inventory")) await commitWithBundles(ops, opts && opts.onProgress);
-            else res = await store.commitPlain(ops);
+            if (ops.some(o => o.col === "inventory")) { const r = await commitWithBundles(ops, opts && opts.onProgress); res = { built: (r && r.made) || [] }; }
+            else res = await store.commitPlain(mustAsRead(ops));
             if (ops.some(o => o.col === "users")) await People.afterCommit(store, ops);
             return res || { built: [] };
         },
@@ -201,7 +233,7 @@ function createFirebaseStore() {
                 const batch = db.batch();
                 ops.slice(i, i + 450).forEach(o => {
                     const ref = db.collection(o.col).doc(o.id);
-                    const data = fvToFs(o.data, firebase.firestore);
+                    const data = stampChg(o, fvToFs(o.data, firebase.firestore), firebase.firestore);
                     if (o.op === "set") batch.set(ref, data);
                     else if (o.op === "merge") batch.set(ref, data, { merge: true });
                     else if (o.op === "update") batch.update(ref, data);
@@ -231,7 +263,7 @@ const verifyLinkSettings = () => ({ url: location.origin + location.pathname });
 
 function seedDemo() {
     const day = n => new Date(Date.now() - n * 86400000).toISOString();
-    const dateIn = n => { const d = new Date(Date.now() + n * 86400000); return d.toLocaleDateString("en-CA"); };
+    const dateIn = n => { return new Date(Date.now() + n * 86400000 + 8 * 3600000).toISOString().slice(0, 10); };   // Singapore days, as the app shows them (core.js localDate, not loaded yet here)
     const tpl = r => resolveTemplate(r, null);
     const profile = (email, displayName, role, extra) => ({
         email, displayName, role, status: "active", isPrimary: false, ...tpl(role), createdAt: day(60), ...extra
@@ -401,7 +433,8 @@ function seedDemo() {
     };
 
     const settings = {
-        app: { appName: window.APP_CONFIG.appName || "Showbase", logo: "" },
+        // The months the demo shows fall in are published, so the demo Member sees their bookings on any date (months from January 2027 start hidden).
+        app: { appName: window.APP_CONFIG.appName || "Showbase", logo: "", publishedMonths: [...new Set([dateIn(0).slice(0, 7), dateIn(14).slice(0, 7)])] },
         roles: { "Co-Admin": BUILTIN_TEMPLATES["Co-Admin"], "Member": BUILTIN_TEMPLATES.Member },
         venues: { list: ["LT1", "LT2", "Nanyang Auditorium", "The Arc", "Hall 2 Multipurpose", "Outdoor Plaza"],
             colors: { "LT1": "#4e9be6", "LT2": "#9b6bdf", "Nanyang Auditorium": "#3fbf7f", "The Arc": "#e46fb0", "Hall 2 Multipurpose": "#2bb5b5", "Outdoor Plaza": "#7a83f0" } },
@@ -413,7 +446,7 @@ function seedDemo() {
     const crewRoleTicks = {};
     const availFor = (uid, name, casualId, roles, offs, soft, conf, withdrawn) => {
         crewRoleTicks[uid] = roles;
-        const at = n => { const d = new Date(); d.setDate(d.getDate() + n); const s = d.toLocaleDateString("en-CA"); return [s.slice(0, 7), s.slice(8, 10)]; };
+        const at = n => { const s = dateIn(n); return [s.slice(0, 7), s.slice(8, 10)]; };
         const put = (n, key) => {
             const [m, day] = at(n);
             const id = `${uid}_${m}`;
@@ -425,7 +458,7 @@ function seedDemo() {
         Object.values(avail).forEach(d => ["avail", "soft", "conf", "withdrawn"].forEach(k => d[k].sort()));
     };
     const day0 = day(0);
-    const withTimes = (uid, offsets, w) => offsets.forEach(n => { const d = new Date(); d.setDate(d.getDate() + n); const s = d.toLocaleDateString("en-CA"); const doc = avail[`${uid}_${s.slice(0, 7)}`]; if (doc) (doc.times = doc.times || {})[s.slice(8, 10)] = w; });
+    const withTimes = (uid, offsets, w) => offsets.forEach(n => { const s = dateIn(n); const doc = avail[`${uid}_${s.slice(0, 7)}`]; if (doc) (doc.times = doc.times || {})[s.slice(8, 10)] = w; });
     availFor("u-member", "Marcus", "C20417", ["SE", "ST"], [1, 2, 3, 5, 8, 9, 10, 12, 15, 16, 19, 22, 23, 30, 31, 36], [3, 16], [9], []);
     availFor("u-crew", "Priya (restricted crew)", "C20533", ["CRS"], [1, 2, 4, 5, 9, 11, 13, 16, 18, 20, 25, 27], [5], [2, 13], [6]);
     withTimes("u-member", [1, 5, 12], "18:00-23:00"); withTimes("u-crew", [4, 11], "09:00-14:00");
@@ -433,7 +466,7 @@ function seedDemo() {
 
     // Shows / maintenance calls linked to some of those bookings (one is left without details on purpose).
     const jobs = {};
-    const dateAt = n => { const d = new Date(); d.setDate(d.getDate() + n); return d.toLocaleDateString("en-CA"); };
+    const dateAt = dateIn;
     const crew = (uid, role) => { const u = { "u-member": ["Marcus", "C20417"], "u-crew": ["Priya (restricted crew)", "C20533"], "u-coadmin": ["Farah (Co-Admin)", "C10024"] }[uid]; return { uid, name: u[0], casualId: u[1], role }; };
     const job = (id, n, kind, title, start, end, venue, manpower, people, notes) => {
         const date = dateAt(n);
@@ -464,7 +497,7 @@ function seedDemo() {
 
     const accounts = Object.entries(users).map(([uid, u]) => ({ uid, email: u.email, password: "123", emailVerified: uid !== "u-pending2" }));
     const built = Bundles.build(Object.entries(inventory).map(([id, a]) => ({ id, ...a })), 0);
-    return { data: { settings, users, inventory, maintenance, loans, shows, audits, checkTicks, discrepancies, logs, avail, crewRoles: { all: { roles: crewRoleTicks, updatedAt: day(0), updatedBy: "demo" } }, jobs, reminders: {},
+    return { data: { settings, users, inventory, maintenance, loans, shows, audits, checkTicks, discrepancies, logs, avail, crewRoles: { all: { roles: crewRoleTicks, updatedAt: day(0), updatedBy: "demo" } }, jobs, bookings: {}, bookingMonths: {}, reminders: {},
         invBundles: built.bundles, invMeta: { changes: built.meta }, availMonths: {} }, accounts };
 }
 
@@ -473,6 +506,14 @@ function setPath(obj, path, value) {
     let o = obj;
     parts.slice(0, -1).forEach(p => { if (typeof o[p] !== "object" || o[p] === null) o[p] = {}; o = o[p]; });
     o[parts[parts.length - 1]] = value;
+}
+
+// Bundles.Fv.drop in an update: the named fields are taken out of the record.
+const dropsIn = data => Object.keys(data || {}).filter(k => data[k] && data[k].__fv === "drop");
+function dropPath(obj, path) {
+    const parts = path.split("."), last = parts.pop();
+    const o = parts.reduce((x, p) => (x && typeof x === "object" ? x[p] : undefined), obj);
+    if (o && typeof o === "object") delete o[last];
 }
 
 function deepMerge(target, src) {
@@ -537,7 +578,9 @@ function createDemoStore() {
             const a = accounts.find(x => x.uid === uid);
             if (!a) throw new Error("That person has no sign-in account.");
             a.password = password;
+            return { ok: true };
         },
+        async passwordChanged() { await store.commit([{ op: "update", col: "users", id: authUser.uid, data: { mustChangePassword: false, passwordChangedAt: new Date().toISOString() } }]); },
         async changePassword(current, next) {
             const a = authUser && accounts.find(x => x.uid === authUser.uid);
             if (!a || a.password !== current) throw Object.assign(new Error("wrong"), { code: "auth/wrong-password" });
@@ -559,22 +602,25 @@ function createDemoStore() {
             checkStoreOps(ops);
             ops = People.stamp(ops);
             const onProgress = opts && opts.onProgress, total = ops.filter(o => o.col === "inventory").length;
-            let done = 0;
+            let done = 0, made = [];
             if (!ops.some(o => o.col === "inventory")) {
-                const res = await store.commitPlain(ops);
+                const res = await store.commitPlain(mustAsRead(ops));
                 if (ops.some(o => o.col === "users")) await People.afterCommit(store, ops);
                 return res;
             }
             // B6: in parts, as the real store does; a part that fails after the first says how far the save got.
             // store._failPart(p, part) (walk-through only) makes part p fail, as a lost connection would.
             const parts = Bundles.chunkOps(ops, 400);
+            Bundles.checkMust(ops, o => (data[o.col] || {})[o.id]);   // v7.3
             for (let p = 0; p < parts.length; p++) {
-                const part = parts[p];
-                const stop = err => { if (p === 0 || !Bundles.partialError) throw err; throw Bundles.partialError(err, parts.slice(0, p).flat(), parts.slice(p).flat(), done, total); };
+                let part = parts[p];
+                const stop = err => { if (p === 0 || !Bundles.partialError) throw err; err.made = made; throw Bundles.partialError(err, parts.slice(0, p).flat(), parts.slice(p).flat(), done, total); };
                 if (store._failPart && store._failPart(p, part)) stop(new Error("Connection lost (demo)."));
                 const meta = data.invMeta && data.invMeta.changes;
                 const extra = [];
-                if (meta) {
+                const live = new Set(part.filter(o => o.make).map(o => o.id));
+                if (live.size) try { part = Bundles.made(part, id => (data.inventory || {})[id]); } catch (err) { stop(err); }
+                if (meta && part.some(o => o.col === "inventory")) {
                     const current = new Map();
                     part.filter(o => o.col === "inventory" && o.op !== "set").forEach(o => current.set(o.id, data.inventory[o.id] ? clone(data.inventory[o.id]) : null));
                     const { bundleOps, meta: nextMeta } = Bundles.expand(part, clone(meta), current);
@@ -588,9 +634,11 @@ function createDemoStore() {
                     extra.push({ op: "set", col: "invMeta", id: "changes", data: nextMeta });
                 }
                 try { await store.commitPlain([...part, ...extra]); } catch (err) { stop(err); }
-                done += part.filter(o => o.col === "inventory").length;
+                made = made.concat(part.filter(o => o.col === "inventory" && live.has(o.id)));
+                done += parts[p].filter(o => o.col === "inventory").length;
                 if (onProgress) { onProgress(done, total, p + 1, parts.length); await new Promise(r => setTimeout(r, 0)); }
             }
+            return { built: made };
         },
         async commitPlain(ops) {
             const touched = new Set();
@@ -610,6 +658,7 @@ function createDemoStore() {
                 else if (o.op === "update") {
                     if (!c[o.id]) throw new Error(`No document to update: ${o.col}/${o.id}`);
                     Object.entries(d).forEach(([k, v]) => setPath(c[o.id], k, v));
+                    dropsIn(o.data).forEach(k => dropPath(c[o.id], k));
                 } else if (o.op === "delete") delete c[o.id];
                 touched.add(o.col);
             }
@@ -626,7 +675,10 @@ function createDemoStore() {
 function createStore() {
     if (!FORCE_DEMO && typeof firebase !== "undefined" && firebase.auth) {
         try { return createFirebaseStore(); }
-        catch (err) { console.error("Firebase init failed, falling back to demo data:", err); }
+        catch (err) { console.error("Firebase did not start:", err); }
     }
+    // v7.3 (B8): the live address never turns into the demo by itself. People would type into sample data and lose it.
+    const cfg = window.APP_CONFIG && window.APP_CONFIG.firebase;
+    if (!FORCE_DEMO && cfg && cfg.apiKey && !/YOUR|PASTE|xxx/i.test(String(cfg.apiKey))) return null;
     return createDemoStore();
 }

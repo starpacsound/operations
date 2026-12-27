@@ -27,14 +27,14 @@ let lookups = 0, reads = 0, cache = {};
 const crew = { m: ["SE", "ST"], c: ["CRS"], p: ["NEW"] };
 const resp = (code, body) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
 const ctx = {
-  console, JSON, Math, Date, Object, Array, Number, String, Error, Buffer, RegExp,
+  console: { ...console, error: () => {} }, JSON, Math, Date, Object, Array, Number, String, Error, Buffer, RegExp,
   UrlFetchApp: { fetch(url, opt) {
     if (url.includes("accounts:lookup")) { lookups++; const t = JSON.parse(opt.payload).idToken; return users[t] ? resp(200, { users: [{ localId: users[t].uid, emailVerified: true }] }) : resp(400, {}); }
     if (url.includes("/crewRoles/all")) { reads++; return resp(200, { fields: { roles: enc(crew) } }); }
     reads++; const uid = url.split("/users/")[1]; const u = Object.values(users).find(x => x.uid === uid);
     return u ? resp(200, { fields: { role: enc(u.role), status: enc(u.status || "active"), perm: enc(u.perm || {}) } }) : resp(404, {});
   } },
-  ScriptApp: { getOAuthToken: () => "x", getProjectTriggers: () => ctx.triggers, newTrigger: n => ({ timeBased: () => ({ everyMinutes: () => ({ create: () => ctx.triggers.push({ getHandlerFunction: () => n }) }) }) }), deleteTrigger: () => { ctx.triggers.length = 0; } },
+  ScriptApp: { getOAuthToken: () => "x", getProjectTriggers: () => ctx.triggers, newTrigger: n => ({ timeBased: () => ({ everyHours: () => ({ create: () => ctx.triggers.push({ getHandlerFunction: () => n }) }) }) }), deleteTrigger: () => { ctx.triggers.length = 0; } },
   triggers: [],
   CacheService: { getScriptCache: () => ({ get: k => cache[k] || null, put: (k, v) => { cache[k] = v; } }) },
   PropertiesService: { getScriptProperties: () => ({ getProperty: k => (k in props ? props[k] : null), setProperty: (k, v) => { props[k] = String(v); }, getProperties: () => ({ ...props }), setProperties: o => Object.assign(props, o), deleteProperty: k => { delete props[k]; } }) },
@@ -129,7 +129,9 @@ check("Hiding a branch hides everything under it", !ids({ sections: mem }).inclu
 vis("tAdmin", "FOH", null);
 check("a Member can open a deep guide only when allowed", call("tMem", { action: "get", id: "h2" }).ok === true && call("tMem", { action: "get", id: "f3" }).ok === false);
 drive.root.folders = drive.root.folders.filter(f => f.id !== "TH" && f.id !== "SEC2"); call("tAdmin", { action: "refresh" });
-check("settings for removed guides are forgotten", !JSON.stringify(ctx.bigGet_("CFG")).includes("f3") && !JSON.stringify(ctx.bigGet_("CFG")).includes('"FOH"'));
+check("v7.3.2: settings of folders that are missing just now are kept (a Hidden folder stays hidden when its files are back)", JSON.stringify(ctx.bigGet_("CFG")).includes("f3") && call("tAdmin", { action: "check" }).kept > 0);
+check("v7.3.2: only an Admin can remove the kept settings", call("tCoMgr", { action: "forget" }).ok === false && call("tAdmin", { action: "forget" }).kept === 0);
+check("after that they are forgotten", !JSON.stringify(ctx.bigGet_("CFG")).includes("f3") && !JSON.stringify(ctx.bigGet_("CFG")).includes('"FOH"'));
 check("a removed guide cannot be fetched", call("tAdmin", { action: "get", id: "f3" }).ok === false);
 // everyone except, who-can-see overview, ordering
 vis("tAdmin", "f1", null, "g"); vis("tAdmin", "f1", { mode: "except", people: ["m"] }, "g");
@@ -150,15 +152,46 @@ check("a busy script says so (the app retries)", b.ok === false && b.busy === tr
 ctx.lockFree = true;
 // health
 const c = call("tAdmin", { action: "check" });
-check("check reports folder, count and the 15-minute refresh", c.ok && c.folderSet && c.count === 6 && c.trigger === false);
+check("check reports folder, count and the hourly refresh", c.ok && c.folderSet && c.count === 6 && c.trigger === false);
 ctx.setupTriggers(); ctx.setupTriggers();
-check("setupTriggers makes exactly one 15-minute refresh", call("tAdmin", { action: "check" }).trigger === true && ctx.triggers.length === 1);
+check("setupTriggers makes exactly one hourly refresh", call("tAdmin", { action: "check" }).trigger === true && ctx.triggers.length === 1);
 // reads
 lookups = 0; reads = 0; cache = {};
 for (let i = 0; i < 20; i++) L("tMem");
 check("20 calls by one person cost one sign-in check and two reads (profile + crew roles, cached 5 min)", lookups === 1 && reads === 2);
 reads = 0; L("tCo"); L("tAdmin");
 check("other people share the crew-role read: one profile read each, no second crew read", reads === 2);
+// v7.3.2
+{
+  users.tTemp = { uid: "tt", role: "Member", temp: true };
+  const f0 = ctx.fsGet_; ctx.fsGet_ = p => p === "users/tt" ? { role: "Member", status: "active", mustChangePassword: true } : f0(p);
+  check("v7.3.2: a person with a temporary password is refused", /own password/.test(call("tTemp", { action: "list" }).error)); ctx.fsGet_ = f0;
+  // v7.3: a Member who was ticked on purpose may manage; an old forgotten value does nothing; the last day of access counts
+  const as = (id, p, body) => { users[id] = { uid: id, role: "Member" }; ctx.fsGet_ = x => x === "users/" + id ? { status: "active", ...p } : f0(x); const r = call(id, body); ctx.fsGet_ = f0; return r; };
+  const g = { guides: { view: true, manage: true } };
+  check("v7.3: a Member's old 'Manage guides' value does nothing", as("tOldM", { role: "Member", perm: g }, { action: "refresh" }).ok === false);
+  check("v7.3: ...given on purpose since, it works", as("tNewM", { role: "Member", perm: g, permV: 2 }, { action: "refresh" }).ok === true);
+  check("v7.3: someone whose last day of access has passed is refused", /ended/.test(as("tEnd", { role: "Co-Admin", accessUntil: "2026-01-01" }, { action: "list" }).error) && as("tNot", { role: "Co-Admin", accessUntil: "2199-01-01" }, { action: "list" }).ok === true && as("tAdm", { role: "Admin", accessUntil: "2026-01-01" }, { action: "list" }).ok === true);
+  // a hidden folder that looks empty for one scan stays hidden
+  vis("tAdmin", "SEC1", { mode: "hidden" }); const keepFiles = drive.root.folders[0].files, keepSub = drive.root.folders[0].folders;
+  drive.root.folders[0].files = []; drive.root.folders[0].folders = []; call("tAdmin", { action: "refresh" });
+  drive.root.folders[0].files = keepFiles; drive.root.folders[0].folders = keepSub; call("tAdmin", { action: "refresh" });
+  check("v7.3.2: a Hidden folder is still hidden after one empty scan", !ids(L("tMem")).includes("f1") && ids(L("tAdmin")).includes("f1")); vis("tAdmin", "SEC1", { mode: "all" });
+  // limits are said out loud
+  drive.root.folders.push({ id: "LOTS", name: "Lots", files: Array.from({ length: 320 }, (_, i) => mkFile("z" + i, "Z" + i + ".pdf", 1, 10)) }); call("tAdmin", { action: "refresh" });
+  const cc = call("tAdmin", { action: "check" });
+  check("v7.3.2: a folder with more than 300 files is named, not cut silently", cc.left && cc.left.files[0] === "Lots" && L("tAdmin").me.left && !L("tMem").me.left);
+  drive.root.folders.pop(); call("tAdmin", { action: "refresh" });
+  // the hourly rule
+  let scans = 0; const s0 = ctx.scan_; ctx.scan_ = () => { scans++; return s0(); }; ctx.scheduledScan();
+  check("v7.3.2: an old 15-minute timer skips scans within the hour", scans === 0); ctx.scan_ = s0;
+  // Chinese names
+  const cn = { sections: [{ id: "s", path: ["灯光音响".repeat(20)], parent: "", guides: Array.from({ length: 60 }, (_, i) => ({ id: "c" + i, name: "数字调音台快速入门指南".repeat(10) })) }], at: 1 };
+  ctx.bigSet_("CN", cn);
+  check("v7.3.2: long Chinese names fit the 9 KB pieces and come back whole", Object.keys(props).filter(k => /^CN_\d+$/.test(k)).every(k => Buffer.byteLength(props[k]) <= 9000) && JSON.stringify(ctx.bigGet_("CN")) === JSON.stringify(cn));
+  check("v7.3.2: technical errors are not sent to the caller", (() => { const o = ctx.list_; ctx.list_ = () => { throw new TypeError("x is undefined"); }; const r = L("tAdmin"); ctx.list_ = o; return /had a problem/.test(r.error) && !/undefined/.test(r.error); })());
+  check("v7.3.2: the script says which release it is", JSON.parse(ctx.doGet().s).release === "7.3.2");
+}
 // storage in chunks
 const big = { sections: Array.from({ length: 50 }, (_, i) => ({ id: "s" + i, path: ["Section " + i], parent: "", guides: Array.from({ length: 20 }, (_, j) => ({ id: "g" + i + "_" + j, name: "Guide number " + j, updated: NOW, size: 1000 })) })), at: NOW };
 ctx.bigSet_("IDX", big);

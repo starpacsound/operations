@@ -26,12 +26,27 @@ service cloud.firestore {
     // Email must be verified (Firebase sets email_verified once the link is clicked; the host's username
     // login is marked verified by the setup script). Unverified accounts can't touch any data.
     function verified()   { return signedIn() && request.auth.token.email_verified == true; }
-    function active()     { return hasProfile() && verified() && me().status == 'active' && me().get('mustChangePassword', false) != true; }
+    // v7.3: a person may have a last day ("2027-03-31"): from midnight Singapore time after it (16:00 UTC that day) the account is shut out. Not for Admins.
+    function notEnded()   { let u = me().get('accessUntil', ''); return u == '' || me().role == 'Admin' || request.time < timestamp.date(int(u[0:4]), int(u[5:7]), int(u[8:10])) + duration.value(16, 'h'); }
+    function active()     { return hasProfile() && verified() && me().status == 'active' && me().get('mustChangePassword', false) != true && notEnded(); }
     function isAdmin()    { return active() && me().role == 'Admin'; }
     function isPrimary()  { return isAdmin() && me().get('isPrimary', false) == true; }
-    function can(m, f)    { return isAdmin() || (active() && me().get('perm', {}).get(m, {}).get(f, false) == true); }
-    // v5.4: Admin tools an Admin hands to chosen Co-Admins (Edit asset conditions, Reset passwords). Never Members.
-    function coTool(f)    { return isAdmin() || (can('admin', f) && me().role == 'Co-Admin'); }
+    // (active() is asked once per question: the database allows 1,000 small steps per request)
+    function can(m, f)    { return active() && (me().role == 'Admin' || me().get('perm', {}).get(m, {}).get(f, false) == true); }
+    // v7.3 (the 47 controls). tick: what the profile says about one tick, or d when it says nothing. part: one piece of a bigger tick, there
+    // unless it was unticked. own: something everybody could do before, there unless it was unticked. opened: ticks that were blocked for
+    // Members count for a Member only in a profile saved since then (permV 2), so a forgotten old value opens nothing.
+    function tick(m, f, d)    { return me().get('perm', {}).get(m, {}).get(f, d) == true; }
+    function part(m, big, f)  { return active() && (me().role == 'Admin' || (tick(m, big, false) && tick(m, f, true))); }
+    function own(m, f)        { return active() && (me().role == 'Admin' || tick(m, f, true)); }
+    function ticks(m)         { return me().get('perm', {}).get(m, {}); }      // all of one page's ticks, asked for once
+    function opened()         { return me().role != 'Member' || me().get('permV', 0) == 2; }
+    // Sees everyone's availability and shows: "See everyone's availability" or "Book people".
+    function teamSide()       { return active() && (me().role == 'Admin' || ticks('avail').get('viewAll', false) == true || ticks('avail').get('book', false) == true); }
+    // Sees months that are not published yet: bookers, and Co-Admins with "See everyone's availability". A Member with only that tick doesn't.
+    function seesHidden()     { return active() && (me().role == 'Admin' || ticks('avail').get('book', false) == true || (me().role != 'Member' && ticks('avail').get('viewAll', false) == true)); }
+    // v5.4: Admin tools an Admin hands to chosen Co-Admins. Never Members.
+    function coTool(f)    { return active() && (me().role == 'Admin' || (me().role == 'Co-Admin' && tick('admin', f, false))); }
 
     // ---------- row / column scope ([] = all categories) ----------
     function canSeeCat(cat)  { return me().get('viewCats', []).size() == 0 || cat in me().get('viewCats', []); }
@@ -41,7 +56,22 @@ service cloud.firestore {
 
     // A status move by the document's owner: from -> to, touching only the given keys.
     function move(from, to, keys) {
-      return resource.data.status == from && request.resource.data.status == to && changed().hasOnly(keys);
+      return resource.data.status == from && request.resource.data.status == to && changed().hasOnly(keys.concat(['chg']));
+    }
+    // v7.3.2: `chg` is the database's own time of the last save (tickets, loans, shows, reports, reminders), so a phone that kept a copy can
+    // ask only for what is newer. Nobody can write another time into it.
+    function okChg() {
+      let d = request.resource.data;
+      return !('chg' in d) || d.chg == request.time || (resource != null && d.chg == resource.data.get('chg', null));
+    }
+    // An ISO time written by the app ("2027-01-05T09:30:00.000Z") as a time of the database, and: is it now? (10 minutes for a clock that is off)
+    function isoTime(s) { return timestamp.date(int(s[0:4]), int(s[5:7]), int(s[8:10])) + duration.time(int(s[11:13]), int(s[14:16]), int(s[17:19]), 0); }
+    function notAhead(s) { return s is string && s.size() >= 20 && isoTime(s) < request.time + duration.value(11, 'm'); }
+    function nearNow(s) { return notAhead(s) && isoTime(s) > request.time - duration.value(11, 'm'); }
+    // The shared copies (people, month grid): right boxes, a real count, and never dated ahead, which would hide later changes.
+    function okCopy(max) {
+      let d = request.resource.data;
+      return d.rows is map && d.rows.size() <= max && d.n == d.rows.size() && notAhead(d.builtAt) && notAhead(d.mark);
     }
 
     // ---------- workflow writes ----------
@@ -51,12 +81,25 @@ service cloud.firestore {
     // matching permission. wfStep changes on every step, so it always shows up as changed.
     function wfKeys() {
       return ['condition', 'qty', 'itemSpace', 'itemLocation', 'serialNo', 'remarks', 'faultStatus', 'condBefore', 'faultyQty', 'faultPendingQty',
-              'wfCol', 'wfRef', 'wfStep', 'updatedAt', 'updatedBy'];
+              'loanQty', 'loanOut', 'wfCol', 'wfRef', 'wfStep', 'updatedAt', 'updatedBy'];
     }
     function wfCap(col) {
-      return (col == 'maintenance' && (can('maintenance', 'verify') || can('maintenance', 'repair')))
-          || (col == 'loans' && (can('loans', 'manage') || can('loans', 'catalogue')))
-          || (col == 'discrepancies' && can('check', 'review'));
+      let p = ticks(col == 'discrepancies' ? 'check' : col);
+      return me().role == 'Admin'
+          || (col == 'maintenance' && (p.get('verify', false) == true || p.get('repair', false) == true))
+          || (col == 'loans' && (p.get('manage', false) == true || p.get('catalogue', false) == true))
+          || (col == 'discrepancies' && p.get('review', false) == true);
+    }
+    // The record named by the write must be about this very asset. Loans list their units' ids in assetIds;
+    // a loan from before this version has no such list: then only a loan manager may move the unit.
+    function wfNames(w, col) {
+      return col == 'loans' ? ('assetIds' in w ? resource.id in w.assetIds : (me().role == 'Admin' || ticks('loans').get('manage', false) == true || w.get('source', '') == 'catalogue')) : w.assetId == resource.id;
+    }
+    // v7.3 (B29): a general asset lent by the piece keeps the pieces out per loan and their sum; only a loan step moves them.
+    function okLent(d) {
+      return d.get('kind', 'detailed') == 'general' && d.wfCol == 'loans'
+        && d.get('loanQty', 0) is int && d.get('loanQty', 0) >= 0 && (d.get('loanQty', 0) + d.get('faultyQty', 0) <= d.qty || d.get('loanQty', 0) < resource.data.get('loanQty', 0))
+        && d.get('loanOut', {}) is map && d.get('loanOut', {}).size() <= 300;
     }
     function isWorkflowWrite() {
       let d = request.resource.data;
@@ -66,7 +109,11 @@ service cloud.firestore {
         && d.wfCol in ['maintenance', 'loans', 'discrepancies']
         && active()
         && wfCap(d.wfCol)
-        && existsAfter(/databases/$(db)/documents/$(d.wfCol)/$(d.wfRef));
+        && canSeeCat(resource.data.category)
+        && (!ch.hasAny(['qty']) || (d.qty is int && d.qty >= 0 && d.qty <= 99999))
+        && (!ch.hasAny(['faultyQty', 'faultPendingQty']) || (d.get('faultyQty', 0) is int && d.get('faultPendingQty', 0) is int && d.get('faultyQty', 0) >= 0 && d.get('faultPendingQty', 0) >= 0))
+        && (!ch.hasAny(['loanQty', 'loanOut']) || okLent(d))
+        && wfNames(getAfter(/databases/$(db)/documents/$(d.wfCol)/$(d.wfRef)).data, d.wfCol);
     }
 
     // v5.10: someone who can submit fault reports marks the asset Faulty (awaiting confirmation) together with their own
@@ -74,16 +121,18 @@ service cloud.firestore {
     function isFaultReport() {
       let d = request.resource.data;
       let ch = changed();
+      let w = getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data;
       return d.get('faultStatus', '') == 'pending'
         && d.condition == 'Faulty'
         && ch.hasAll(['wfStep'])
         && ch.hasOnly(['condition', 'faultStatus', 'condBefore', 'wfCol', 'wfRef', 'wfStep', 'updatedAt', 'updatedBy'])
+        && (!ch.hasAny(['condBefore']) || d.condBefore == resource.data.get('condition', 'Available'))
         && d.wfCol == 'maintenance'
-        && can('maintenance', 'submit')
+        && active() && ticks('maintenance').get('submit', false) == true
         && canSeeCat(resource.data.category)
-        && getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data.stage == 'request'
-        && getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data.requestedByUid == uid()
-        && getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data.assetId == resource.id;
+        && w.stage == 'request'
+        && w.requestedByUid == uid()
+        && w.assetId == resource.id;
     }
 
     // v5.13: the same for a general (bulk) asset: the report names how many units (the ticket's faultQty) and the asset's
@@ -92,20 +141,22 @@ service cloud.firestore {
     function isUnitFaultReport() {
       let d = request.resource.data;
       let ch = changed();
+      let w = getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data;
       return ch.hasAll(['wfStep', 'faultyQty', 'faultPendingQty'])
         && ch.hasOnly(['faultyQty', 'faultPendingQty', 'wfCol', 'wfRef', 'wfStep', 'updatedAt', 'updatedBy'])
         && resource.data.get('kind', 'detailed') == 'general'
         && d.wfCol == 'maintenance'
         && d.faultyQty is int && d.faultPendingQty is int
-        && d.faultyQty <= d.qty
-        && can('maintenance', 'submit')
+        && d.faultyQty + d.get('loanQty', 0) <= d.qty
+        && d.wfRef != resource.data.get('wfRef', '')
+        && active() && ticks('maintenance').get('submit', false) == true
         && canSeeCat(resource.data.category)
-        && getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data.stage == 'request'
-        && getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data.requestedByUid == uid()
-        && getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data.assetId == resource.id
-        && getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data.faultQty > 0
-        && d.faultyQty == resource.data.get('faultyQty', 0) + getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data.faultQty
-        && d.faultPendingQty == resource.data.get('faultPendingQty', 0) + getAfter(/databases/$(db)/documents/maintenance/$(d.wfRef)).data.faultQty;
+        && w.stage == 'request'
+        && w.requestedByUid == uid()
+        && w.assetId == resource.id
+        && w.faultQty > 0
+        && d.faultyQty == resource.data.get('faultyQty', 0) + w.faultQty
+        && d.faultPendingQty == resource.data.get('faultPendingQty', 0) + w.faultQty;
     }
 
     // v5.18: rack positions. Admins, and Co-Admins unless "Arrange assets in racks" is unticked for them, may change only an asset's rackPos.
@@ -113,16 +164,47 @@ service cloud.firestore {
       let d = request.resource.data;
       return changed().hasOnly(['rackPos', 'updatedAt', 'updatedBy'])
         && active()
-        && me().role == 'Co-Admin'
-        && me().get('perm', {}).get('rack', {}).get('arrange', true) == true
+        && (me().role == 'Co-Admin' ? tick('rack', 'arrange', true) : opened() && tick('rack', 'arrange', false))
         && canSeeCat(resource.data.category)
         && d.rackPos is int && d.rackPos >= 0 && d.rackPos <= 999;
     }
 
     // ---------- settings ----------
+    // Who may change which field of the app's settings: an Admin all of these, a Co-Admin the ones of a tick they were given.
+    function appFieldsOk() { return me().role == 'Admin' || (me().role == 'Co-Admin' && ownFields(ticks('admin'), ticks('avail'))); }
+    function ownFields(p, av) {
+      return request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys().hasOnly(['updatedBy', 'updatedAt']
+        .concat(p.get('brand', false) == true ? ['appName', 'logo'] : [])
+        .concat(p.get('colours', false) == true ? ['appColors', 'sheetColors'] : [])
+        .concat(p.get('idle', false) == true ? ['idleMinutes'] : [])
+        .concat(p.get('crewRoles', false) == true ? ['crewRoleList'] : [])
+        .concat(p.get('importSource', false) == true ? ['sheetImportGeneral', 'sheetImportDetailed'] : [])
+        .concat(av.get('publish', false) == true && av.get('book', false) == true ? ['publishedMonths'] : []));
+    }
+    // v7.3.2: the only record read before signing in: the name, the logo, the colours and the automatic sign-out time.
+    match /settings/brand {
+      allow read: if true;
+      allow write: if active() && request.resource != null && appFieldsOk()
+        && request.resource.data.keys().hasOnly(['appName', 'logo', 'appColors', 'idleMinutes'])
+        && request.resource.data.get('appName', '') is string && request.resource.data.get('appName', '').size() <= 200
+        && request.resource.data.get('logo', '') is string && request.resource.data.get('logo', '').size() <= 400000
+        && request.resource.data.get('idleMinutes', 0) is number && request.resource.data.get('idleMinutes', 0) >= 0 && request.resource.data.get('idleMinutes', 0) <= 1440
+        && request.resource.data.get('appColors', {}) is map && request.resource.data.get('appColors', {}).size() <= 20;
+    }
     match /settings/app {
-      allow read: if true;                       // the sign-in screen shows the name + logo
-      allow write: if isAdmin();
+      allow read: if active();                   // Sheet and script addresses, published months: approved people only
+      allow write: if isAdmin() && (isPrimary() || (request.resource != null
+        && request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys().hasAny(['guidesUrl', 'sheetImportUrl', 'showsSheetId']) == false));
+      allow update: if active() && me().role == 'Co-Admin' && ownFields(ticks('admin'), ticks('avail')) && okApp(request.resource.data);
+      function okApp(d) {
+        return d.get('appName', '') is string && d.get('appName', '').size() <= 200 && d.get('logo', '') is string && d.get('logo', '').size() <= 400000
+          && d.get('sheetImportGeneral', '') is string && d.get('sheetImportGeneral', '').size() <= 300 && d.get('sheetImportDetailed', '') is string && d.get('sheetImportDetailed', '').size() <= 300
+          && d.get('idleMinutes', 0) is int && d.get('idleMinutes', 0) >= 0 && d.get('idleMinutes', 0) <= 1440
+          && d.get('crewRoleList', []) is list && d.get('crewRoleList', []).size() <= 20
+          && d.get('publishedMonths', []) is list && d.get('publishedMonths', []).size() <= 200
+          && d.get('appColors', {}) is map && d.get('appColors', {}).size() <= 20
+          && d.get('sheetColors', {}) is map && d.get('sheetColors', {}).size() <= 60;
+      }
     }
     match /settings/roles {
       allow read: if active();
@@ -131,7 +213,7 @@ service cloud.firestore {
     // Asset conditions: built-ins + the Admins' own ({ list: [{name, short, color, retired}], updatedAt, updatedBy }).
     match /settings/conditions {
       allow read: if active();
-      allow write: if coTool('conditions')
+      allow write: if (isAdmin() || (can('admin', 'conditions') && opened()))
         && request.resource.data.keys().hasOnly(['list', 'updatedAt', 'updatedBy'])
         && request.resource.data.list is list
         && request.resource.data.list.size() <= 60;
@@ -139,16 +221,36 @@ service cloud.firestore {
     // v5.23: IP ranges for the IP Allocation page ({ list: [{ name, start, end }], updatedAt, updatedBy }). Admins, or Co-Admins ticked "Edit the Networks list".
     match /settings/networks {
       allow read: if active();
-      allow write: if (isAdmin() || (me().role == 'Co-Admin' && can('net', 'manage')))
+      allow write: if (isAdmin() || (can('net', 'manage') && opened()))
         && request.resource.data.keys().hasOnly(['list', 'updatedAt', 'updatedBy'])
         && request.resource.data.list is list
         && request.resource.data.list.size() <= 100;
+    }
+    // Equipment kits (one small record, text per kit) and venue cards: everyone approved reads, Admins write, sizes limited.
+    match /settings/kits {
+      allow read: if active();
+      allow write: if isAdmin()
+        && request.resource.data.keys().hasOnly(['kits', 'updatedAt', 'updatedBy'])
+        && request.resource.data.kits is map && request.resource.data.kits.size() <= 30
+        && request.resource.data.kits.values().join('').size() <= 120000;
+    }
+    match /venueCards/{card} {
+      allow read: if active();
+      allow delete: if isAdmin();
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['name', 'bay', 'lift', 'meet', 'mrt', 'park', 'map', 'note', 'updatedAt', 'updatedBy'])
+        && request.resource.data.values().join('').size() <= 4000
+        && request.resource.data.get('map', '').matches('^(https://[^ ]*)?$');
     }
     // Shared venue list for Show Sign-Out. People who sign gear out may only ADD venues.
     match /settings/venues {
       allow read: if active();
       allow write: if isAdmin()
-        || ((can('shows', 'signOut') || can('avail', 'book'))
+        // a Co-Admin with "Manage venues" may also remove them and change colours
+        || (coTool('venues') && request.resource != null && request.resource.data.keys().hasOnly(['list', 'colors'])
+            && request.resource.data.list is list && request.resource.data.list.size() <= 500 && request.resource.data.list.join('').size() <= 30000
+            && request.resource.data.get('colors', {}) is map && request.resource.data.get('colors', {}).size() <= 600)
+        || (active() && (ticks('avail').get('book', false) == true || (ticks('shows').get('signOut', false) == true && ticks('shows').get('venue', true) == true))
             && request.resource.data.keys().hasOnly(['list', 'colors'])
             && request.resource.data.list is list
             && request.resource.data.list.size() <= 500
@@ -156,14 +258,25 @@ service cloud.firestore {
             // colours: may only add a colour for a venue that has none; existing colours are admin-only
             && request.resource.data.get('colors', {}) is map
             && request.resource.data.get('colors', {}).size() <= 600
+            && request.resource.data.get('colors', {}).values().join(',').matches('^(#[0-9a-fA-F]{6}(,|$))*$')
+            && request.resource.data.list.join('').size() <= 30000
             && request.resource.data.get('colors', {}).diff(resource == null ? {} : resource.data.get('colors', {})).changedKeys().size() == 0
             && request.resource.data.get('colors', {}).diff(resource == null ? {} : resource.data.get('colors', {})).removedKeys().size() == 0);
     }
 
     // ---------- users ----------
+    // Any of the ticks for work on other people's accounts.
+    function peopleTool() { return active() && me().role == 'Co-Admin' && (tick('admin', 'resetPw', false) || tick('admin', 'approve', false) || tick('admin', 'names', false) || tick('admin', 'disable', false) || tick('admin', 'ticks', false)); }
     match /users/{userId} {
       // Bookers (Admin / Co-Admin) can read active people to see who hasn't filled in availability.
-      allow read: if (signedIn() && uid() == userId) || isAdmin() || ((can('avail', 'book') || coTool('resetPw')) && resource.data.status == 'active');
+      // v7.3: a Co-Admin who approves sign-ups sees the waiting ones; one who may restore Members sees the disabled ones.
+      // r = the reader's role, a = their Admin tools ticks (asked for once: a list of people is checked against this for each of them)
+      function maySee(r, a) {
+        let s = resource.data.status;
+        return r == 'Admin' || (s == 'active' && (tick('avail', 'book', false) || (r == 'Co-Admin' && (a.get('resetPw', false) == true || a.get('approve', false) == true || a.get('names', false) == true || a.get('disable', false) == true || a.get('ticks', false) == true))))
+          || (r == 'Co-Admin' && ((s == 'pending' && a.get('approve', false) == true) || (s == 'disabled' && a.get('disable', false) == true)));
+      }
+      allow read: if (signedIn() && uid() == userId) || (active() && maySee(me().role, ticks('admin')));
 
       // Self sign-up: always a pending Member with no permissions.
       allow create: if signedIn() && uid() == userId
@@ -182,27 +295,58 @@ service cloud.firestore {
         && request.resource.data.editCols.size() == 0
         && request.resource.data.viewCols.size() == 0;
 
-      // Users may only change their display name / last-seen time (updatedAt is stamped on every save, see people.js).
+      // v7.3: four jobs an Admin can hand to a Co-Admin. Only ever on somebody else who is a Member and stays a Member; the role, the
+      // primary mark, the password marks and the email can't be touched, so none of them leads to an Admin or Co-Admin account.
+      function memberJob(userId) {
+        let was = resource.data; let d = request.resource.data;
+        return me().role == 'Co-Admin' && uid() != userId
+          && was.role == 'Member' && d.role == 'Member' && was.get('isPrimary', false) == false
+          && ((tick('admin', 'approve', false) && was.status == 'pending' && (
+                 (d.status == 'rejected' && changed().hasOnly(['status', 'updatedAt']))
+                 || (d.status == 'active' && was.get('emailVerified', false) == true && asTemplate(d, get(/databases/$(db)/documents/settings/roles).data.Member)
+                   && changed().hasOnly(['status', 'approvedBy', 'approvedAt', 'updatedAt', 'perm', 'permV', 'viewCols', 'editCols', 'viewCats', 'editCats']))))
+            || (tick('admin', 'names', false) && was.status == 'active' && changed().hasOnly(['displayName', 'casualId', 'updatedAt'])
+                 && d.displayName is string && d.displayName.size() > 0 && d.displayName.size() <= 60
+                 && d.get('casualId', '') is string && d.get('casualId', '').matches('^[A-Z0-9][A-Z0-9/-]{0,29}$|^$'))
+            || (tick('admin', 'disable', false) && changed().hasOnly(['status', 'updatedAt'])
+                 && ((was.status == 'active' && d.status == 'disabled') || (was.status == 'disabled' && d.status == 'active')))
+            || (tick('admin', 'ticks', false) && was.status == 'active' && changed().hasOnly(['perm', 'permV', 'viewCols', 'editCols', 'viewCats', 'editCats', 'updatedAt'])
+                 && d.perm is map && d.perm.size() <= 40 && d.viewCols is list && d.editCols is list && d.viewCats is list && d.editCats is list && d.viewCats.size() <= 60 && d.editCats.size() <= 60
+                 && noAdminTools(d)));
+      }
+      // exactly the ticks the Admin saved as the Member template
+      function asTemplate(d, t) { return t.permV == 2 && d.permV == 2 && d.perm == t.perm && d.viewCols == t.viewCols && d.editCols == t.editCols && d.viewCats == t.viewCats && d.editCats == t.editCats; }
+      // the tools that are only for Co-Admins stay off in a Member's profile, so they can't wait there for a promotion
+      function noAdminTools(d) {
+        return d.perm.get('admin', {}).diff({'resetPw': false, 'approve': false, 'names': false, 'disable': false, 'ticks': false, 'mails': false, 'brand': false, 'venues': false,
+            'colours': false, 'crewRoles': false, 'idle': false, 'importSource': false, 'fullBackup': false, 'reads': false}).changedKeys().size() == 0
+          && d.perm.get('avail', {}).get('publish', false) == false;
+      }
+      // Users may only change their last-seen time (updatedAt is stamped on every save, see people.js). A new name goes through an Admin (S11).
       // Admins manage everyone else. Nobody can edit the primary admin except themselves,
       // and "primary" can't be granted or removed from the app.
       allow update: if
-        (signedIn() && uid() == userId && changed().hasOnly(['displayName', 'lastSeen', 'updatedAt'])
-            && request.resource.data.get('displayName', '') is string && request.resource.data.get('displayName', '').size() <= 60)
+        (signedIn() && uid() == userId && changed().hasOnly(['lastSeen', 'updatedAt'])
+            && request.resource.data.get('lastSeen', '') is string && request.resource.data.get('lastSeen', '').size() <= 40)
         // ...record that their email is verified (only true, and only when it really is)
         || (verified() && uid() == userId && changed().hasOnly(['emailVerified', 'emailVerifiedAt', 'updatedAt']) && request.resource.data.emailVerified == true)
-        // ...or clear their own "must change password" flag after setting a new password.
-        || (signedIn() && uid() == userId && changed().hasOnly(['mustChangePassword', 'passwordChangedAt', 'updatedAt'])
-            && request.resource.data.mustChangePassword == false)
+        // v7.3.2: nobody clears their own "must change password" mark. The backup script does, after Google confirms the new password.
         // v5.4: a Co-Admin with "Reset passwords" may flag an active non-Admin (the backup script then sets the password).
-        || (coTool('resetPw') && uid() != userId
+        || (active() && (me().role == 'Admin' ? adminJob(userId) : (resetFlag(userId) || memberJob(userId))));
+      function resetFlag(userId) {
+        return me().role == 'Co-Admin' && tick('admin', 'resetPw', false) && uid() != userId
             && resource.data.status == 'active' && resource.data.role != 'Admin' && resource.data.get('isPrimary', false) == false
             && changed().hasOnly(['mustChangePassword', 'tempPasswordSetAt', 'tempPasswordSetBy', 'updatedAt'])
-            && request.resource.data.mustChangePassword is bool)
-        || (isAdmin()
-            && (resource.data.get('isPrimary', false) == false || uid() == userId)
-            && request.resource.data.get('isPrimary', false) == resource.data.get('isPrimary', false));
+            && resource.data.role == 'Member'
+            && request.resource.data.mustChangePassword == true && request.resource.data.tempPasswordSetBy.lower() == request.auth.token.email.lower();
+      }
+      function adminJob(userId) {
+        return (resource.data.get('isPrimary', false) == false || uid() == userId)
+            && (me().get('isPrimary', false) == true || (resource.data.role != 'Admin' && request.resource.data.role != 'Admin'))
+            && request.resource.data.get('isPrimary', false) == resource.data.get('isPrimary', false);
+      }
 
-      allow delete: if isAdmin() && resource.data.get('isPrimary', false) == false;
+      allow delete: if isAdmin() && resource.data.get('isPrimary', false) == false && (isPrimary() || resource.data.role != 'Admin');
     }
 
     // ---------- inventory ----------
@@ -211,23 +355,22 @@ service cloud.firestore {
       allow read: if active() && (isAdmin() || canSeeCat(resource.data.category));
 
       // Detailed vs general (bulk) assets are separate permissions.
-      allow create: if (isAdmin() || canEditCat(request.resource.data.category))
-        && ((request.resource.data.get('kind', 'detailed') == 'general' && can('catalogue', 'addGeneral'))
-            || (request.resource.data.get('kind', 'detailed') != 'general' && can('catalogue', 'addDetailed')));
+      function okYear() { let old = resource == null ? null : resource.data.get('yearOfPurchase', ''); let q = request.resource.data.get('qty', 1); let y = request.resource.data.get('yearOfPurchase', ''); return (y == old || y == null || y is int || (y is string && y.size() <= 20 && !y.matches('.*[<>].*'))) && (resource != null && resource.data.get('qty', 1) == q || (q is int && q >= 0 && q <= 99999)); }
+      allow create: if active() && okYear() && (me().role == 'Admin' || (canEditCat(request.resource.data.category)
+        && ticks('catalogue').get(request.resource.data.get('kind', 'detailed') == 'general' ? 'addGeneral' : 'addDetailed', false) == true));
 
-      allow update: if isFaultReport()
-        || isUnitFaultReport()
-        || isRackArrange()
-        || isAdmin()
-        || (active() && canSeeCat(resource.data.category) && canEditCat(resource.data.category)
+      allow update: if isAdmin() ? okYear()
+        : changed().hasAny(['wfStep']) ? (request.resource.data.get('faultStatus', '') == 'pending' && changed().hasAny(['faultStatus']) ? isFaultReport()
+            : request.resource.data.get('faultPendingQty', 0) > resource.data.get('faultPendingQty', 0) ? isUnitFaultReport() : isWorkflowWrite())
+        : changed().hasOnly(['rackPos', 'updatedAt', 'updatedBy']) && isRackArrange() ? true
+        : okYear() && (active() && canSeeCat(resource.data.category) && canEditCat(resource.data.category)
             && changed().hasOnly(myEditCols().concat(['softwareAt', 'ipsAt']))
             // v5.23: the Software / IP dates only move together with the box they belong to
             && (!changed().hasAny(['softwareAt']) || 'software' in me().get('editCols', []))
             && (!changed().hasAny(['ipsAt']) || 'ips' in me().get('editCols', []))
-            && canEditCat(request.resource.data.category))   // can't move an asset into a category you can't edit
-        || isWorkflowWrite();
+            && canEditCat(request.resource.data.category));  // can't move an asset into a category you can't edit
 
-      allow delete: if can('catalogue', 'delete');
+      allow delete: if can('catalogue', 'delete') && canSeeCat(resource.data.category) && canEditCat(resource.data.category);
     }
 
     // ---------- inventory bundles (read-saving copies, see public/js/bundles.js) ----------
@@ -278,48 +421,89 @@ service cloud.firestore {
         || (active() && request.resource.data.keys().hasOnly(['seq', 'bundles', 'recent', 'updatedAt'])
             && request.resource.data.seq == resource.data.seq + 1
             && request.resource.data.recent is list && request.resource.data.recent.size() <= 300
-            && request.resource.data.bundles is map);
+            && request.resource.data.bundles is map
+            // S12: a save moves on the bundles it touched; it can't drop one or scramble the rest
+            && request.resource.data.bundles.diff(resource.data.bundles).removedKeys().size() == 0
+            && request.resource.data.bundles.diff(resource.data.bundles).affectedKeys().size() <= 25);
       allow delete: if isAdmin();
     }
 
     // ---------- maintenance tickets ----------
     match /maintenance/{id} {
+      function okTicket() {
+        let d = request.resource.data;
+        return okChg() && d.stage in ['request', 'confirmed', 'rejected', 'repairing', 'closed'] && d.assetId is string
+          && (!('faultQty' in d) || (d.faultQty is int && d.faultQty >= 0 && d.faultQty <= 99999)) && d.keys().size() <= 60;
+      }
+      function lockedSame() { return !changed().hasAny(['assetId', 'requestedByUid', 'requestedBy', 'requestedAt']); }
       // Submit-only people see just their own tickets.
-      allow read: if can('maintenance', 'viewAll') || can('maintenance', 'viewWork')
-        || can('maintenance', 'verify') || can('maintenance', 'repair')
-        || (active() && resource.data.requestedByUid == uid());
+      function seesTickets(p) { return p.get('viewAll', false) == true || p.get('viewWork', false) == true || p.get('verify', false) == true || p.get('repair', false) == true; }
+      allow read: if active() && (resource.data.requestedByUid == uid() || me().role == 'Admin' || seesTickets(ticks('maintenance')));
       allow create: if can('maintenance', 'submit')
         && request.resource.data.requestedByUid == uid()
+        && okTicket()
         && (request.resource.data.stage == 'request'
             || (can('maintenance', 'verify') && request.resource.data.stage in ['confirmed', 'closed']));
       // Verifiers move request -> confirmed / rejected; repairers move confirmed / repairing onwards.
-      allow update: if (can('maintenance', 'verify') && resource.data.stage == 'request')
-        || (can('maintenance', 'repair') && resource.data.stage in ['confirmed', 'repairing']);
+      function ticketStep(admin, p) {
+        let a = resource.data.stage; let b = request.resource.data.stage;
+        return a == 'request' ? (admin || p.get('verify', false) == true) && b in ['request', 'confirmed', 'rejected', 'closed']
+          : a in ['confirmed', 'repairing'] && b in ['confirmed', 'repairing', 'closed'] && (admin || (p.get('repair', false) == true
+            // v7.3: "Send to repair" and "Mark repaired" apart
+            && (a == b || p.get(b == 'closed' ? 'fix' : 'send', true) == true)));
+      }
+      allow update: if active() && okTicket() && lockedSame() && ticketStep(me().role == 'Admin', ticks('maintenance'));
       allow delete: if isAdmin();
     }
 
     // ---------- equipment loans ----------
     match /loans/{id} {
-      allow read: if can('loans', 'manage') || can('loans', 'viewAll') || (active() && resource.data.requestedByUid == uid());
+      function okLoan() { let d = request.resource.data; return okChg() && d.status in ['requested', 'approved', 'rejected', 'cancelled', 'collected', 'returnRequested', 'returned'] && d.get('items', []) is list && d.get('items', []).size() <= 100 && d.get('assigned', []) is list && d.get('assigned', []).size() <= 500; }
+      function seesLoans(p) { return p.get('manage', false) == true || p.get('viewAll', false) == true; }
+      allow read: if active() && (resource.data.requestedByUid == uid() || me().role == 'Admin' || seesLoans(ticks('loans')));
       // A request from the Loans tab, or a loan created straight from the catalogue ("On Loan").
-      allow create: if active() && request.resource.data.requestedByUid == uid()
+      allow create: if okLoan() && active() && request.resource.data.requestedByUid == uid()
         && ((can('loans', 'request') && request.resource.data.status == 'requested' && request.resource.data.assigned.size() == 0)
-            || (can('loans', 'catalogue') && request.resource.data.source == 'catalogue' && request.resource.data.status == 'collected'));
+            || (can('loans', 'catalogue') && request.resource.data.assetIds is list && request.resource.data.source == 'catalogue' && request.resource.data.status == 'collected'));
       // Managers run the workflow. Borrowers can only cancel a request, confirm collection, and start a return.
-      allow update: if can('loans', 'manage')
-        || (can('loans', 'catalogue') && resource.data.get('source', '') == 'catalogue')
-        || (active() && resource.data.requestedByUid == uid() && (
-               move('requested', 'cancelled', ['status', 'cancelledAt', 'history'])
-            || move('approved', 'collected', ['status', 'collectedAt', 'history'])
-            || move('collected', 'returnRequested', ['status', 'returnRequestedAt', 'returnNote', 'history'])
-            // v5.3: a loan with return date "TBC" gets its date later (status stays the same)
-            || (resource.data.get('returnTbc', false) == true
-                && resource.data.status in ['approved', 'collected', 'returnRequested']
-                && request.resource.data.status == resource.data.status
-                && changed().hasOnly(['returnDate', 'returnTbc', 'history'])
-                && request.resource.data.returnTbc == false
-                && request.resource.data.returnDate is string
-                && request.resource.data.returnDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))));
+      // v7.3.2: a loan only moves forward: nobody, manager or not, can collect a cancelled one or reopen a finished one from an old screen.
+      function okStep() {
+        let a = resource.data.status; let b = request.resource.data.status;
+        return a == b || (a == 'requested' && b in ['approved', 'rejected', 'cancelled'])
+          || (a == 'approved' && b in ['collected', 'cancelled', 'returned'])
+          || (a == 'collected' && b in ['returnRequested', 'returned']) || (a == 'returnRequested' && b == 'returned')
+          // part of it checked in, the rest still out: on loan again (each check-in counts one up)
+          || (a == 'returnRequested' && b == 'collected' && request.resource.data.get('recv', 0) == resource.data.get('recv', 0) + 1);
+      }
+      // v7.3: p = the person's loan ticks. on: a tick nobody had before, there unless it was unticked.
+      function on(p, f) { return p.get(f, true) == true; }
+      // ...the three pieces of "Approve, assign & receive loans"
+      function managerMay(p) {
+        let a = resource.data.status; let b = request.resource.data.status;
+        return a == b ? (changed().hasAny(['recv']) ? on(p, 'receive') : (!changed().hasAny(['returnDate', 'returnTbc']) || on(p, 'cancel')))
+          : b == 'returned' || a == 'returnRequested' ? on(p, 'receive')
+          : b == 'cancelled' ? (on(p, 'cancel') || (a == 'requested' && on(p, 'approve')))
+          : on(p, 'approve');
+      }
+      function borrowerMay(p) {
+        let a = resource.data.status; let b = request.resource.data.status;
+        return a == 'requested' ? b == 'cancelled' && on(p, 'ownCancel') && changed().hasOnly(['status', 'cancelledAt', 'history', 'chg'])
+          : a == 'approved' && b == 'collected' ? on(p, 'ownMove') && changed().hasOnly(['status', 'collectedAt', 'history', 'chg'])
+          : a == 'collected' && b == 'returnRequested' ? on(p, 'ownMove') && changed().hasOnly(['status', 'returnRequestedAt', 'returnNote', 'history', 'chg'])
+          // v5.3: a loan with return date "TBC" gets its date later (status stays the same)
+          : a == b && a in ['approved', 'collected', 'returnRequested'] && resource.data.get('returnTbc', false) == true && on(p, 'ownDate')
+            && changed().hasOnly(['returnDate', 'returnTbc', 'history', 'chg'])
+            && request.resource.data.returnTbc == false
+            && request.resource.data.returnDate is string
+            && request.resource.data.returnDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+      }
+      function stepBy(p) {
+        return (p.get('manage', false) == true && managerMay(p))
+          || (p.get('catalogue', false) == true && resource.data.get('source', '') == 'catalogue')
+          || (resource.data.requestedByUid == uid() && borrowerMay(p));
+      }
+      allow update: if active() && okLoan() && okStep() && !changed().hasAny(['requestedByUid', 'source']) && !('assetIds' in resource.data && !('assetIds' in request.resource.data))
+        && (me().role == 'Admin' || stepBy(ticks('loans')));
       allow delete: if isAdmin();
     }
 
@@ -334,62 +518,150 @@ service cloud.firestore {
         return (me().get('displayName', '') == '' || d.get('name', '') == me().get('displayName', ''))
             && d.get('casualId', '') == me().get('casualId', '');
       }
-      function booker() { return can('avail', 'book'); }
-      allow read: if (active() && mine()) || can('avail', 'viewAll') || booker();
+      // p = the person's My Availability ticks, everywhere below
+      // v7.3: without "Confirm bookings" a booker leaves the confirmed days as they are
+      function books(p) { return (me().role == 'Admin' || p.get('book', false) == true) && confOk(p); }
+      function confOk(p) { return me().role == 'Admin' || p.get('confirm', true) == true || request.resource.data.get('conf', []).toSet() == (resource == null ? [] : resource.data.get('conf', [])).toSet(); }
+      allow read: if active() && (mine() || me().role == 'Admin' || ticks('avail').get('viewAll', false) == true || ticks('avail').get('book', false) == true);
+      // v7.3: "is there a record of mine for this month yet?" may be asked too, so a first save can add to one a booker just made.
+      allow get: if active() && docId.matches(uid() + '_[0-9]{4}-[0-9]{2}');
       // Members create their own month: id must be <uid>_<month>, and no bookings.
-      allow create: if (can('avail', 'edit')
+      // From 2027-01 this record holds free days only (bookings are kept in bookings/). Older ones still in it may only be taken out.
+      function noNewBookings() {
+        let d = request.resource.data;
+        return d.month < '2027-01' || (resource == null
+          ? d.get('soft', []).size() == 0 && d.get('conf', []).size() == 0 && d.get('withdrawn', []).size() == 0
+          : resource.data.get('soft', []).hasAll(d.get('soft', [])) && resource.data.get('conf', []).hasAll(d.get('conf', [])));
+      }
+      function okLists() { let d = request.resource.data; return d.get('avail', []) is list && d.get('soft', []) is list && d.get('conf', []) is list && d.get('withdrawn', []) is list && d.get('times', {}) is map && d.get('avail', []).size() <= 31 && d.get('times', {}).size() <= 31; }
+      function newMonth(p) {
+        return (me().role == 'Admin' || p.get('edit', false) == true)
             && request.resource.data.uid == uid()
             && docId == uid() + '_' + request.resource.data.month
             && request.resource.data.keys().hasOnly(['uid', 'month', 'name', 'casualId', 'avail', 'soft', 'conf', 'withdrawn', 'times', 'noAvail', 'updatedAt', 'updatedBy'])
             && request.resource.data.soft.size() == 0 && request.resource.data.conf.size() == 0
-            && ownLabel())
-        || (booker() && docId == request.resource.data.uid + '_' + request.resource.data.month);
-      allow update: if
-        // Member: change own free days; confirmed days stay; may only REMOVE soft days (withdraw) and ADD to withdrawn.
-        (can('avail', 'edit') && mine()
+            && ownLabel();
+      }
+      allow create: if active() && okLists() && noNewBookings()
+        && (newMonth(ticks('avail')) || (docId == request.resource.data.uid + '_' + request.resource.data.month && books(ticks('avail'))));
+      // Member: change own free days; confirmed days stay; may only REMOVE soft days (withdraw) and ADD to withdrawn.
+      function ownMonth(p) {
+        return mine() && (me().role == 'Admin' || p.get('edit', false) == true)
             && changed().hasOnly(['avail', 'soft', 'withdrawn', 'times', 'noAvail', 'name', 'casualId', 'updatedAt', 'updatedBy'])
-            && request.resource.data.avail.hasAll(resource.data.conf)
+            && request.resource.data.avail.hasAll(resource.data.conf) && (!changed().hasAny(['soft', 'withdrawn']) || ((me().role == 'Admin' || p.get('withdraw', true) == true) && nearNow(request.resource.data.updatedAt)))
             && resource.data.soft.hasAll(request.resource.data.soft)
             && request.resource.data.withdrawn.hasAll(resource.data.get('withdrawn', []))
-            && (!changed().hasAny(['name', 'casualId']) || ownLabel()))
-        // Booker: bookings (and adding the booked day to avail).
-        || (booker() && changed().hasOnly(['avail', 'soft', 'conf', 'withdrawn', 'updatedAt', 'updatedBy']));
+            && (!changed().hasAny(['name', 'casualId']) || ownLabel());
+      }
+      allow update: if active() && okLists() && noNewBookings()
+        && (ownMonth(ticks('avail'))
+          // Booker: bookings (and adding the booked day to avail).
+          || (changed().hasOnly(['avail', 'soft', 'conf', 'withdrawn', 'updatedAt', 'updatedBy']) && books(ticks('avail'))));
+      allow delete: if isAdmin();
+    }
+    // bookings/{uid}_{month}, from January 2027: { uid, month, name, casualId, soft[], conf[], withdrawn[], shows{day: jobId}, updatedAt, updatedBy }.
+    // The person reads theirs only while the month is published. Publish and Hide change one setting; no booking is moved.
+    // shows holds one show per day: another show can't take a day that is in use (it must be released first).
+    match /bookings/{docId} {
+      function bk() { return request.resource.data; }
+      function okBk() {
+        return bk().keys().hasOnly(['uid', 'month', 'name', 'casualId', 'soft', 'conf', 'withdrawn', 'shows', 'updatedAt', 'updatedBy'])
+          && bk().month is string && bk().month.matches('^20(2[7-9]|3[0-5])-(0[1-9]|1[0-2])$')
+          && docId == bk().uid + '_' + bk().month
+          && bk().soft is list && bk().soft.size() <= 31 && bk().conf is list && bk().conf.size() <= 31 && bk().withdrawn is list && bk().withdrawn.size() <= 31
+          && bk().shows is map && bk().shows.size() <= 31;
+      }
+      function daysKept() { return resource == null || bk().shows.diff(resource.data.shows).changedKeys().size() == 0; }
+      // Asked by name, so "no record yet" gets an answer too; the month is the last part of the name.
+      // ("check" is no record: the app asks for it once to learn whether these rules are in place)
+      allow get: if seesHidden() || (teamSide() && (docId == 'check' || monthOpen(docId.split('_')[1])))
+        || (active() && docId.matches(uid() + '_[0-9]{4}-[0-9]{2}') && monthOpen(docId.split('_')[1]));
+      allow list: if seesHidden() || (teamSide() && monthOpen(resource.data.month));
+      // p = the person's My Availability ticks
+      function mayBook(p) {
+        return me().role == 'Admin' || (p.get('book', false) == true
+          // v7.3: without "Confirm bookings" a booker leaves the confirmed days as they are
+          && (p.get('confirm', true) == true || bk().conf.toSet() == (resource == null ? [] : resource.data.conf).toSet()));
+      }
+      // The person may only withdraw from a soft booking, and only while they can see the month.
+      function withdraws(p) {
+        return resource != null && resource.data.uid == uid() && p.get('edit', false) == true && p.get('withdraw', true) == true && monthOpen(resource.data.month)
+            && changed().hasOnly(['soft', 'withdrawn', 'shows', 'updatedAt', 'updatedBy'])
+            && resource.data.soft.hasAll(bk().soft) && nearNow(bk().updatedAt) && bk().withdrawn.hasAll(resource.data.withdrawn)
+            && bk().shows.diff(resource.data.shows).addedKeys().size() == 0;
+      }
+      allow create, update: if active() && okBk() && daysKept() && (mayBook(ticks('avail')) || withdraws(ticks('avail')));
+      allow delete: if isAdmin();
+    }
+    // Saved copy of everyone's bookings of one month, for the team grid: { month, rows, mark, builtAt, n }.
+    match /bookingMonths/{month} {
+      allow read: if seesHidden() || (teamSide() && monthOpen(month));
+      allow create, update: if (seesHidden() || (teamSide() && monthOpen(month)))
+        && request.resource.data.keys().hasOnly(['month', 'rows', 'mark', 'builtAt', 'n'])
+        && request.resource.data.month == month && okCopy(1500);
       allow delete: if isAdmin();
     }
     // One saved copy of a whole month for the team grid (public/js/bundles.js): { month, rows, mark, builtAt, n }.
     // Only people who can already read every avail doc of the month may read or save it.
     match /availMonths/{month} {
-      allow read: if can('avail', 'viewAll') || can('avail', 'book');
-      allow create, update: if (can('avail', 'viewAll') || can('avail', 'book'))
+      allow read: if teamSide();
+      allow create, update: if (teamSide())
         && request.resource.data.keys().hasOnly(['month', 'rows', 'mark', 'builtAt', 'n'])
-        && request.resource.data.month == month
-        && request.resource.data.rows is map;
+        && request.resource.data.month == month && okCopy(1500);
       allow delete: if isAdmin();
     }
     // Saved copies of the people list (public/js/people.js): { rows, mark, builtAt, n }.
     // "all" holds every profile, so only Admins. "active" holds what bookers may already read (active people).
     match /peopleCopy/{which} {
-      allow read: if isAdmin() || (which == 'active' && (can('avail', 'book') || coTool('resetPw')));
-      allow create, update: if (isAdmin() || (which == 'active' && (can('avail', 'book') || coTool('resetPw'))))
+      allow read: if isAdmin() || (which == 'active' && (can('avail', 'book') || peopleTool()));
+      allow create, update: if (isAdmin() || (which == 'active' && (can('avail', 'book') || peopleTool())))
         && which in ['all', 'active']
-        && request.resource.data.keys().hasOnly(['rows', 'mark', 'builtAt', 'n'])
-        && request.resource.data.rows is map;
+        && request.resource.data.keys().hasOnly(['rows', 'mark', 'builtAt', 'n']) && okCopy(3000);
       allow delete: if isAdmin();
     }
     // Crew role ticks (SE / ST / CRS / NEW): one record, crewRoles/all { roles: { uid: [..] }, updatedAt, updatedBy }.
     // Bookers tick them in the app; Admins / Co-Admins with see-everyone or booking rights can read them; members never can.
     match /crewRoles/{which} {
-      allow read: if can('avail', 'viewAll') || can('avail', 'book');
-      allow create, update: if can('avail', 'book') && which == 'all'
+      allow read: if teamSide();
+      allow create, update: if part('avail', 'book', 'roles') && which == 'all'
         && request.resource.data.keys().hasOnly(['roles', 'updatedAt', 'updatedBy'])
         && request.resource.data.roles is map;
       allow delete: if isAdmin();
     }
     // Shows / maintenance calls on the roster. Crew members (and only they) can read the ones they're on,
     // including teammates' names and roles. Only people who can book may create / change / delete them.
+    // v7.3: a month from January 2027 on can be read by the others only once an Admin has published it
+    // (settings/app.publishedMonths), whatever app or tool they ask with.
+    function monthOpen(m) {
+      return m < '2027-01' || m in get(/databases/$(db)/documents/settings/app).data.get('publishedMonths', []);
+    }
+    // v7.3: how many months back Members and Co-Admins may see (settings/app.backMember / backCo; none = no limit). d = a month or a date.
+    // Admins see everything. The first month allowed is worked out in Singapore time.
+    function backLimit()   { return get(/databases/$(db)/documents/settings/app).data.get(me().role == 'Co-Admin' ? 'backCo' : 'backMember', -1); }
+    function firstSeen(b) {
+      let n = (request.time + duration.value(8, 'h')).year() * 12 + (request.time + duration.value(8, 'h')).month() - 1 - b;
+      return string(n / 12) + (n % 12 < 9 ? '-0' : '-') + string(n % 12 + 1);
+    }
+    function farOk(d)      { return backLimit() < 0 || d >= firstSeen(backLimit()); }
     match /jobs/{jobId} {
-      allow read: if can('avail', 'viewAll') || can('avail', 'book') || can('events', 'viewAll') || (active() && uid() in resource.data.crewUids);
-      allow write: if can('avail', 'book');
+      allow read: if active() && (me().role == 'Admin'
+        || ((((uid() in resource.data.crewUids || ticks('events').get('viewAll', false) == true || ticks('avail').get('viewAll', false) == true) && monthOpen(resource.data.month))
+             || seesHidden())
+            && (farOk(resource.data.month) || farOk(resource.data.date))));
+      allow delete: if part('avail', 'book', 'jobsDelete');
+      // v7.3.2: nobody is on two shows on one day. From January 2027 a save may add one person at a time to a show, and only when that
+      // person's booking record gives the day to this very show (bookings/{uid}_{month}.shows; it can hold one show per day).
+      function onePlace() {
+        let d = request.resource.data;
+        let added = d.crewUids.removeAll(resource == null ? [] : resource.data.get('crewUids', []));
+        return d.kind != 'show' || !(d.get('month', '') >= '2027-01') || added.size() == 0
+          || (added.size() == 1 && d.date.matches('^' + d.month + '-[0-9]{2}$')
+              && getAfter(/databases/$(db)/documents/bookings/$(added[0] + '_' + d.month)).data.shows.get(d.date.split('-')[2], '') == jobId);
+      }
+      // A show stays on its date, or its crew's days would not belong to it any more.
+      function sameDay() { return resource == null || resource.data.get('month', '') < '2027-01' && request.resource.data.get('month', '') < '2027-01' || !changed().hasAny(['date', 'month', 'kind']); }
+      // v7.3: without "Create and edit shows" a booker only puts people on a show and takes them off
+      allow create, update: if active() && (me().role == 'Admin' || ticks('avail').get('book', false) == true) && (me().role == 'Admin' || ticks('avail').get('jobs', true) == true || (resource != null && changed().hasOnly(['crew', 'crewUids', 'showSt', 'updatedBy', 'updatedAt']))) && onePlace() && sameDay() && request.resource.data.kind in ['show', 'maint'] && request.resource.data.crew is list && request.resource.data.crewUids is list && request.resource.data.title is string && request.resource.data.title.size() <= 200;
     }
     // Remembered show names / roles / times for type-and-select.
     match /settings/rosterLists {
@@ -398,9 +670,9 @@ service cloud.firestore {
     }
     // "Please fill in your availability" reminders from Admins / Co-Admins. Members see only the ones naming them.
     match /reminders/{id} {
-      allow read: if can('avail', 'book') || can('avail', 'viewAll') || (active() && uid() in resource.data.uids);
-      allow create: if can('avail', 'book')
-        && request.resource.data.keys().hasOnly(['month', 'uids', 'byUid', 'byName', 'at'])
+      allow read: if teamSide() || (active() && uid() in resource.data.uids);
+      allow create: if part('avail', 'book', 'remind')
+        && okChg() && request.resource.data.keys().hasOnly(['month', 'uids', 'byUid', 'byName', 'at', 'chg'])
         && request.resource.data.byUid == uid()
         && request.resource.data.month is string && request.resource.data.month.matches('^[0-9]{4}-[0-9]{2}$')
         && request.resource.data.uids is list && request.resource.data.uids.size() > 0 && request.resource.data.uids.size() <= 500;
@@ -410,7 +682,7 @@ service cloud.firestore {
     // v7.0: a member withdrawing from a soft booking leaves one short note. Admins always read these; a Co-Admin only when
     // ticked "See softbook change alerts" (My Availability) for them. Notes are never edited; only an Admin removes them.
     match /alerts/{alertId} {
-      allow read: if can('avail', 'softAlert');
+      allow read: if isAdmin() || (can('avail', 'softAlert') && opened());
       allow create: if active() && can('avail', 'edit')
         && request.resource.data.keys().hasOnly(['uid', 'name', 'month', 'day', 'titles', 'at'])
         && request.resource.data.uid == uid()
@@ -418,7 +690,13 @@ service cloud.firestore {
         && request.resource.data.month is string && request.resource.data.month.matches('^[0-9]{4}-[0-9]{2}$')
         && request.resource.data.day is string && request.resource.data.day.matches('^[0-9]{2}$')
         && request.resource.data.titles is string && request.resource.data.titles.size() <= 200
-        && request.resource.data.at is string && request.resource.data.at.size() <= 40;
+        // never about a month that is still hidden from them (the answer would tell them they are booked)
+        && (monthOpen(request.resource.data.month) || seesHidden())
+        // S15: sent now, about a day this person really was soft booked on before this very save
+        && nearNow(request.resource.data.at)
+        && request.resource.data.day in (request.resource.data.month < '2027-01'
+          ? get(/databases/$(db)/documents/avail/$(uid() + '_' + request.resource.data.month)).data.get('soft', [])
+          : get(/databases/$(db)/documents/bookings/$(uid() + '_' + request.resource.data.month)).data.get('soft', []));
       allow update: if false;
       allow delete: if isAdmin();
     }
@@ -429,12 +707,14 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(['dismissed', 'pushToken', 'pushAt'])
         && request.resource.data.get('dismissed', []) is list && request.resource.data.get('dismissed', []).size() <= 200
         && request.resource.data.get('pushToken', '') is string && request.resource.data.get('pushToken', '').size() <= 400
+        && (request.resource.data.get('pushToken', '') == '' || request.resource.data.pushToken == (resource == null ? '' : resource.data.get('pushToken', '')) || own('avail', 'push'))
         && request.resource.data.get('pushAt', '') is string && request.resource.data.get('pushAt', '').size() <= 40;
       allow delete: if false;
     }
     match /settings/availability {
       allow read: if active();
-      allow write: if isAdmin();   // e.g. emailOnBooking on / off
+      allow write: if isAdmin()   // e.g. emailOnBooking on / off
+        || (coTool('mails') && request.resource != null && request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys().hasOnly(['emailOnBooking', 'updatedBy', 'updatedAt']) && request.resource.data.emailOnBooking is bool);
     }
 
     // ---------- show sign-out lists (kept permanently) ----------
@@ -444,43 +724,60 @@ service cloud.firestore {
     //    everyone booked on that job: they can read it, add gear / tick items while it's out, and sign it in.
     //    crewUids may only ever be refreshed to match the job's current crew.
     function jobAfter(jid)   { return getAfter(/databases/$(db)/documents/jobs/$(jid)).data; }
-    function onShowCrew()    { return active() && uid() in resource.data.get('crewUids', []); }
+    function onShowCrew()    { return uid() in resource.data.get('crewUids', []); }
     function isJobShow()     { return resource.data.get('jobId', '') is string && resource.data.get('jobId', '') != ''; }
     match /shows/{id} {
+      function okShow() { let d = request.resource.data; return okChg() && d.items is list && d.items.size() <= 500 && d.get('missingCount', 0) is int && d.get('missingCount', 0) >= 0 && d.get('missingCount', 0) <= 99999; }
       // Members only ever see their own sign-outs (locked for the Member role, whatever the ticks say) and their jobs' ones.
-      allow read: if (can('shows', 'viewAll') && me().role != 'Member') || (active() && resource.data.createdByUid == uid()) || onShowCrew();
-      allow create: if active()
+      // "Has this show's list been started yet?" gets an answer when it hasn't.
+      allow get: if active() && resource == null;
+      allow read: if active() && (me().role == 'Admin' || ((resource.data.createdByUid == uid() || onShowCrew() || (ticks('shows').get('viewAll', false) == true && opened()))
+        // gear still out stays visible, however old the show is
+        && (resource.data.status == 'out' || farOk(resource.data.showDate))));
+      allow create: if active() && okShow()
         && request.resource.data.createdByUid == uid()
         && request.resource.data.status == 'out'
         && request.resource.data.venue is string
         && request.resource.data.venue.size() > 0
-        && ((can('shows', 'signOut') && !('jobId' in request.resource.data) && !('crewUids' in request.resource.data))
+        && (((me().role == 'Admin' || ticks('shows').get('signOut', false) == true) && !('jobId' in request.resource.data) && !('crewUids' in request.resource.data))
             || (request.resource.data.jobId is string
                 && id == 'job_' + request.resource.data.jobId
                 && request.resource.data.crewUids == jobAfter(request.resource.data.jobId).crewUids
-                && (uid() in request.resource.data.crewUids || can('avail', 'book'))));
-      allow update: if isAdmin()
-        || (active() && resource.data.createdByUid == uid()
-            && move('out', 'in', ['status', 'items', 'signedInAt', 'signedInBy', 'missingCount', 'history', 'updatedAt', 'updatedBy']))
-        // job crew: add gear / tick items while it's out (lines can't be dropped), or sign it in
-        || (isJobShow() && onShowCrew()
-            && ((resource.data.status == 'out' && request.resource.data.status == 'out'
-                 && changed().hasOnly(['items', 'history', 'updatedAt', 'updatedBy'])
-                 && request.resource.data.items.size() >= resource.data.items.size())
-                || move('out', 'in', ['status', 'items', 'signedInAt', 'signedInBy', 'missingCount', 'history', 'updatedAt', 'updatedBy'])))
+                // no gear list may be started for a show in a hidden month
+                && monthOpen(jobAfter(request.resource.data.jobId).month)
+                && ((uid() in request.resource.data.crewUids && own('shows', 'shared')) || can('avail', 'book'))));
+      // p = the person's Show Sign-Out ticks
+      function signsIn() { return move('out', 'in', ['status', 'items', 'signedInAt', 'signedInBy', 'missingCount', 'history', 'updatedAt', 'updatedBy']); }
+      function showStep(p) {
         // keep the shared list's crew in step with the job (bookers when they change the crew, or crew when they open it)
-        || (isJobShow() && active()
-            && changed().hasOnly(['crewUids', 'updatedAt', 'updatedBy'])
-            && request.resource.data.crewUids == jobAfter(resource.data.jobId).crewUids
-            && (can('avail', 'book') || uid() in request.resource.data.crewUids));
+        return changed().hasOnly(['crewUids', 'updatedAt', 'updatedBy', 'chg'])
+          ? isJobShow()
+            // ...and while its month is hidden the crew is off the list (Hide takes them off, Publish or a booking puts them back)
+            && request.resource.data.crewUids == (monthOpen(jobAfter(resource.data.jobId).month) ? jobAfter(resource.data.jobId).crewUids : [])
+            && (uid() in request.resource.data.crewUids || ticks('avail').get('book', false) == true)
+          : (resource.data.createdByUid == uid() && signsIn())
+            // job crew: add gear / tick items while it's out (lines can't be dropped), or sign it in
+            || (isJobShow() && onShowCrew() && listStep(p.get('shared', true) == true, p.get('sharedIn', true) == true))
+            // v7.3: with "Sign in, tick and add gear on anyone's show" (and "See everyone's shows") the same on every list
+            || (p.get('others', false) == true && p.get('viewAll', false) == true && opened() && listStep(true, true));
+      }
+      function listStep(adds, signs) {
+        let was = resource.data.items.size(); let now = request.resource.data.items.size();
+        return resource.data.status == 'out' && (request.resource.data.status == 'out'
+          ? (now > was ? adds : now == was && (adds || signs)) && changed().hasOnly(['items', 'history', 'updatedAt', 'updatedBy', 'chg'])
+          : signs && signsIn());
+      }
+      allow update: if active() && okShow() && (me().role == 'Admin' || showStep(ticks('shows')));
       allow delete: if isPrimary();
     }
 
     // ---------- inventory check rounds (one per venue; finished rounds = history) ----------
     match /audits/{roundId} {
       allow read: if (can('check', 'view') && resource.data.status == 'open') || can('check', 'history');
-      allow create: if can('check', 'rounds') && request.resource.data.status == 'open';
-      allow update: if can('check', 'rounds') && resource.data.status == 'open';   // finishing freezes the record
+      function n0(v) { return v is int && v >= 0; }
+      function okRound() { let sm = request.resource.data.get('summary', {}); return sm is map && n0(sm.get('checked', 0)) && n0(sm.get('total', 0)) && n0(sm.get('discrepancies', 0)); }
+      allow create: if part('check', 'rounds', 'roundStart') && request.resource.data.status == 'open' && okRound();
+      allow update: if part('check', 'rounds', 'roundFinish') && resource.data.status == 'open' && okRound();   // finishing freezes the record
       allow delete: if can('check', 'deleteHistory');
     }
 
@@ -499,7 +796,7 @@ service cloud.firestore {
           && d.part >= 0 && d.part < getAfter(/databases/$(db)/documents/audits/$(rid)).data.summary.parts;
       }
       allow read: if can('check', 'history');
-      allow create: if can('check', 'rounds') && okPart();
+      allow create: if part('check', 'rounds', 'roundFinish') && okPart();
       allow update: if false;
       allow delete: if can('check', 'deleteHistory');
     }
@@ -508,6 +805,7 @@ service cloud.firestore {
     // A round's ticks live in a few shared records ({ roundId, shard, ticks: { assetId: tick }, last }),
     // so opening Inventory Check costs one read per record. Each save (a merge) may change only
     // the one tick named in `last`, as the person saving it, so people ticking at once can't clash.
+    // v7.3: or the 2 to 10 ticks it names in `many` (made within a moment of each other), each as the person saving them.
     match /checkTicks/{tickDoc} {
       function round(rid) { return get(/databases/$(db)/documents/audits/$(rid)).data; }
       function okTick(t) {
@@ -517,7 +815,7 @@ service cloud.firestore {
       function okShard() {
         let d = request.resource.data;
         let rid = d.roundId;
-        return d.keys().hasOnly(['roundId', 'shard', 'ticks', 'last'])
+        return d.keys().hasOnly(['roundId', 'shard', 'ticks', 'last', 'many'])
           && rid is string && d.shard is int && d.ticks is map && d.last is string
           && tickDoc == rid + '_' + string(d.shard)
           && exists(/databases/$(db)/documents/audits/$(rid))
@@ -525,12 +823,28 @@ service cloud.firestore {
           && d.shard >= 0 && d.shard < round(rid).get('shards', 1)
           && d.last in d.ticks && okTick(d.ticks[d.last]);
       }
+      // The ticks this save names. `many` counts only in the save that writes it (it stays in the record afterwards).
+      function okOne(t, u) { return t.keys().hasOnly(['checked', 'at', 'by', 'byName', 'byUid']) && t.checked is bool && t.byUid == u; }
+      function okMany() {
+        let d = request.resource.data;
+        let ids = d.many;
+        let t = d.ticks;
+        let n = ids.size();
+        let u = uid();
+        return ids is list && n >= 2 && n <= 10 && d.last in ids && okOne(t[ids[0]], u) && okOne(t[ids[1]], u)
+          && (n < 3 || okOne(t[ids[2]], u)) && (n < 4 || okOne(t[ids[3]], u)) && (n < 5 || okOne(t[ids[4]], u))
+          && (n < 6 || okOne(t[ids[5]], u)) && (n < 7 || okOne(t[ids[6]], u)) && (n < 8 || okOne(t[ids[7]], u))
+          && (n < 9 || okOne(t[ids[8]], u)) && (n < 10 || okOne(t[ids[9]], u));
+      }
+      function onlyNamed(keys, group) {
+        return group ? keys.hasOnly(request.resource.data.many) && okMany() : keys.hasOnly([request.resource.data.last]);
+      }
       allow read: if can('check', 'view');
-      allow create: if can('check', 'view') && okShard()
-        && request.resource.data.ticks.keys().hasOnly([request.resource.data.last]);
+      allow create: if resource == null && can('check', 'view') && okShard()
+        && onlyNamed(request.resource.data.ticks.keys(), 'many' in request.resource.data);
       allow update: if can('check', 'view') && okShard()
         && request.resource.data.roundId == resource.data.roundId
-        && request.resource.data.ticks.diff(resource.data.ticks).affectedKeys().hasOnly([request.resource.data.last]);
+        && onlyNamed(request.resource.data.ticks.diff(resource.data.ticks).affectedKeys(), changed().hasAny(['many']));
       allow delete: if can('check', 'rounds');
     }
 
@@ -539,18 +853,35 @@ service cloud.firestore {
       allow read: if can('check', 'review') || (active() && resource.data.byUid == uid());
       allow create: if can('check', 'report')
         && request.resource.data.byUid == uid()
-        && request.resource.data.status == 'pending';
-      allow update: if can('check', 'review');
+        && request.resource.data.status == 'pending' && okReport() && okChg();
+      // v7.3.2: the report is about one asset and carries only the boxes a count can change; it is answered once, and answering can't rewrite it.
+      function okReport() {
+        let d = request.resource.data;
+        return d.assetId is string && d.assetId.size() > 0 && d.assetId.size() <= 200 && d.get('assetLabel', '') is string && d.get('assetLabel', '').size() <= 200
+          && d.proposed is map && d.proposed.keys().hasOnly(['condition', 'qty', 'itemSpace', 'itemLocation', 'serialNo', 'remarks'])
+          && (!('qty' in d.proposed) || (d.proposed.qty is int && d.proposed.qty >= 0 && d.proposed.qty <= 99999))
+          && d.get('current', {}) is map && d.get('current', {}).size() <= 20 && d.note is string && d.note.size() <= 4000;
+      }
+      allow update: if can('check', 'review') && resource.data.status == 'pending' && request.resource.data.status in ['approved', 'rejected'] && okChg()
+        && changed().hasOnly(['chg', 'status', 'reviewedBy', 'reviewedAt', 'reviewNote', 'updatedAt', 'updatedBy']);
       allow delete: if isAdmin();
     }
 
     // ---------- audit log (append-only) ----------
     match /logs/{id} {
       allow read: if can('logs', 'view');
-      allow create: if active() && request.resource.data.byUid == uid();
+      // v7.3: one asset's history (control 47). Only a question about one named asset, a page at a time. On for Co-Admins unless unticked.
+      allow list: if active() && (isAdmin() || me().get('perm', {}).get('catalogue', {}).get('history', me().role == 'Co-Admin') == true)
+        && me().get('viewCats', []).size() == 0 && resource.data.assetId > '' && request.query.limit <= 100;
+      allow create: if active() && request.resource.data.byUid == uid() && request.resource.data.by is string && request.resource.data.by.lower() == request.auth.token.email.lower()
+        && request.resource.data.byName is string && request.resource.data.byName.size() <= 80
+        && request.resource.data.note is string && request.resource.data.note.size() <= 4000 && request.resource.data.changes is list && request.resource.data.changes.size() <= 60;
       allow update: if false;
       allow delete: if isPrimary();
     }
+
+    // The app asks for this one record to learn which rules are published (Settings > Release check). Nothing is stored in it.
+    match /release/{which} { allow get: if active() && which in ['rules-7-3-1', 'rules-7-3-2']; }
 
     // Everything else is closed.
     match /{path=**} {

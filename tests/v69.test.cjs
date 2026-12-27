@@ -32,7 +32,7 @@ check("manpower: role and number accepted (any letter case)", J.manpowerProblem(
 // --- source checks ---
 const jobs = read("public/js/jobs.js"), avail = read("public/js/availability.js"), shell = read("public/js/shell.js"), today = read("public/js/today.js"), events = read("public/js/events.js"), css = read("public/css/base.css");
 check("Maps link is gone from Today and the calendar", !/google\.com\/maps|mapsUrl|Google Maps/.test(today + events));
-check("roster cells carry no show letters", /const label = wd \? "!" : "";/.test(avail) && !/slice\(0, 2\)\.toUpperCase/.test(avail));
+check("roster cells carry no show letters", /\$\{wd \? "!" : off \? "\?" : ""\}<\/td>/.test(avail) && !/slice\(0, 2\)\.toUpperCase/.test(avail));
 check("both manpower fields are marked required", (jobs.match(/Manpower needed \*/g) || []).length === 2 && !/Manpower needed <span/.test(jobs));
 check("both show forms save the break", /breakH: \+\$r\("#dm-break"\)/.test(jobs) && /breakH: \+\$r\("#je-break"\)/.test(jobs));
 check("repeat copies keep the break", /breakH: \+j\.breakH \|\| 0/.test(jobs));

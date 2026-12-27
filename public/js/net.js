@@ -95,11 +95,12 @@ function ipFormDraw() {
     box.innerHTML = ipRows.map((r, i) => `<div class="ip-row">
         <input type="text" class="ip-in mono" data-ipi="${i}" data-k="ip" value="${esc(r.ip)}" placeholder="192.168.1.20" inputmode="decimal" maxlength="15" autocomplete="off" aria-label="IP address ${i + 1}" ${ipFormOff ? "disabled" : ""}>
         <input type="text" class="ip-why" data-combo="ipwhy" data-ipi="${i}" data-k="why" value="${esc(r.why)}" placeholder="What it is for" maxlength="40" autocomplete="off" aria-label="What IP ${i + 1} is for" ${ipFormOff ? "disabled" : ""}>
-        <button type="button" class="btn btn-sm ip-del" onclick="ipDelRow(${i})" title="Remove this IP" aria-label="Remove IP ${i + 1}" ${ipFormOff ? "disabled" : ""}>✕</button>
+        <button type="button" class="btn btn-sm ip-del" data-do="ipDelRow" data-i="${i}" title="Remove this IP" aria-label="Remove IP ${i + 1}" ${ipFormOff ? "disabled" : ""}>✕</button>
     </div>`).join("");
     const add = $("ip-add");
     if (add) add.classList.toggle("hidden", ipFormOff);
 }
+const netStartBtn = () => canOpenView("catalogue") ? `<button type="button" class="btn btn-sm btn-primary" data-tab="catalogue">Open Asset Catalogue</button>` : "";
 function ipAddRow() {
     if (ipFormOff) return;
     ipRows.push({ ip: "", why: "" });
@@ -167,7 +168,7 @@ function swFormDraw() {
     box.innerHTML = swRows.map((r, i) => `<div class="ip-row">
         <input type="text" class="ip-in mono" data-combo="swver" data-swi="${i}" data-k="ver" value="${esc(r.ver)}" placeholder="V2.14.1" maxlength="30" autocomplete="off" aria-label="Software version ${i + 1}" ${swFormOff ? "disabled" : ""}>
         <input type="text" class="ip-why" data-combo="swwhy" data-swi="${i}" data-k="why" value="${esc(r.why)}" placeholder="What it is for (Console OS)" maxlength="40" autocomplete="off" aria-label="What software ${i + 1} is for" ${swFormOff ? "disabled" : ""}>
-        <button type="button" class="btn btn-sm ip-del" onclick="swDelRow(${i})" title="Remove this one" aria-label="Remove software ${i + 1}" ${swFormOff ? "disabled" : ""}>✕</button>
+        <button type="button" class="btn btn-sm ip-del" data-do="swDelRow" data-i="${i}" title="Remove this one" aria-label="Remove software ${i + 1}" ${swFormOff ? "disabled" : ""}>✕</button>
     </div>`).join("");
     const add = $("sw-add");
     if (add) add.classList.toggle("hidden", swFormOff);
@@ -295,7 +296,7 @@ function renderIp() {
         free.classList.remove("hidden");
     } else free.classList.add("hidden");
     const body = $("ip-body");
-    if (!all.length) { body.innerHTML = `<div class="empty-state">No IP addresses yet. Add one in an asset's Edit window.</div>`; return; }
+    if (!all.length) { body.innerHTML = `<div class="empty-state">No IP addresses yet. Open an asset, press Edit and fill in its IP addresses. ${netStartBtn()}</div>`; return; }
     if (!rows.length) { body.innerHTML = `<div class="empty-state">Nothing matches.</div>`; return; }
     // One row per device: its addresses sit together and the device, place and status are shown once.
     const groups = [], gmap = new Map();
@@ -329,13 +330,16 @@ function renderSoftware() {
     const locs = [...new Set(all.map(a => dv(a.itemLocation)).filter(Boolean))].sort((a, b) => a.localeCompare(b));
     locSel.innerHTML = `<option value="ALL">All locations</option>` + locs.map(l => `<option value="${esc(l)}">${esc(l)}</option>`).join("");
     locSel.value = [...locSel.options].some(o => o.value === want) ? want : "ALL";
+    const cmp = $("sw-compare"); cmp.setAttribute("aria-pressed", String(swComparing)); cmp.textContent = swComparing ? "Show every device" : "Compare matching models";
+    ["sw-loc", "sw-sort"].forEach(id => $(id).classList.toggle("hidden", swComparing));
+    if (swComparing && all.length) { $("sw-body").innerHTML = swCompareHtml(lc($("sw-search").value.trim())); return; }
     const q = lc($("sw-search").value.trim()), loc = locSel.value, sort = $("sw-sort").value;
     const when = a => a.softwareAt || "";
     let rows = all.filter(a => (loc === "ALL" || dv(a.itemLocation) === loc) && (!q || lc(`${assetLabel(a)} ${a.brand} ${a.model} ${parseSw(a.software).map(r => r.ver + " " + r.why).join(" ")} ${a.itemLocation} ${a.designation}`).includes(q)));
     rows.sort((a, b) => sort === "NAME" ? assetLabel(a).localeCompare(assetLabel(b))
         : sort === "NEW" ? when(b).localeCompare(when(a)) : (when(a) || "0").localeCompare(when(b) || "0") || assetLabel(a).localeCompare(assetLabel(b)));
     const body = $("sw-body");
-    if (!all.length) { body.innerHTML = `<div class="empty-state">No software versions yet. Add one in an asset's Edit window.</div>`; return; }
+    if (!all.length) { body.innerHTML = `<div class="empty-state">No software versions yet. Open an asset, press Edit and fill in its software. ${netStartBtn()}</div>`; return; }
     if (!rows.length) { body.innerHTML = `<div class="empty-state">Nothing matches.</div>`; return; }
     const anyEdit = rows.some(a => canEditCell(a, "software"));
     body.innerHTML = `<div class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>Model</th><th>Location</th><th>Software version</th><th>For</th><th>Version updated</th>${anyEdit ? "<th></th>" : ""}</tr></thead><tbody>${rows.map(a => {

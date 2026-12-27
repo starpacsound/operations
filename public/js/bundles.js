@@ -57,13 +57,19 @@ const Bundles = (() => {
     const ASK_ASSETS = 10;            // B11: an Admin save reads at most this many assets to find their bundles (see locate)
 
     const clone = o => JSON.parse(JSON.stringify(o));
-    const bytes = o => { try { return JSON.stringify(o).length; } catch (e) { return 0; } };
+    // as stored: Chinese or accented text takes 2 to 4 bytes a letter, so letters can't be counted instead (Codex 28)
+    const utf8 = typeof TextEncoder === "function" ? new TextEncoder() : { encode: s => ({ length: unescape(encodeURIComponent(s)).length }) };
+    const bytes = o => { try { return utf8.encode(JSON.stringify(o)).length; } catch (e) { return 0; } };
     const slug = s => String(s || "General").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "general";
     const partOf = bid => parseInt(String(bid).split("-").pop(), 10) || 1;
 
     // ---------------------------------------------------------------- index (which bundle holds which asset)
     // Filled by the inventory watcher; the save path uses it to find an asset's current bundle.
     const index = new Map();
+    // v7.3: a phone or laptop with a wrong clock. off = how far it is from the site's own clock (shell.js asks once at opening, no database read);
+    // the times saved with bookings, copies and the log are put right by it.
+    const clock = { off: 0, ms: () => Date.now() + clock.off, iso: () => new Date(clock.ms()).toISOString() };
+    const timing = { away: 60 * 1000, resume: 4000, retry: 30 * 1000 };   // v7.2: see watchInventory (the checks shorten them)
     let interest = true, resume = null;   // R5 (change 6): see watchInventory / setInterest
     let trusted = () => false;        // the app sets this to isAdmin()
     // What the index above stands for: the change number it is up to date with, the bundles it holds, and whether those
@@ -91,7 +97,8 @@ const Bundles = (() => {
 
     // ---------------------------------------------------------------- build (Admin button + demo seed)
     // assets: [{ id, ...data }]. Returns { bundles: { bid: {cat, v, items, last} }, meta }.
-    function build(assets, prevSeq) {
+    // tag (v7.3.2): a rebuild writes its groups under other names than the ones in use ("mics-b-1" beside "mics-1"), see buildBundles.
+    function build(assets, prevSeq, tag) {
         const seq = (prevSeq || 0) + 1;
         const byCat = {};
         assets.forEach(a => { const c = a.category || "General"; (byCat[c] = byCat[c] || []).push(a); });
@@ -107,7 +114,7 @@ const Bundles = (() => {
                 const sz = bytes(data) + id.length + 8;
                 if (!cur || cur.n >= MAX_ASSETS || cur.sz + sz > MAX_BYTES) {
                     part++;
-                    const bid = `${base}-${part}`;
+                    const bid = `${base}${tag ? "-" + tag : ""}-${part}`;
                     cur = bundles[bid] = { cat, v: seq, items: {}, last: [], n: 0, sz: 0, bid };
                 }
                 cur.items[id] = data; cur.n++; cur.sz += sz;
@@ -378,40 +385,77 @@ const Bundles = (() => {
     // transaction per part (chunk). ns = firebase.firestore (for FieldPath / FieldValue).
     // onProgress(doneAssets, totalAssets, part, parts) runs after each transaction (imports show it).
     // B6: if a later transaction fails, the error carries .partial (see partialError): the earlier ones stay saved, whole.
+    // v7.3: an op may say what its record must still hold ({ must: { condition: "Available" }, mustSay: "SM58 #3" }): checked on
+    // the stored record inside the save, so nothing is saved when someone else was a moment faster (two people lending the
+    // same unit). A save in several parts checks them all in its first part.
+    function checkMust(ops, storedOf) {
+        // a list of values = any of them; a field that isn't there counts as empty
+        const txt = v => v === undefined || v === null ? "" : String(v);
+        const gone = ops.filter(o => o.must).filter(o => { const d = storedOf(o); return !d || Object.entries(o.must).some(([k, v]) => !(Array.isArray(v) ? v : [v]).some(x => txt(x) === txt(d[k]))); });
+        if (gone.length) throw Object.assign(new Error(`${[...new Set(gone.map(o => o.mustSay || "It"))].join(", ")} ${gone.length === 1 ? "was" : "were"} changed by someone else a moment ago, so nothing was saved. Close this and check again.`), { code: "changed-meanwhile" });
+    }
+    // v7.3.2 (R3): stock counts and conditions are worked out on the asset as stored when the save lands: "2 fewer faulty", "back from
+    // this loan". Such an op carries make(stored) => the fields to write, or null to leave the asset alone; its data is only what the
+    // screen expected. made() returns the ops as they will be written.
+    // Two steps for the same asset in one save (two loans of the same item received together) each start from what the one before left.
+    const made = (part, storedOf) => {
+        const soFar = new Map();
+        return part.flatMap(o => {
+            if (!o.make) return [o];
+            const cur = soFar.get(o.id) || storedOf(o.id), { make, ...rest } = o;
+            if (!cur) throw new Error("This asset is not in the inventory any more. Nothing was saved.");
+            const data = make({ id: o.id, ...clone(cur) });
+            if (data) soFar.set(o.id, { ...cur, ...clone(data) });
+            return data ? [{ ...rest, data }] : [];
+        });
+    };
+    // Returns { made } (the ops worked out inside the save, as written) for the Sheets backup.
     async function commitTx(db, ns, ops, onProgress) {
         const FP = (...p) => new ns.FieldPath(...p);
         const metaRef = db.collection("invMeta").doc("changes");
         const total = ops.filter(o => o.col === "inventory").length;
         const parts = chunk(ops, 400);
-        let done = 0;
+        let done = 0, all = [];
         for (let p = 0; p < parts.length; p++) {
-            const part = parts[p];
-            let applied = null;
+            let applied = null, built = [];
             try {
                 await db.runTransaction(async t => {
                     applied = null;
+                    let part = parts[p];
                     const metaSnap = await t.get(metaRef);
                     ReadStats.add("invMeta", 1); ReadStats.rule(2);      // R9: this read, and the save at the end
                     const current = new Map();
-                    if (metaSnap.exists) {
+                    const must = (p === 0 ? ops : part).filter(o => o.must), held = new Map();
+                    for (const o of must) {
+                        const s = await t.get(db.collection(o.col).doc(o.id));
+                        ReadStats.add(o.col, 1); ReadStats.rule();
+                        held.set(o, s.exists ? s.data() : null);
+                        if (o.col === "inventory") current.set(o.id, held.get(o));
+                    }
+                    checkMust(must, o => held.get(o));
+                    {
                         // Updates need the stored asset; deletes only when we don't already know its bundle.
-                        const ids = [...new Set(part.filter(o => o.col === "inventory" && (o.op === "update" || o.op === "merge" || (o.op === "delete" && !index.has(o.id)))).map(o => o.id))];
+                        const ids = [...new Set(part.filter(o => o.col === "inventory" && (o.make || metaSnap.exists) && (o.op === "update" || o.op === "merge" || (o.op === "delete" && !index.has(o.id)))).map(o => o.id))];
                         for (const id of ids) {
+                            if (current.has(id)) continue;
                             const s = await t.get(db.collection("inventory").doc(id));
                             ReadStats.add("inventory", 1); ReadStats.rule();
                             current.set(id, s.exists ? s.data() : null);
                         }
                     }
+                    built = part.filter(o => o.make);
+                    if (built.length) { const ids = new Set(built.map(o => o.id)); part = made(part, id => current.get(id)); built = part.filter(o => o.col === "inventory" && ids.has(o.id)); }
                     // B11 (reads only, so before any write below): each asset's bundle as the database has it.
                     const where = metaSnap.exists ? await locate(t, db, part, metaSnap.data(), current) : null;
                     part.forEach(o => {
                         const ref = db.collection(o.col).doc(o.id);
-                        if (o.op === "set") t.set(ref, o.data);
-                        else if (o.op === "merge") t.set(ref, o.data, { merge: true });
-                        else if (o.op === "update") t.update(ref, o.data);
+                        const data = withChg(o, o.data, ns);
+                        if (o.op === "set") t.set(ref, data);
+                        else if (o.op === "merge") t.set(ref, data, { merge: true });
+                        else if (o.op === "update") t.update(ref, data);
                         else if (o.op === "delete") t.delete(ref);
                     });
-                    if (!metaSnap.exists) return;                    // bundles not built yet: plain save
+                    if (!metaSnap.exists || !part.some(o => o.col === "inventory")) return;   // bundles not built yet (or no asset left to change): plain save
                     const { bundleOps, meta } = expand(part, metaSnap.data(), current, where);
                     applied = { seq: meta.seq, ops: bundleOps.map(b => ({ bid: b.bid, cat: b.cat, isNew: b.isNew, sets: b.sets, dels: b.dels })) };
                     bundleOps.forEach(b => {
@@ -426,12 +470,15 @@ const Bundles = (() => {
                 });
             } catch (err) {
                 if (p === 0) throw err;                          // nothing saved: the plain error, as before
+                err = err instanceof Error ? err : new Error(String(err)); err.made = all;
                 throw partialError(err, parts.slice(0, p).flat(), parts.slice(p).flat(), done, total);
             }
             if (applied) noteOwn(applied);                       // per saved part, so a save that stops half way still shows what was saved
-            done += part.filter(o => o.col === "inventory").length;
+            all = all.concat(built);
+            done += parts[p].filter(o => o.col === "inventory").length;
             if (onProgress) onProgress(done, total, p + 1, parts.length);
         }
+        return { made: all };
     }
 
     // ---------------------------------------------------------------- field changes (v6.5, from v5.26 B7)
@@ -448,6 +495,7 @@ const Bundles = (() => {
         add: (n, min) => (fvOk(), min === undefined ? { __fv: "add", n: +n || 0 } : { __fv: "add", n: +n || 0, min }),
         union: (...v) => (fvOk(), { __fv: "union", v }),
         remove: (...v) => (fvOk(), { __fv: "remove", v }),
+        drop: () => (fvOk(), { __fv: "drop" }),       // v7.3.2: takes the field itself away (one day's hours), whatever else is saved beside it
         ready: fvReady,
         is: x => !!x && typeof x === "object" && !Array.isArray(x) && typeof x.__fv === "string",
         UPDATING_MSG
@@ -456,6 +504,7 @@ const Bundles = (() => {
     const getPath = (o, path) => path.split(".").reduce((x, p) => (x && typeof x === "object" ? x[p] : undefined), o);
     function fvValue(cur, x) {
         if (x.__fv === "add") { const v = (parseInt(cur, 10) || 0) + x.n; return x.min === undefined ? v : Math.max(x.min, v); }
+        if (x.__fv === "drop") return undefined;
         const arr = Array.isArray(cur) ? cur.slice() : [];
         if (x.__fv === "union") { x.v.forEach(e => { if (!arr.some(y => canon(y) === canon(e))) arr.push(e); }); return arr; }
         return arr.filter(y => !x.v.some(e => canon(y) === canon(e)));
@@ -476,7 +525,7 @@ const Bundles = (() => {
         if (!hasFv(data)) return data;
         const F = ns.FieldValue;
         return Object.fromEntries(Object.entries(data).map(([k, v]) => [k, Fv.is(v)
-            ? (v.__fv === "add" ? F.increment(v.n) : v.__fv === "union" ? F.arrayUnion(...v.v) : F.arrayRemove(...v.v))
+            ? (v.__fv === "drop" ? F.delete() : v.__fv === "add" ? F.increment(v.n) : v.__fv === "union" ? F.arrayUnion(...v.v) : F.arrayRemove(...v.v))
             : hasFv(v) ? toFs(v, ns) : v]));
     }
 
@@ -508,8 +557,71 @@ const Bundles = (() => {
                     const db = await open();
                     await new Promise((res, rej) => { const tx = db.transaction(OS, "readwrite"); tx.objectStore(OS).put(val, key); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
                 } catch (e) { /* ignore */ }
+            },
+            // Everything kept on this device (sign-out on a shared one, v7.3).
+            async clear() {
+                mem.clear();
+                if (!persist) return;
+                try {
+                    const db = await open();
+                    await new Promise((res, rej) => { const tx = db.transaction(OS, "readwrite"); tx.objectStore(OS).clear(); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+                } catch (e) { /* storage blocked: nothing was kept */ }
             }
         };
+    }
+    // ---------------------------------------------------------------- lists kept on the device (v7.3, P7)
+    // Reopening the app used to download a full-timer's lists again (open loans, faults, gear lists, reminders). Now the last copy on this
+    // device is shown and only what changed since is asked for: every save to these records carries the database's own time (chg, store.js).
+    //   - No copy, or one not opened for a month: the ordinary list, as before, and a copy is kept from it.
+    //   - A copy: shown at once; the records with a newer chg come in (1 read when nothing changed), and then the database counts the list
+    //     (1 read). If the numbers differ (a record was deleted), the ordinary list is loaded.
+    // keep(row) must say for one record what q says to the database. Only for people whose rules let them ask for the whole collection.
+    const KEPT_MS = 31 * 24 * 3600 * 1000, KEPT_MARGIN = 60 * 1000;
+    const chgOf = r => typeof r.chg === "number" ? r.chg : r.chg && r.chg.toMillis ? r.chg.toMillis() : 0;
+    // o.on() says whether copies may be used: the new rules are in, for a week by now (release.js), so nobody's app is still the version
+    // before, whose saves carry no chg.
+    const KEPT_COLS = new Set(["maintenance", "loans", "shows", "reminders", "discrepancies"]);
+    let stampOn = false;
+    const withChg = (o, data, ns) => stampOn && data && KEPT_COLS.has(o.col) && o.op !== "delete" ? { ...data, chg: ns.FieldValue.serverTimestamp() } : data;
+    function watchKept(store, o, cb, onErr) {
+        if (!cache) cache = makeCache(store.mode === "cloud");
+        let stopped = false, unsub = null, map = null, mark = 0, keeping = false, timer = null;
+        const plain = r => { const c = chgOf(r), x = { ...r }; if (c) x.chg = c; else delete x.chg; return x; };
+        const rowsNow = () => [...map.values()].filter(o.keep);
+        const save = () => { clearTimeout(timer); timer = setTimeout(() => { if (!stopped && keeping && mark) cache.put(o.key, { rows: rowsNow(), mark, at: Date.now() }); }, 1500); };
+        const whole = () => {
+            stop();
+            unsub = store.watchCol(o.col, o.q, (rows, fromCache) => {
+                if (stopped) return;
+                map = new Map(rows.map(r => [r.id, plain(r)]));
+                if (!fromCache) { rows.forEach(r => { mark = Math.max(mark, chgOf(r)); }); save(); }
+                cb(rowsNow(), fromCache);
+            }, onErr);
+        };
+        const stop = () => { if (unsub) try { unsub(); } catch (e) { /* ended */ } unsub = null; };
+        const start = async () => {
+            keeping = !!o.on();
+            const hit = keeping ? await cache.get(o.key) : null, now = Date.now();
+            if (stopped) return;
+            if (!(hit && hit.rows && hit.mark && now - hit.at >= 0 && now - hit.at < KEPT_MS)) return whole();
+            map = new Map(hit.rows.map(r => [r.id, r])); mark = hit.mark;
+            cb(rowsNow(), true);
+            let checked = false;
+            unsub = store.watchCol(o.col, { where: [["chg", ">", store.timeOf(mark - KEPT_MARGIN)]] }, (rows, fromCache) => {
+                if (stopped) return;
+                rows.forEach(r => { map.set(r.id, plain(r)); mark = Math.max(mark, chgOf(r)); });
+                if (fromCache && !checked) return cb(rowsNow(), true);
+                if (checked) { save(); return cb(rowsNow(), fromCache); }
+                checked = true;
+                Promise.resolve(store.count(o.col, o.q)).then(n => {
+                    if (stopped) return;
+                    if (n !== null && n !== rowsNow().length) return whole();
+                    save(); cb(rowsNow(), false);
+                }, () => { if (!stopped) whole(); });
+            }, err => { if (!stopped) { console.warn("Kept list:", err && err.code); whole(); } });
+        };
+        start();
+        return () => { stopped = true; clearTimeout(timer); stop(); };
     }
     let cache = null;
 
@@ -556,6 +668,9 @@ const Bundles = (() => {
         let st = null;                    // { seq, bundles: { bid: { v, cat, items } } }
         let legacyUnsub = null, stopped = false, queue = Promise.resolve(), saveTimer = null, isLegacy = false, complete = false;
         let rows = null, posOf = new Map(), all = true, failed = false;   // rows handed out last, and where each id sits in them
+        // v7.3.2 (B1, Codex 12): something couldn't be fetched (the signal dropped). The last good copy stays on screen, whole-stock jobs
+        // wait (info.short), and the missing part is asked for again after 30 seconds and with the next change.
+        let short = "", told = "", lastMeta = null, retryTimer = null;
         const touched = new Set();        // ids whose row may need redrawing
         const fail = err => { failed = true; if (onErr) onErr(err); };
 
@@ -590,7 +705,7 @@ const Bundles = (() => {
             touched.clear(); all = false;
             synced.seq = st.seq; synced.bids = new Set(Object.keys(st.bundles)); synced.complete = complete;
             stats.bundles = Object.keys(st.bundles).length;
-            if (changed || failed) { failed = false; cb(rows, { legacy: false }); }
+            if (changed || failed || short !== told) { failed = false; told = short; cb(rows, { legacy: false, short }); }
         };
         const save = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => cache.put(key, st), 800); };
         const stopLegacy = () => { if (legacyUnsub) { try { legacyUnsub(); } catch (e) { /* ignore */ } legacyUnsub = null; } };
@@ -644,12 +759,15 @@ const Bundles = (() => {
             const toRead = [...patchIds].filter(([, bid]) => !download.includes(bid));
             if (toRead.length > PATCH_LIMIT) { patchable.forEach(bid => download.push(bid)); patchable.length = 0; }
             patchable.forEach(bid => { st.bundles[bid].v = meta.bundles[bid].v; });
+            const LOST = {};                  // no answer from the database: not the same as "it doesn't exist"
+            let lost = 0;
 
             download.forEach(touchBundle);
             // F7: downloads and catch-up reads go out a few at a time side by side, not one after another.
-            const bundleDocs = await inGroups(download, bid => store.getDoc("invBundles", bid).catch(() => null));
+            const bundleDocs = await inGroups(download, bid => store.getDoc("invBundles", bid).catch(err => refused(err) ? null : LOST));
             download.forEach((bid, i) => {
                 const doc = bundleDocs[i];
+                if (doc === LOST) { lost++; return; }        // its old version number stays, so it is downloaded next time
                 stats.reads++; stats.bundleDownloads++;
                 // W2: keep the version the change record lists, not the record's own v (anyone signed in can write junk
                 // there; a record one save newer than the change record is simply patched again on the next notice).
@@ -661,25 +779,33 @@ const Bundles = (() => {
             const reread = [];
             for (const [id, bid] of patchIds) {
                 touched.add(id);
-                // Drop the asset from every other bundle; the bundle it now lives in gets the fresh copy.
-                Object.entries(st.bundles).forEach(([b, x]) => { if (b !== bid) delete x.items[id]; });
-                if (!download.includes(bid)) reread.push([id, bid]);   // a downloaded bundle is already fresh
+                if (!download.includes(bid)) { reread.push([id, bid]); continue; }
+                // a downloaded bundle is already fresh; the asset leaves every other bundle
+                if (st.bundles[bid] && st.bundles[bid].v === meta.bundles[bid].v) dropElsewhere(id, bid);
             }
-            const assetDocs = await inGroups(reread, ([id]) => store.getDoc("inventory", id).catch(() => null));
+            const assetDocs = await inGroups(reread, ([id]) => store.getDoc("inventory", id).catch(err => refused(err) ? null : LOST));
             reread.forEach(([id, bid], i) => {
                 const doc = assetDocs[i];
+                if (doc === LOST) { lost++; if (st.bundles[bid]) st.bundles[bid].v = -1; return; }      // keep the old copy; the bundle is fetched whole next time
                 stats.reads++; stats.assetReads++;
+                dropElsewhere(id, bid);       // the bundle it now lives in gets the fresh copy
                 if (st.bundles[bid]) delete st.bundles[bid].items[id];
                 if (doc && visible(doc.category) && st.bundles[bid]) { const { id: _, ...data } = doc; st.bundles[bid].items[id] = data; }
             });
             if (stopped) return;
             Object.keys(st.bundles).forEach(bid => { if (!wanted.has(bid)) { touchBundle(bid); delete st.bundles[bid]; } });
             st.seq = meta.seq;
-            complete = want.every(([bid]) => st.bundles[bid]);
+            complete = want.every(([bid, b]) => st.bundles[bid] && st.bundles[bid].v === b.v);
+            const have = want.reduce((n, [bid]) => n + (st.bundles[bid] ? Object.keys(st.bundles[bid].items).length : 0), 0), listed = want.reduce((n, [, b]) => n + (b.n || 0), 0);
+            short = !complete ? "part" : have < listed - Math.max(5, listed * 0.02) ? "count" : "";
+            clearTimeout(retryTimer);
+            if (lost) retryTimer = setTimeout(() => { if (!stopped && lastMeta) run(lastMeta); }, timing.retry);
             emit(); save();
         }
 
-        const run = meta => { queue = queue.then(() => apply(meta)).catch(err => { console.error("bundles", err); fail(err); }); return queue; };
+        const dropElsewhere = (id, bid) => Object.entries(st.bundles).forEach(([b, x]) => { if (b !== bid && id in x.items) { delete x.items[id]; touched.add(id); } });
+        const refused = err => !!err && err.code === "permission-denied";      // the rules don't show it to this person: a real answer
+        const run = meta => { if (meta) lastMeta = meta; queue = queue.then(() => apply(meta)).catch(err => { console.error("bundles", err); fail(err); }); return queue; };
         // R5 (change 6): while no page that shows stock is open, a change notice is only kept (the latest one): the edits it
         // lists are fetched in one go when such a page opens (setInterest), which waits for that before drawing. The first
         // notice is always applied, and the old way of reading stock (bundles not built) is never held.
@@ -688,15 +814,38 @@ const Bundles = (() => {
         // Y1: "doesn't exist" from this browser's memory only (offline) says nothing about the database: keep what is shown
         // and wait for the server, never start the whole-inventory listener on it. (An older store.js passes no fromCache:
         // then this is v6.7's behaviour.)
-        const unsub = store.watchDoc("invMeta", "changes", (meta, fromCache) => {
-            if (!meta && fromCache === true) return;
-            if (!interest && meta && st && !legacyUnsub) { held = meta; return; }
-            held = null; run(meta);
-        }, fail, { cacheFlag: true });
-        const mine = () => { if (stopped || !held) return null; const m = held; held = null; return run(m); };
+        // v7.2: a minute after the last page that shows stock was left, the listener itself stops too (each stock change
+        // used to cost every open app one read). Opening such a page starts it again: one read, and the page waits for it
+        // (at most timing.resume: without a connection the stock already here is shown).
+        let unsub = null, awayTimer = null, waiting = [];
+        const answered = () => { const w = waiting; waiting = []; w.forEach(f => f()); };
+        const listen = () => {
+            unsub = store.watchDoc("invMeta", "changes", (meta, fromCache) => {
+                if (!meta && fromCache === true) return;
+                if (!interest && meta && st && !legacyUnsub) { held = meta; return; }
+                held = null; run(meta).then(answered);
+            }, err => { fail(err); answered(); }, { cacheFlag: true });
+        };
+        const stopListening = () => { const u = unsub; unsub = null; if (u) try { u(); } catch (e) { /* ignore */ } };
+        listen();
+        const mine = () => {
+            clearTimeout(awayTimer); awayTimer = null;
+            if (stopped) return null;
+            if (!interest) {
+                awayTimer = setTimeout(() => { awayTimer = null; if (!stopped && !interest && st && !legacyUnsub) { held = null; stopListening(); } }, timing.away);
+                return null;
+            }
+            if (!unsub) {
+                const p = new Promise(ok => { const t = setTimeout(ok, timing.resume); waiting.push(() => { clearTimeout(t); ok(); }); });
+                listen();
+                return p;
+            }
+            if (!held) return null;
+            const m = held; held = null; return run(m);
+        };
         resume = mine;
         return () => {
-            stopped = true; held = null; if (resume === mine) resume = null; stopLegacy(); try { unsub(); } catch (e) { /* ignore */ } clearTimeout(saveTimer); if (st) cache.put(key, st);
+            stopped = true; held = null; clearTimeout(awayTimer); clearTimeout(retryTimer); answered(); if (resume === mine) resume = null; stopLegacy(); stopListening(); clearTimeout(saveTimer); if (st) cache.put(key, st);
             // The next person to sign in on this tab starts from the browser copy, not from this session's memory.
             synced.seq = -1; synced.bids = new Set(); synced.complete = false; ownTx.length = 0; ownIds.clear();
         };
@@ -725,7 +874,7 @@ const Bundles = (() => {
             const map = Object.fromEntries(rows.map(r => { const { id, ...d } = r; return [id, d]; }));
             // mark = when the copy was taken. Docs saved since then (less a 10-minute allowance for clocks
             // that are a little off) are read on top of it.
-            const now = new Date().toISOString();
+            const now = clock.iso();
             const data = { ...(spec.extra || {}), rows: map, mark: now, builtAt: now, n: rows.length };
             if (bytes(data) > MAX_BYTES) return;      // too big for one record: keep reading the live list
             wrote = true;
@@ -741,7 +890,8 @@ const Bundles = (() => {
         const outer = store.watchDoc(spec.copyCol, spec.copyId, (copy, fromCache) => {
             if (!copy && fromCache === true) return;       // Y1: not held in memory (offline) is not "no copy": wait for the server
             if (stopped || fullMode) return;
-            const fresh = copy && copy.builtAt && (Date.now() - Date.parse(copy.builtAt) < MAX_AGE_MS) && (!spec.validFrom || copy.builtAt >= spec.validFrom);
+            const age = copy && copy.builtAt ? clock.ms() - Date.parse(copy.builtAt) : NaN;      // one dated in the future is not believed (S12)
+            const fresh = copy && copy.rows && age > -SKEW_MS && age < MAX_AGE_MS && !(Date.parse(copy.mark) > clock.ms() + SKEW_MS) && (!spec.validFrom || copy.builtAt >= spec.validFrom);
             if (!fresh) return full();
             base = copy.rows || {};
             const since = copy.mark ? new Date(Date.parse(copy.mark) - SKEW_MS).toISOString() : "";
@@ -767,12 +917,16 @@ const Bundles = (() => {
     }
 
     return {
-        MAX_ASSETS, OLD_KEEP_MS, ownTx, cachedList, putCachedList, build, expand, chunk, chunkOps, commitTx, partialError, noteOwn, sinceOf, synced, index, stats, watchInventory, watchAvailMonth, watchCopy,
+        MAX_ASSETS, OLD_KEEP_MS, ownTx, cachedList, putCachedList, build, expand, chunk, chunkOps, commitTx, checkMust, made, partialError, inGroups, noteOwn, sinceOf, synced, index, stats, watchInventory, watchAvailMonth, watchCopy,
         Fv, hasFv, resolve, toFs,
         setTrusted(fn) { trusted = fn; },
         // R5 (change 6): is a page that shows stock open? Turning it on returns a promise of the held edits being applied
         // (null when nothing was held), so the page can wait for it.
-        setInterest(on) { interest = !!on; return interest && resume ? resume() : null; },
+        setInterest(on) { interest = !!on; return resume ? resume() : null; },
+        timing,
+        clock, watchKept, chgOf, withChg, KEPT_COLS, setStamp(on) { stampOn = !!on; }, stamping: () => stampOn,
+        // Takes everything kept in this browser away (stock, people, lists). The next sign-in downloads it again.
+        async wipe(persist) { if (!cache) cache = makeCache(persist); await cache.clear(); },
         resetCache() { cache = null; }
     };
 })();

@@ -28,13 +28,26 @@ async function logoAsPng() {
 }
 
 const pdfDate = (d, withTime) => {
-    const x = new Date(String(d).length === 10 ? d + "T00:00:00" : d);
+    const x = new Date(isDay(d) ? dayMs(d) : d), tz = { timeZone: isDay(d) ? "UTC" : SG };
     if (isNaN(x)) return pdfText(d || "");
-    return x.toLocaleString(undefined, withTime ? { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" } : { day: "2-digit", month: "short", year: "numeric" });
+    return x.toLocaleString("en-GB", withTime ? { ...tz, day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" } : { ...tz, day: "2-digit", month: "short", year: "numeric" });
 };
 
 // Starts an A4 report. meta: up to 3 short lines shown top-right.
+// v7.3 (P10): the PDF maker (about 130 KB) is loaded the first time a PDF is made, not before the sign-in page.
+let pdfMaker = null;
+function loadPdfMaker() {
+    if (window.jspdf && window.jspdf.jsPDF && window.jspdf.jsPDF.API && window.jspdf.jsPDF.API.autoTable) return Promise.resolve();
+    const add = src => new Promise((ok, no) => {
+        const s = document.createElement("script");
+        s.src = src; s.onload = ok; s.onerror = () => { s.remove(); no(new Error("The PDF maker didn't load. Check your connection and try again.")); };
+        document.head.appendChild(s);
+    });
+    if (!pdfMaker) pdfMaker = add("vendor/jspdf.umd.min.js").then(() => add("vendor/jspdf.plugin.autotable.min.js")).catch(e => { pdfMaker = null; throw e; });
+    return pdfMaker;
+}
 async function newReport({ title, orientation, meta }) {
+    await loadPdfMaker();
     const jsPDF = window.jspdf && window.jspdf.jsPDF;
     if (!jsPDF) throw new Error("The PDF library didn't load. Reload the page and try again.");
     const doc = new jsPDF({ orientation: orientation || "landscape", unit: "mm", format: "a4" });
@@ -86,21 +99,25 @@ async function newReport({ title, orientation, meta }) {
                 alternateRowStyles: { fillColor: [245, 247, 250] },
                 ...opts,
                 didDrawPage: data => {
-                    if (data.pageNumber > 1) {
+                    if (doc.internal.getCurrentPageInfo().pageNumber > 1) {
                         doc.setFont("helvetica", "bold"); doc.setFontSize(9); doc.setTextColor(58, 65, 77);
                         doc.text(`${name} | ${pdfText(title)}`, M, 11);
                         doc.setFont("helvetica", "normal"); doc.setTextColor(120, 130, 146);
                         doc.text(`Generated ${generated}`, W - M, 11, { align: "right" });
                     }
-                    doc.setFontSize(7.5); doc.setTextColor(120, 130, 146); doc.setFont("helvetica", "normal");
-                    doc.text("Internal use only", M, H - 6);
-                    doc.text(`Page ${data.pageNumber} of {total}`, W - M, H - 6, { align: "right" });
                 }
             });
             ctx.y = doc.lastAutoTable.finalY + 8;
         },
         async save(filename) {
-            doc.putTotalPages("{total}");
+            // B40: the page numbers go on once, at the end: one count through the whole report
+            const total = doc.internal.getNumberOfPages();
+            for (let n = 1; n <= total; n++) {
+                doc.setPage(n);
+                doc.setFontSize(7.5); doc.setTextColor(120, 130, 146); doc.setFont("helvetica", "normal");
+                doc.text("Internal use only", M, H - 6);
+                doc.text(`Page ${n} of ${total}`, W - M, H - 6, { align: "right" });
+            }
             const blob = doc.output("blob");
             await saveFile(filename, blob);
             return blob;

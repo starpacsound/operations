@@ -211,6 +211,21 @@ const many = async n => { for (let i = 0; i < n; i++) { await B.flush(); await s
     // Undo: the old app (v6.2) reads only sb_backup_outbox_v1; the per-person lists are separate keys it never reads.
     check("per-person lists use their own keys (the old app's key is not reused)", [...mem.keys()].filter(k => k.startsWith("sb_backup_outbox_v2_")).length >= 3 && !mem.has("sb_backup_outbox_v1"));
 
+    // v7.1.1: big imports
+    signIn("uBig", "active", "Admin"); script = () => ({ ok: true }); await many(1); posts.length = 0;
+    check("v7.1.1: an Admin's import of over 500 assets asks for one Full backup; 500 or fewer go row by row", B.bigImport(501) === "full" && B.bigImport(500) === "");
+    signIn("uCo", "active", "Co-Admin");
+    check("v7.1.1: a Co-Admin's goes row by row and asks for an Admin", B.bigImport(501) === "ask");
+    signIn("uBig", "active", "Admin");
+    B.snapshotDue(true); B.snapshot(); await settle();
+    check("v7.1.1: one Full backup request is sent, not a row per asset", posts.flatMap(p => p.items).filter(x => x.op === "snapshot").length === 1 && posts.flatMap(p => p.items).length === 1);
+    B.snapshotDue(true); posts.length = 0;
+    // the app is closed during the import, and opened again
+    const ctx2 = { ...ctx, authUser: { uid: "uBig" }, profile: { status: "active", role: "Admin" } }; vm.createContext(ctx2);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../public/js/backup.js"), "utf8") + "\nthis.Backup = Backup;", ctx2);
+    ctx2.Backup.init(store, () => null, () => {}, () => {}); await ctx2.Backup.flush(); await settle(); await ctx2.Backup.flush(); await settle();
+    check("v7.1.1: closed part-way through a big import: the next opening asks for the Full backup, once", posts.flatMap(p => p.items).filter(x => x.op === "snapshot").length === 1);
+
     console.log(`\n${pass}/${pass + fail} backup queue checks passed`);
     process.exit(fail ? 1 : 0);
 })().catch(e => { console.error(e); console.log("\n0/1 backup queue checks passed (the run stopped: " + (e && e.message) + ")"); process.exit(1); });

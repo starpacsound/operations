@@ -1,4 +1,4 @@
-# Showbase / STAR Inventory - Gear, Shows & Crew (v7.1)
+# Showbase / STAR Inventory - Gear, Shows & Crew (v7.3.2)
 
 A live inventory app for a production / AV team. **Firebase Auth + Firestore** hold the data and logins,
 every change is also pushed **one-way to Google Sheets** as a backup, and the site is a static page hosted on **GitHub Pages**.
@@ -13,6 +13,37 @@ Browser (GitHub Pages)  ──read/write──▶  Firestore  (source of truth, 
 Try it with no setup: open `public/index.html?demo` (offline sample data, quick sign-in buttons, nothing is saved).
 
 ---
+
+## What's new in v7.3 - hidden months are locked in the database, no double-booking
+- **Hidden months are really hidden.** Until now the app hid an unpublished month, but the shows and bookings still reached the member's browser. Now the database refuses: a member's shows in a month that is not published can't be read by them, and bookings of a hidden month are kept in a separate place (`availDraft`) only bookers can read. Publish moves the month's bookings to where members, the Shows Sheet and the emails read them; Hide again moves them back. Members still mark their own free days in a hidden month. **Works once `firestore.rules` is published**; until then the app behaves as in v7.1.1.
+- **Bookings already made in a hidden month** are moved by an Admin: Availability › Team, open the month, **Lock them away** (once per month; safe to press again).
+- In a hidden month a **?** in the team grid marks someone booked on a day they have not marked free.
+- **Two bookers at once** can no longer put the same person on two shows that day, also when the person was already soft booked without a show. The second one is told to check the grid. A member's **first save of a month** no longer replaces a booking made a moment before.
+- **Two loans for one unit:** approving a loan or lending from the catalogue checks the unit in the database inside the save. If someone else was faster nothing is saved and the unit is named.
+- **A gear tick no longer bounces back** (with a "not allowed" message) when someone else adds gear to the same list in the same instant: a save that clashes that way is tried again on the newer list.
+- **Gear warnings at Show Sign-Out:** a line asking for more than is Available, less what is on other lists still out, says so ("8 of 10 available, 4 already out on ..."). You can still save. People see only the lists they are allowed to see.
+- **Backup script writes only the rows that changed**, not the whole tab, for every small change.
+- **Not included:** gear reservations, phone alerts, the four older rules gaps, and one leftover: a gear list started for a show in a hidden month can still be read by its crew, title included.
+- **Set-up, in this order:** Full backup; upload the app files; everyone reloads; Firebase console: publish `firestore.rules` (index `availDraft`: month Ascending + updatedAt Ascending, optional, saves reads); paste `apps-script/Code.gs` keeping your settings block (New version). A member with an old page still open sees "Couldn't load your shows" after the rules are published until they reload.
+- **To undo:** the **old app can't see bookings that are locked away**, so first open each hidden month as the primary Admin and press **Put them back the old way**, then publish the old rules, then put back the old files (the old app can't list a member's shows under the new rules).
+
+## What's new in v7.2 - faster and cheaper to open
+- **Only recent shows and months load at opening** (last month onwards). Going further back in the Show Calendar loads that month then.
+- **Inventory Check:** only the round on screen is followed, a tick redraws its own row, and ticks made within a moment of each other are saved together (needs the v7.3 rules; one by one before that). Another round's progress bar shows once it has been opened.
+- **Pages without stock stop following stock changes** after a minute; opening a stock page catches up first.
+- **Loading %** is the number of lists that have really arrived. After an update the app's files are asked for again; otherwise each file is asked about once a day instead of at every opening.
+- **Singapore time everywhere**, whatever the device is set to: today, "late", months, times in PDFs.
+- **Today › "short of crew"** no longer counts people who withdrew.
+
+## What's new in v7.1.1 - seven fixes, no rules change
+- **Withdrawn crew stay withdrawn.** Editing a show, or "Confirm all" / "Show status" in the Edit window, no longer books again someone who withdrew or was taken off. This is checked in the database at the moment of saving, so a withdrawal made while the window is open counts too.
+- **Hidden months send nothing.** No booking email, phone alert or Shows Sheet update while a month is hidden (the app holds them back and the Shows script refuses them). Publish sends the whole month once and emails nobody; Hide again cancels anything still waiting for that month and hides its tab.
+- **Two people editing one show.** Only the boxes you changed are saved. If someone else changed the same box, both versions are shown and you choose.
+- **Shared gear lists.** Ticks, Add gear and Sign In work on the list as it is in the database at that moment, in one transaction, so nobody's tick or line is lost. These saves need a connection.
+- **Big imports** (over 500 assets, by an Admin) ask for one Full backup instead of a backup row per asset. A Co-Admin's import still goes row by row and asks for an Admin.
+- **Shows Sheet not answering:** the waits between tries grow (30 s to 8 min); after six tries the app stops and shows "Try again". Nothing waiting is lost.
+- **GitHub runs the second walk-through** (`tests/e2e_v70.py`, since v7.3 also `tests/e2e_v73.py`) before publishing.
+- **Set-up:** upload the files, then paste `apps-script/shows/Code.gs` keeping your own settings block (New version). **To undo:** put the v7.1 files back and pick the earlier version of the Shows script. No data changes.
 
 ## What's new in v6.8 - fixes from the unreleased v5.26, with fewer reads and writes
 Brought over from the v5.26 build that never went live, rebuilt for v6 (Software, IPs, Guides and Sheet imports behave exactly as before). Each item notes what staff see.

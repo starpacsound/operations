@@ -19,29 +19,51 @@ const CFG = {
   IMPORTED_TAB: 'Imported'
 };
 
-function doGet() { return json_({ ok: true, service: 'showbase-sheet-import' }); }
+const RELEASE = '7.3.2';    // the app compares this with its own number (Settings > Release check)
+function doGet() { return json_({ ok: true, service: 'showbase-sheet-import', release: RELEASE }); }
 
 // { idToken, action: "check"|"read"|"done", sheet: <link or id>, kind: "detailed"|"general", rows: [{ n, sig, result }] }
 function doPost(e) {
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     const me = verifyUser_(body.idToken);
+    askedTooOften_(me.uid);
     const kind = body.kind === 'general' ? 'general' : 'detailed';
     if (!allowed_(me, kind)) throw new Error(kind === 'general' ? 'Only an Admin, or a Co-Admin who may import general assets, can do this' : 'Only an Admin, or a Co-Admin who may import assets, can do this');
     const id = sheetId_(body.sheet);
+    savedSheet_(id, kind);
     if (body.action === 'check') return json_(check_(id));
     if (body.action === 'read') return json_(read_(id));
     if (body.action === 'done') return json_(locked_(function () { return done_(id, body.rows); }));
     throw new Error('Unknown action');
   } catch (err) {
-    return json_({ ok: false, error: String((err && err.message) || err), busy: err && err.busy ? true : undefined });
+    console.error(err && err.stack ? err.stack : err);
+    return json_({ ok: false, error: sayError_(err), busy: err && err.busy ? true : undefined });
   }
+}
+// Messages written here are plain; Google's own technical ones go to the script's log and the person gets one short line.
+function sayError_(err) { return err && err.name && err.name !== 'Error' ? 'The import script had a problem. Try again in a moment.' : String((err && err.message) || err); }
+// v7.3.2: only the Sheet an Admin saved in the app for this kind of asset is read, never another Sheet this Google account can open.
+function savedSheet_(id, kind) {
+  const app = fsGet_('settings/app') || {};
+  const saved = String(app[kind === 'general' ? 'sheetImportGeneral' : 'sheetImportDetailed'] || '');
+  if (!saved || sheetId_(saved) !== id) throw new Error('This is not the Sheet saved in the app for this kind of asset. An Admin can set it in the Import from Sheet window.');
+}
+// One person's requests in ten minutes: far above normal use.
+function askedTooOften_(uid) {
+  let n = 0;
+  try {
+    const cache = CacheService.getScriptCache(), key = 'ask_' + uid + '_' + Math.floor(Date.now() / 600000);
+    n = (+cache.get(key) || 0) + 1;
+    cache.put(key, String(n), 700);
+  } catch (e) { /* no cache: nothing is counted */ }
+  if (n > 40) throw new Error('Too many import requests in a short time. Try again in a few minutes.');
 }
 
 function allowed_(me, kind) {
   if (me.role === 'Admin') return true;
   const c = me.perm && me.perm.catalogue;
-  if (me.role !== 'Co-Admin' || !c || c.import !== true || c.addDetailed !== true) return false;
+  if (me.role !== 'Co-Admin' || !c || c.import !== true || c.addDetailed !== true || c.importSheet === false) return false;
   return kind === 'general' ? c.addGeneral === true : true;
 }
 function sheetId_(v) {
@@ -92,25 +114,42 @@ function read_(id) {
   return { ok: true, title: ss.getName(), headers: headers, rows: out, truncated: truncated };
 }
 
-// Move finished rows from Assets to Imported (a row is only moved if it still says what it said when it was read).
+// Move finished rows from Assets to Imported. A row is known by what it said when it was read: if someone sorted the Sheet
+// meanwhile it is found at its new place, and if someone changed it, it stays where it is and is counted in "kept".
 function done_(id, rows) {
   const ss = open_(id), sh = assetsTab_(ss);
-  const items = (Array.isArray(rows) ? rows : []).slice(0, CFG.MAX_ROWS).filter(function (r) { return r && r.n >= 2; });
+  const items = (Array.isArray(rows) ? rows : []).slice(0, CFG.MAX_ROWS).filter(function (r) { return r && r.n >= 2 && Math.floor(r.n) === r.n; });
   if (!items.length) return { ok: true, moved: 0, kept: 0 };
-  const lastCol = sh.getLastColumn();
+  const asked = {};
+  items.forEach(function (r) { if (asked[r.n]) throw new Error('The same Sheet row was sent twice, so nothing was moved. Check the Sheet again.'); asked[r.n] = 1; });
+  const lastCol = sh.getLastColumn(), lastRow = sh.getLastRow();
+  if (lastRow < 2) return { ok: true, moved: 0, kept: items.length };
   const headers = sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
-  const keep = [], move = [];
-  items.forEach(function (r) {
-    const cur = sh.getRange(r.n, 1, 1, lastCol).getDisplayValues()[0];
-    if (sig_(cur) === r.sig) move.push({ n: r.n, cells: cur, result: String(r.result || 'Added').slice(0, 40) }); else keep.push(r.n);
+  const now = sh.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues();       // one read for the whole tab
+  const sigAt = {}, bySig = {}, used = {};
+  now.forEach(function (cells, i) { if (blank_(cells)) return; const s = sig_(cells); sigAt[i + 2] = s; (bySig[s] = bySig[s] || []).push(i + 2); });
+  const move = [], look = [];
+  items.forEach(function (r) { if (sigAt[r.n] === r.sig) { used[r.n] = 1; move.push({ n: r.n, r: r }); } else look.push(r); });
+  let kept = 0;
+  look.forEach(function (r) {
+    const n = (bySig[r.sig] || []).filter(function (x) { return !used[x]; })[0];
+    if (n) { used[n] = 1; move.push({ n: n, r: r }); } else kept++;
   });
   if (move.length) {
+    move.sort(function (a, b) { return a.n - b.n; });
     let im = ss.getSheetByName(CFG.IMPORTED_TAB);
     if (!im) { im = ss.insertSheet(CFG.IMPORTED_TAB); im.getRange(1, 1, 1, lastCol + 2).setValues([headers.concat(['Imported on', 'Result'])]); im.setFrozenRows(1); }
+    const props = PropertiesService.getScriptProperties(), flag = 'moving_' + id;
+    // The last move stopped between copying and removing? Then the rows already copied are only removed, not copied a second time.
+    const from = +props.getProperty(flag) || 0, have = {};
+    if (from && im.getLastRow() >= from) im.getRange(from, 1, im.getLastRow() - from + 1, lastCol).getDisplayValues().forEach(function (c) { const s = sig_(c); have[s] = (have[s] || 0) + 1; });
     const stamp = Utilities.formatDate(new Date(), 'Asia/Singapore', 'yyyy-MM-dd HH:mm');
-    const vals = move.map(function (m) { return m.cells.concat([stamp, m.result]); });
+    const vals = [];
+    move.forEach(function (m) { if (have[m.r.sig]) have[m.r.sig]--; else vals.push(now[m.n - 2].concat([stamp, String(m.r.result || 'Added').slice(0, 40)])); });
     const at = im.getLastRow() + 1;
-    im.getRange(at, 1, vals.length, vals[0].length).setNumberFormat('@').setValues(vals);
+    if (!from) props.setProperty(flag, String(at));
+    if (vals.length) im.getRange(at, 1, vals.length, vals[0].length).setNumberFormat('@').setValues(vals);
+    SpreadsheetApp.flush();
     // delete from the bottom up, in runs, so row numbers stay right; keep at least one row under the headings
     const need = move.length + 2;
     if (sh.getMaxRows() < need + 1) sh.insertRowsAfter(sh.getMaxRows(), need);
@@ -122,8 +161,10 @@ function done_(id, rows) {
       sh.deleteRows(nums[j], nums[i] - nums[j] + 1);
       i = j + 1;
     }
+    SpreadsheetApp.flush();
+    props.deleteProperty(flag);
   }
-  return { ok: true, moved: move.length, kept: keep.length };
+  return { ok: true, moved: move.length, kept: kept };
 }
 
 // ------------------------------------------------------------------ helpers (same checks as the other Showbase scripts)
@@ -155,13 +196,15 @@ function verifyUser_(idToken) {
   if (!u.emailVerified && !/@showbase\.local$/i.test(u.email || '')) throw new Error('Email not verified');
   const p = fsGet_('users/' + u.localId);
   if (!p || p.status !== 'active') throw new Error('Account is not approved');
+  if (p.mustChangePassword === true) throw new Error('Choose your own password first');
+  if (p.accessUntil && p.role !== 'Admin' && new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10) > p.accessUntil) throw new Error('Access has ended');
   return { uid: u.localId, role: p.role, perm: { catalogue: (p.perm && p.perm.catalogue) || null } };
 }
 function fsGet_(path) {
   const res = UrlFetchApp.fetch(FS_BASE() + '/' + path, { headers: auth_(), muteHttpExceptions: true });
   const code = res.getResponseCode();
   if (code === 404) return null;
-  if (code !== 200) throw new Error('Could not read your profile (' + code + ')');
+  if (code !== 200) throw new Error('Could not read the app\'s records (' + code + ')');
   return fromFields_(JSON.parse(res.getContentText()).fields || {});
 }
 function fromFields_(f) { const o = {}; Object.keys(f).forEach(function (k) { o[k] = fromValue_(f[k]); }); return o; }

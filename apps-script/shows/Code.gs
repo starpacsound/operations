@@ -40,38 +40,110 @@ const CFG = {
   PUSH_ENABLED: false                 // v7.0: true = also send a phone notification to a booked person (needs the one-time Firebase set-up in STEPS-v7.0)
 };
 
+// Settings > Release check in the app reads this number.
+const RELEASE = '7.3.2';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const SKEW_MS = 10 * 60 * 1000;          // clocks a few minutes off: re-check docs saved shortly before a copy
 
 // ------------------------------------------------------------------ web app (called by the app)
-function doGet() { return json_({ ok: true, service: 'showbase-shows' }); }
+function doGet() { return json_({ ok: true, service: 'showbase-shows', release: RELEASE }); }
 
 // { action: "sync", idToken, months: ["2026-11"], notices: [{ uid, month, day, now, t }] }   (t: when the app made the notice; apps before v6.6 leave it out)
 function doPost(e) {
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     const me = verifyUser_(body.idToken);
+    askedTooOften_(me.uid);
+    if (body.action === 'summary') return json_(summary_(me, body));
     if (body.action !== 'sync') throw new Error('Unknown action');
-    const months = (Array.isArray(body.months) ? body.months : []).filter(function (m) { return /^\d{4}-\d{2}$/.test(m) && m >= CFG.APP_START_MONTH; }).slice(0, 6);   // v7.0: earlier tabs (Oct-Dec 26 and older) are never touched
+    const months = (Array.isArray(body.months) ? body.months : []).filter(realMonth_).slice(0, 6);   // v7.0: earlier tabs (Oct-Dec 26 and older) are never touched
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
+    let appSet;
+    const failed = [];
     try {
-      months.forEach(function (m) { const d = monthData_(m); writeShowsSheet_(m, d.states, d.users, d.docs); });
+      // v7.1.1: a hidden month (not published in the app) is never drawn, emailed or sent to a phone; if it has a tab already, that is hidden.
+      // Read after the wait for the lock, so a month hidden while this was waiting is not drawn any more.
+      appSet = fsGet_('settings/app') || {};
+      months.forEach(function (m) {
+        // Each month on its own: one that can't be drawn never stops the others, or the emails.
+        try {
+          if (monthHidden_(m, appSet)) return hideTab_(m, appSet);
+          const d = monthData_(m); writeShowsSheet_(m, d.states, d.users, d.docs, appSet);
+        } catch (e) { console.error(m + ': ' + ((e && e.stack) || e)); failed.push(m); }
+      });
+      SpreadsheetApp.flush();
     } finally {
       lock.releaseLock();
     }
     // Only bookers' changes are emailed (members changing their own days never are).
     const canBook = me.role === 'Admin' || !!(me.perm && me.perm.avail && me.perm.avail.book === true);
-    const emails = canBook && Array.isArray(body.notices) && body.notices.length ? emailNotices_(body.notices.slice(0, 200), me) : null;
+    // A long redraw may have passed a Publish or Hide on the way: what is hidden now is not sent.
+    if (canBook && Array.isArray(body.notices) && body.notices.length) appSet = fsGet_('settings/app') || {};
+    const notices = (Array.isArray(body.notices) ? body.notices : []).filter(function (x) { return x && !monthHidden_(String(x.month), appSet); }).slice(0, 200);
+    const emails = canBook && notices.length ? emailNotices_(notices, me) : null;
     // v7.0: phone notification to the booked person (only when PUSH_ENABLED); never blocks the reply
-    if (CFG.PUSH_ENABLED && canBook && Array.isArray(body.notices) && body.notices.length) { try { pushNotices_(body.notices.slice(0, 200), me); } catch (e) { console.warn('Push not sent: ' + ((e && e.message) || e)); } }
+    if (CFG.PUSH_ENABLED && canBook && notices.length) { try { pushNotices_(notices, me); } catch (e) { console.warn('Push not sent: ' + ((e && e.message) || e)); } }
     // emails: { sent, unsent, unsentNames } when booking emails were due, so the booker hears about any not sent.
     // Older apps ignore it.
-    return json_(emails ? { ok: true, months: months, emails: emails } : { ok: true, months: months });
+    const drawn = months.filter(function (m) { return failed.indexOf(m) < 0; }), out = { ok: true, months: drawn };
+    if (emails) out.emails = emails;
+    if (failed.length) out.failed = failed;     // the app asks for these again
+    return json_(out);
   } catch (err) {
     console.error(err);
-    return json_({ ok: false, error: String((err && err.message) || err) });
+    return json_({ ok: false, error: sayError_(err) });
   }
+}
+// The script's own messages are plain; anything technical (Google's, or a slip in the code) stays in the script's log.
+function sayError_(err) { return err && err.name && err.name !== 'Error' ? 'The Shows Sheet script had a problem. It will try again.' : String((err && err.message) || err); }
+function dbFailed_(r) { console.error('Firestore answered ' + r.getResponseCode() + ': ' + r.getContentText()); return new Error('Firestore read failed (' + r.getResponseCode() + ')'); }
+// One person's requests in ten minutes: far above normal use, so nobody can use up the day's reads by asking again and again.
+const ASK_MAX_ = 60;
+function askedTooOften_(uid) {
+  try {
+    const cache = CacheService.getScriptCache(), key = 'ask_' + uid + '_' + Math.floor(Date.now() / 600000), n = (+cache.get(key) || 0) + 1;
+    cache.put(key, String(n), 700);
+    if (n > ASK_MAX_) { const e = new Error('Too many requests in a short time. Try again in a few minutes.'); e.tooMany = true; throw e; }
+  } catch (e) { if (e && e.tooMany) throw e; /* no cache: nothing is counted */ }
+}
+// Real months only, January 2027 to December 2035. A tab is named by month and two digits of the year, so "2126-10" would be the
+// team's own "Oct 26": it is refused here, and the old tabs are refused by name as well (safeTab_).
+const LAST_MONTH_ = '2035-12', OLD_TABS_ = ['Oct 26', 'Nov 26', 'Dec 26'];
+function realMonth_(m) { return typeof m === 'string' && /^20\d{2}-(0[1-9]|1[0-2])$/.test(m) && m >= CFG.APP_START_MONTH && m <= LAST_MONTH_; }
+function safeTab_(m) {
+  const name = tabName_(m);
+  if (!realMonth_(m) || OLD_TABS_.indexOf(name) >= 0) throw new Error('That tab is never changed by the app');
+  return name;
+}
+
+// v7.1.1: months from APP_START_MONTH on are hidden until an Admin presses Publish in the app (settings/app.publishedMonths).
+function monthHidden_(m, appSet) { return m >= CFG.APP_START_MONTH && (appSet.publishedMonths || []).indexOf(m) < 0; }
+function showsBook_(appSet) {
+  // v7.0: an Admin chooses the Sheet in the app's Settings (settings/app.showsSheetId); else CFG.SHOWS_SHEET_ID; else the Sheet this script is bound to.
+  const pickedId = /^[A-Za-z0-9_-]{20,100}$/.test(appSet.showsSheetId || '') ? appSet.showsSheetId : '';
+  return pickedId || CFG.SHOWS_SHEET_ID ? SpreadsheetApp.openById(pickedId || CFG.SHOWS_SHEET_ID) : SpreadsheetApp.getActiveSpreadsheet();
+}
+const tabName_ = m => MONTHS[+m.slice(5, 7) - 1] + ' ' + m.slice(2, 4);   // e.g. "Oct 26"
+// Hides a month's tab if there is one, and empties it: someone who can view the Sheet could open a hidden tab by copying the Sheet.
+// Publish draws it again. Only a tab this script drew is emptied (the mark on its first cell). A Sheet always shows one tab, so when
+// this is the only one a plain "Nothing published yet" tab takes its place.
+const MARK_ = 'Generated by Showbase', NONE_TAB_ = 'Nothing published yet';
+function hideTab_(m, appSet) {
+  const book = showsBook_(appSet), sh = book.getSheetByName(safeTab_(m));
+  if (!sh) return;
+  if (!sh.isSheetHidden()) {
+    if (book.getSheets().filter(function (x) { return !x.isSheetHidden(); }).length < 2) {
+      const none = book.getSheetByName(NONE_TAB_) || book.insertSheet(NONE_TAB_);
+      none.getRange(1, 1).setValue('No month is published yet.');
+      if (none.isSheetHidden()) none.showSheet();
+    }
+    sh.hideSheet();
+  }
+  if (String(sh.getRange(1, 1).getNote() || '').indexOf(MARK_) !== 0) return;
+  sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+  sh.clear();
+  sh.getRange(1, 1).setNote(MARK_ + '. This month is not published, so nothing is shown.');
 }
 
 function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
@@ -87,6 +159,8 @@ function verifyUser_(idToken) {
   if (!u.emailVerified) throw new Error('Email not verified');
   const p = fsGet_('users/' + u.localId);
   if (!p || p.status !== 'active') throw new Error('Account is not approved');
+  if (p.mustChangePassword === true) throw new Error('Choose your own password first');
+  if (p.accessUntil && p.role !== 'Admin' && new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10) > p.accessUntil) throw new Error('Access has ended');
   p.uid = u.localId;
   return p;
 }
@@ -116,21 +190,62 @@ function monthData_(m) {
     const changed = queryWhere_('avail', [['month', '==', m], ['updatedAt', '>', sinceOf_(copy.mark)]]);
     Object.keys(changed).forEach(function (k) { if (changed[k].uid) docs[changed[k].uid] = changed[k]; });
   } else docs = queryAvail_(m);
+  if (m >= CFG.APP_START_MONTH) docs = withBookings_(m, docs);
   const n = daysIn_(m), states = {};
-  Object.keys(docs).forEach(function (uid) { states[uid] = docStates_(docs[uid], n); });
+  Object.keys(docs).forEach(function (uid) {
+    // A record with the wrong kind of data in it is left out, so it can't stop the whole month.
+    try { states[uid] = docStates_(docs[uid], n); } catch (e) { console.warn('Skipped a bad record: ' + uid); delete docs[uid]; }
+  });
   return { users: users, docs: docs, states: states };
 }
 
+// From APP_START_MONTH on the bookings have their own records (bookings/{uid}_{month}); avail holds the free days, and any
+// booking made before that change. Both are read as one, like the app does.
+function joinBookings_(a, b) {
+  if (!b) return a;
+  const list = function (d, k) { return d && Array.isArray(d[k]) ? d[k] : []; }, inB = list(b, 'soft').concat(list(b, 'conf'));
+  const conf = list(a, 'conf').filter(function (x) { return inB.indexOf(x) < 0; }).concat(list(b, 'conf'));
+  const soft = list(a, 'soft').filter(function (x) { return inB.indexOf(x) < 0; }).concat(list(b, 'soft')).filter(function (x) { return conf.indexOf(x) < 0; });
+  const out = {};
+  Object.keys(b).forEach(function (k) { out[k] = b[k]; });
+  Object.keys(a || {}).forEach(function (k) { out[k] = a[k]; });
+  out.conf = conf; out.soft = soft;
+  out.avail = list(a, 'avail').concat(conf, soft);
+  out.updatedAt = [(a && a.updatedAt) || '', b.updatedAt || ''].sort().pop();
+  out.bookedBy = b.updatedBy || ''; out.bookedAt = b.updatedAt || '';
+  return out;
+}
+function withBookings_(m, docs) {
+  const copy = fsGet_('bookingMonths/' + m), bk = {};
+  if (copy && copy.rows && copy.mark) {
+    Object.keys(copy.rows).forEach(function (k) { const d = copy.rows[k]; if (d && d.uid) bk[d.uid] = d; });
+    let changed;
+    // Its index may not be made yet: then the month's bookings are read whole.
+    try { changed = queryWhere_('bookings', [['month', '==', m], ['updatedAt', '>', sinceOf_(copy.mark)]]); }
+    catch (e) { changed = {}; queryCol_('bookings', 'month', m).forEach(function (d) { if (d.uid) changed[d.uid] = d; }); }
+    Object.keys(changed).forEach(function (k) { if (changed[k].uid) bk[changed[k].uid] = changed[k]; });
+  } else queryCol_('bookings', 'month', m).forEach(function (d) { if (d.uid) bk[d.uid] = d; });
+  Object.keys(bk).forEach(function (uid) { docs[uid] = joinBookings_(docs[uid] || null, bk[uid]); });
+  return docs;
+}
+// One person's month for the emails and phone alerts.
+function monthDoc_(key) {
+  const a = fsGet_('avail/' + key);
+  return key.slice(-7) >= CFG.APP_START_MONTH ? joinBookings_(a, fsGet_('bookings/' + key)) : a;
+}
+
 function docStates_(doc, n) {
+  const has = function (k, d) { return !!doc && Array.isArray(doc[k]) && doc[k].indexOf(d) >= 0; };
   let s = '';
   for (let i = 1; i <= n; i++) {
     const d = (i < 10 ? '0' : '') + i;
-    s += !doc ? '-' : (doc.conf || []).indexOf(d) >= 0 ? 'C' : (doc.soft || []).indexOf(d) >= 0 ? 'S' : (doc.avail || []).indexOf(d) >= 0 ? 'A' : '-';
+    s += has('conf', d) ? 'C' : has('soft', d) ? 'S' : has('avail', d) ? 'A' : '-';
   }
   return s;
 }
 
 
+const list_ = function (x) { return Array.isArray(x) ? x : []; };
 const monthKey_ = d => d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2);
 const daysIn_ = m => new Date(+m.slice(0, 4), +m.slice(5, 7), 0).getDate();
 const nameOf_ = (u, doc) => (u && (u.displayName || String(u.email || '').split('@')[0])) || (doc && doc.name) || '?';
@@ -156,22 +271,16 @@ const hm_ = t => !t ? '' : t === '23:59' ? '0000' : String(t).replace(':', ''); 
 // Don't edit it by hand - it's overwritten. Layout follows the team's existing monthly sheet:
 // week blocks (Sunday-Saturday), names + IDs on the left, each show as a venue-coloured block
 // (name / time / manpower) with the booked crew underneath, maintenance calls at the bottom.
-function writeShowsSheet_(m, mergedByUid, users, docs) {
-  // v7.0: an Admin chooses the Sheet in the app's Settings (settings/app.showsSheetId); else CFG.SHOWS_SHEET_ID; else the Sheet this script is bound to.
-  const appSet = fsGet_('settings/app') || {};
-  const pickedId = /^[A-Za-z0-9_-]{20,100}$/.test(appSet.showsSheetId || '') ? appSet.showsSheetId : '';
-  const book = pickedId || CFG.SHOWS_SHEET_ID ? SpreadsheetApp.openById(pickedId || CFG.SHOWS_SHEET_ID) : SpreadsheetApp.getActiveSpreadsheet();
+function writeShowsSheet_(m, mergedByUid, users, docs, appSet) {
+  const book = showsBook_(appSet);
   const y = +m.slice(0, 4), mo = +m.slice(5, 7) - 1, n = daysIn_(m);
-  const tab = MONTHS[mo] + ' ' + String(y).slice(2);              // e.g. "Oct 26"
-  let sh = book.getSheetByName(tab);
-  if (!sh) sh = book.insertSheet(tab);
-  const jobs = queryCol_('jobs', 'month', m);
-  // v7.0: colours and hidden months come from the app's Settings (settings/app: sheetColors, publishedMonths); 1 read.
+  const tab = safeTab_(m);
+  const jobs = queryCol_('jobs', 'month', m).filter(function (j) { return j && /^\d{4}-\d{2}-\d{2}$/.test(j.date || ''); });
+  // v7.0: colours and hidden months come from the app's Settings (settings/app: sheetColors, publishedMonths), read once in doPost.
   const sc = appSet.sheetColors || {};
   const hexOf = (k, dflt) => /^#[0-9a-fA-F]{6}$/.test(sc[k] || '') ? sc[k] : dflt;
   const COL_CONFIRMED = hexOf('CONFIRMED', CFG.CONFIRMED_COLOR), COL_SOFT = hexOf('SOFT', CFG.SOFT_COLOR), COL_TBC = hexOf('TBC_TX', CFG.TBC_COLOR);
   const TX_CONFIRMED = hexOf('CONFIRMED_TX', '#000000'), TX_SOFT = hexOf('SOFT_TX', '#000000');
-  const hiddenMonth = m >= CFG.APP_START_MONTH && (appSet.publishedMonths || []).indexOf(m) < 0;   // hidden until an Admin presses Publish in the app
   const COLS = 9;                                                   // A name, B ID, C..I Sun..Sat
   const dd = d => (d < 10 ? '0' : '') + d;
   const stateOf = (uid, d) => ((mergedByUid[uid] || '')[d - 1]) || '-';
@@ -198,7 +307,7 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
   // Each job -> a list of [text, background, fontColour, bold] lines.
   function block(j) {
     const day = +j.date.slice(8, 10);
-    const crew = (j.crew || []).filter(function (c) { return ['S', 'C'].indexOf(effOf(c, day)) >= 0; });
+    const crew = list_(j.crew).filter(function (c) { return ['S', 'C'].indexOf(effOf(c, day)) >= 0; });
     const confirmed = crew.length > 0 && crew.every(function (c) { return effOf(c, day) === 'C'; });
     const vc = venueCfg(venueOf(j));
     const lines = [];
@@ -223,7 +332,9 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
   }
   const blocksByDate = {};
   jobs.slice().sort(function (a, b) { return String(a.start).localeCompare(String(b.start)); }).forEach(function (j) {
-    (blocksByDate[j.date] = blocksByDate[j.date] || []).push(block(j));
+    let b = null;
+    try { b = block(j); } catch (e) { console.warn('Skipped a show that could not be drawn: ' + ((e && e.message) || e)); }
+    if (b) (blocksByDate[j.date] = blocksByDate[j.date] || []).push(b);
   });
 
   const vals = [], bgs = [], fcs = [], fws = [], merges = [];
@@ -254,7 +365,7 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
       .forEach(function (j) {
         const d = +j.date.slice(8, 10);
         if (days.indexOf(d) < 0 || !inMonth(d)) return;
-        (j.crew || []).forEach(function (c) {
+        list_(j.crew).forEach(function (c) {
           if (effOf(c, d) === 'C' && !(c.uid in firstShow)) firstShow[c.uid] = Object.keys(firstShow).length;
         });
       });
@@ -294,12 +405,19 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
     start += 7; week++;
   }
 
-  // Write it all in one go (the tab is rebuilt every time, so removals disappear too).
-  sh.clear();
+  // The whole month is worked out above before the tab is touched. The new text then goes over the old in one step, and only the
+  // rows left over below are cleared: a script stopped half-way leaves an old or plain-looking tab, never a blank one.
+  if (vals.length < 9 || vals.some(function (r) { return r.length !== COLS; })) throw new Error('The month could not be put together');
+  let sh = book.getSheetByName(tab);
+  if (!sh) sh = book.insertSheet(tab);
   sh.getRange(1, 1, sh.getMaxRows(), Math.min(sh.getMaxColumns(), COLS)).breakApart();
   if (sh.getMaxRows() < vals.length) sh.insertRowsAfter(sh.getMaxRows(), vals.length - sh.getMaxRows());
   const rg = sh.getRange(1, 1, vals.length, COLS);
+  rg.clearFormat();
+  // Typed text such as 12/12 or 007 stays text; only the day numbers are numbers.
+  rg.setNumberFormats(vals.map(function (row) { return row.map(function (v) { return typeof v === 'number' ? '0' : '@'; }); }));
   rg.setValues(vals.map(function (row) { return row.map(cell_); })).setBackgrounds(bgs).setFontColors(fcs).setFontWeights(fws).setFontSize(9).setVerticalAlignment('middle');
+  if (sh.getMaxRows() > vals.length) sh.getRange(vals.length + 1, 1, sh.getMaxRows() - vals.length, sh.getMaxColumns()).clear();
   merges.forEach(function (x) { sh.getRange(x[0], x[1], x[2], x[3]).merge(); });
   sh.getRange(1, 3).setFontSize(16).setHorizontalAlignment('center');
   sh.getRange(1, 1, 3, 2).setHorizontalAlignment('center');
@@ -307,11 +425,23 @@ function writeShowsSheet_(m, mergedByUid, users, docs) {
   sh.setColumnWidth(1, 110); sh.setColumnWidth(2, 75); sh.setColumnWidths(3, 7, 150);
   sh.setFrozenRows(3);
   rg.setBorder(true, true, true, true, true, false, '#bbbbbb', SpreadsheetApp.BorderStyle.SOLID);
-  // v7.0: a month that is not published yet stays hidden in the Sheet too (never the only visible tab)
-  try { if (hiddenMonth) { if (book.getSheets().filter(function (x) { return !x.isSheetHidden(); }).length > 1) sh.hideSheet(); } else if (sh.isSheetHidden()) sh.showSheet(); } catch (e) { /* leave as it is */ }
-  sh.getRange(1, 1).setNote('Generated by Showbase from the app - edits here are overwritten. Updated ' + new Date().toLocaleString());
+  // Only a published month gets here (doPost): a tab hidden while the month was hidden is shown again.
+  try {
+    if (sh.isSheetHidden()) sh.showSheet();
+    const none = book.getSheetByName(NONE_TAB_);
+    if (none && !none.isSheetHidden()) none.hideSheet();
+  } catch (e) { /* leave as it is */ }
+  sh.getRange(1, 1).setNote(MARK_ + ' from the app - edits here are overwritten. Updated ' + new Date().toLocaleString());
 }
 
+
+// A cancellation leaves nothing to look up, so its notice counts only if that person's month really was saved around then.
+function reallyChanged_(doc, x, booker) {
+  if (!doc) return false;
+  const at = Date.parse(doc.bookedAt || doc.updatedAt || ''), t = typeof x.t === 'number' ? x.t : Date.now(), by = String(doc.bookedBy || doc.updatedBy || '').toLowerCase();
+  if (!at) return false;
+  return at >= t - 15 * 60000 && (by === String(booker.email || '').toLowerCase() || at > t);
+}
 
 // ------------------------------------------------------------------ phone notifications (v7.0, Firebase Cloud Messaging, free)
 // Each person opts in once on their phone (the app saves a notification address in prefs/{uid}, 1 write). When a booker changes someone's
@@ -325,12 +455,13 @@ function pushNotices_(notices, booker) {
     if (!x || !/^[A-Za-z0-9_-]{1,128}$/.test(String(x.uid)) || !/^\d{4}-\d{2}$/.test(String(x.month)) || !(x.day >= 1 && x.day <= 31)) return;
     if (x.uid === booker.uid) return;
     const key = x.uid + '_' + x.month;
-    if (!(key in docs)) docs[key] = fsGet_('avail/' + key);
+    if (!(key in docs)) docs[key] = monthDoc_(key);
     const now = docStates_(docs[key], daysIn_(x.month))[x.day - 1];
     if (now !== (x.now === 'S' || x.now === 'C' ? x.now : '-') && !(x.now === '-' && now === 'A')) return;
+    if (x.now === '-' && !reallyChanged_(docs[key], x, booker)) return;
     (byUid[x.uid] = byUid[x.uid] || []).push({ month: x.month, day: +x.day, now: now, t: typeof x.t === 'number' ? Math.floor(x.t) : (docs[key] && docs[key].updatedAt) || '' });
   });
-  const out = { sent: 0, noPhone: 0, failed: 0 };
+  const out = { sent: 0, noPhone: 0, failed: 0 }, jobsOf = {};
   Object.keys(byUid).forEach(function (uid) {
     const prefs = fsGet_('prefs/' + uid);
     if (!prefs || !prefs.pushToken) { out.noPhone++; return; }
@@ -340,7 +471,7 @@ function pushNotices_(notices, booker) {
     const m = byUid[uid][0].month, date = m + '-' + ('0' + byUid[uid][0].day).slice(-2);
     const when = Utilities.formatDate(new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, byUid[uid][0].day), Session.getScriptTimeZone(), 'EEE d MMM');
     const what = byUid[uid][0].now === 'S' ? 'Soft booked' : byUid[uid][0].now === 'C' ? 'Confirmed' : 'Booking cancelled';
-    const jobs = byUid[uid][0].now === '-' ? [] : queryCol_('jobs', 'month', m).filter(function (j) { return j.date === date && (j.crewUids || []).indexOf(uid) >= 0; });
+    const jobs = ['S', 'C'].indexOf(byUid[uid][0].now) < 0 ? [] : (jobsOf[m] = jobsOf[m] || queryCol_('jobs', 'month', m)).filter(function (j) { return j.date === date && (j.crewUids || []).indexOf(uid) >= 0; });
     const body = what + ': ' + when + (jobs.length ? ' - ' + jobs.map(function (j) { return j.title; }).join(' + ') : '') + (byUid[uid].length > 1 ? ' (+' + (byUid[uid].length - 1) + ' more)' : '');
     try {
       const r = UrlFetchApp.fetch('https://fcm.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID + '/messages:send', {
@@ -376,9 +507,10 @@ function emailNotices_(notices, booker) {
     if (!x || !/^[A-Za-z0-9_-]{1,128}$/.test(String(x.uid)) || !/^\d{4}-\d{2}$/.test(String(x.month)) || !(x.day >= 1 && x.day <= 31)) return;
     if (x.uid === booker.uid) return;                                  // your own change
     const key = x.uid + '_' + x.month;
-    if (!(key in docs)) docs[key] = fsGet_('avail/' + key);
+    if (!(key in docs)) docs[key] = monthDoc_(key);
     const now = docStates_(docs[key], daysIn_(x.month))[x.day - 1];
     if (now !== (x.now === 'S' || x.now === 'C' ? x.now : '-') && !(x.now === '-' && now === 'A')) return;   // not what's saved: ignore
+    if (x.now === '-' && !reallyChanged_(docs[key], x, booker)) return;       // "cancelled" for a booking nobody touched
     const at = typeof x.t === 'number' && isFinite(x.t) && x.t > 0 ? 't' + Math.floor(x.t) : docs[key] && docs[key].updatedAt;
     const mark = at ? 'bk_' + [x.uid, x.month, +x.day, now, at].join('|') : '';
     if (mark && marks.indexOf(mark) >= 0) return;                     // the same notice twice in one request
@@ -397,18 +529,8 @@ function emailNotices_(notices, booker) {
     if (!u || !u.email || /@/.test(u.email) === false || u.email.toLowerCase().endsWith('@' + CFG.USERNAME_DOMAIN)) return;
     if (MailApp.getRemainingDailyQuota() < 1) { console.warn('Email quota used up for today'); res.quotaOut++; return missed(u); }
     const lines = byUid[uid].map(function (x) {
-      const m = x.month;
-      if (!jobsOf[m]) jobsOf[m] = queryCol_('jobs', 'month', m);
-      const d = new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, x.day);
-      const when = Utilities.formatDate(d, Session.getScriptTimeZone(), 'EEE d MMM yyyy');
-      const what = x.now === 'S' ? 'Soft booked' : x.now === 'C' ? 'Confirmed' : 'Booking cancelled';
-      const date = m + '-' + ('0' + x.day).slice(-2);
-      const mine = (x.now === 'S' || x.now === 'C') ? jobsOf[m].filter(function (j) { return j.date === date && (j.crewUids || []).indexOf(uid) >= 0; }) : [];
-      const detail = mine.map(function (j) {
-        const role = ((j.crew || []).filter(function (c) { return c.uid === uid; })[0] || {}).role || '';
-        return j.title + ', ' + hm_(j.start) + (j.end ? '-' + hm_(j.end) : '') + (j.venue ? ' @ ' + j.venue : '') + (role ? ' (you: ' + role + ')' : '');
-      }).join('; ');
-      return '<li><b>' + html_(when) + '</b> - ' + what + (detail ? ': ' + html_(detail) : '') + '</li>';
+      if (!jobsOf[x.month]) jobsOf[x.month] = queryCol_('jobs', 'month', x.month);
+      return bookingLine_(uid, x.month, x.day, x.now, jobsOf[x.month]);
     });
     try {
       MailApp.sendEmail({
@@ -432,6 +554,84 @@ function emailNotices_(notices, booker) {
   return res;
 }
 
+// One line of a booking email: the day, Soft booked / Confirmed / cancelled, and the shows and calls the person is on that day.
+function bookingLine_(uid, m, day, now, jobs) {
+  const d = new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, day);
+  const when = Utilities.formatDate(d, Session.getScriptTimeZone(), 'EEE d MMM yyyy');
+  const what = now === 'S' ? 'Soft booked' : now === 'C' ? 'Confirmed' : 'Booking cancelled';
+  const date = m + '-' + ('0' + day).slice(-2);
+  const mine = (now === 'S' || now === 'C') ? jobs.filter(function (j) { return j.date === date && (j.crewUids || []).indexOf(uid) >= 0; }) : [];
+  const detail = mine.map(function (j) {
+    const c = list_(j.crew).filter(function (x) { return x.uid === uid; })[0] || {}, role = c.role || '';
+    const own = list_(c.ct).map(function (w) { return (w.label ? w.label + ' ' : '') + hm_(w.from) + '-' + hm_(w.to); }).join(', ');
+    return j.title + ', ' + hm_(j.start) + (j.end ? '-' + hm_(j.end) : '') + (j.venue ? ' @ ' + j.venue : '') + (role ? ' (you: ' + role + (c.intern ? ', intern' : '') + ')' : '') + (own ? ' - your call: ' + own : '') + (c.gear ? ' - gear: ' + c.gear : '');
+  }).join('; ');
+  return '<li><b>' + html_(when) + '</b> - ' + what + (detail ? ': ' + html_(detail) : '') + '</li>';
+}
+
+// v7.3: "Email each person one summary" at Publish. { action: "summary", idToken, month: "2027-01", run }
+// One email per booked person with all their days in the month from today on. Asked for only by someone who may publish, and sent only
+// while booking emails are switched on and the month is published. run = which Publish it belongs to: who was emailed is kept in the
+// script's own properties under it, so asking again (a lost reply, or "Send the rest" the next day) never emails anyone twice.
+// Answers { ok, sent, more, left, names }: more = ask again straight away; left / names = not emailed, the daily limit is used up.
+const SUMMARY_AT_ONCE_ = 40;
+function summary_(me, body) {
+  const m = String(body.month || ''), run = Math.floor(+body.run) || 0, av = (me.perm && me.perm.avail) || {};
+  if (!(me.role === 'Admin' || (me.role === 'Co-Admin' && av.book === true && av.publish === true))) throw new Error('Not allowed');
+  if (!realMonth_(m) || !run) throw new Error('Unknown month');
+  if (monthHidden_(m, fsGet_('settings/app') || {})) throw new Error('That month is hidden');
+  const s = fsGet_('settings/availability');
+  if (!s || s.emailOnBooking !== true) return { ok: true, off: true, sent: 0, left: 0, names: [] };
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);                      // two requests at once would email the same people
+  try {
+    const props = PropertiesService.getScriptProperties(), key = 'summary_' + m;
+    let was = null;
+    try { was = JSON.parse(props.getProperty(key) || 'null'); } catch (e) { /* unreadable: a new list */ }
+    if (was && was.run > run) return { ok: true, sent: 0, left: 0, names: [] };     // a later Publish has taken over
+    const done = was && was.run === run ? was.done : [], short = function (uid) { return uid.slice(0, 8); };
+    const keep = function () { props.setProperty(key, JSON.stringify({ run: run, done: done })); };
+    const data = monthData_(m), now = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+    const due = Object.keys(data.states).map(function (uid) {
+      const days = data.states[uid].split('').map(function (st, i) { return { day: i + 1, st: st }; })
+        .filter(function (x) { return (x.st === 'S' || x.st === 'C') && m + '-' + ('0' + x.day).slice(-2) >= now; });
+      return { uid: uid, u: data.users[uid], days: days };
+    }).filter(function (x) {
+      const mail = x.u && String(x.u.email || '');
+      return x.days.length && mail && /@/.test(mail) && !mail.toLowerCase().endsWith('@' + CFG.USERNAME_DOMAIN) && x.uid !== me.uid && done.indexOf(short(x.uid)) < 0;
+    });
+    if (!due.length) return { ok: true, sent: 0, left: 0, names: [] };
+    const jobs = queryCol_('jobs', 'month', m), title = MONTHS[+m.slice(5, 7) - 1] + ' ' + m.slice(0, 4);
+    let sent = 0, stop = false;
+    for (let i = 0; i < due.length && sent < SUMMARY_AT_ONCE_; i++) {
+      if (MailApp.getRemainingDailyQuota() < 1) { stop = true; break; }
+      const x = due[i];
+      try {
+        MailApp.sendEmail({
+          to: x.u.email,
+          subject: 'Your bookings for ' + title + ' (' + x.days.length + ')',
+          htmlBody: '<p>Hi ' + html_(x.u.displayName || '') + ',</p><p>' + title + ' is published. Your bookings:</p><ul>' +
+            x.days.map(function (d) { return bookingLine_(x.uid, m, d.day, d.st, jobs); }).join('') + '</ul>' +
+            (CFG.APP_URL ? '<p><a href="' + html_(CFG.APP_URL) + '#availability">Open your availability</a></p>' : '') +
+            '<p style="color:#888">Sent automatically by Showbase.</p>'
+        });
+        sent++; x.sent = true; done.push(short(x.uid));
+        if (sent % 5 === 0) keep();
+      } catch (err) {
+        console.warn('Summary email not sent: ' + ((err && err.message) || err));
+        if (MailApp.getRemainingDailyQuota() < 1) { stop = true; break; }
+        x.sent = true; done.push(short(x.uid));      // an address Google refuses is not tried for ever
+      }
+    }
+    keep();
+    const rest = due.filter(function (x) { return !x.sent; });
+    return { ok: true, sent: sent, more: !stop && rest.length > 0, left: stop ? rest.length : 0,
+      names: stop ? rest.slice(0, 20).map(function (x) { return x.u.displayName || String(x.u.email).split('@')[0]; }) : [] };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 // Names, show titles, venues and roles are typed by people: escape them so they show as text in the email.
 function html_(v) {
   return String(v === undefined || v === null ? '' : v).replace(/[&<>"']/g, function (c) {
@@ -447,7 +647,7 @@ const auth_ = () => ({ Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), 'X-
 function fsGet_(path) {
   const r = UrlFetchApp.fetch(FS_BASE() + '/' + path, { headers: auth_(), muteHttpExceptions: true });
   if (r.getResponseCode() === 404) return null;
-  if (r.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + r.getContentText());
+  if (r.getResponseCode() !== 200) throw dbFailed_(r);
   return fromFields_(JSON.parse(r.getContentText()).fields || {});
 }
 
@@ -458,7 +658,7 @@ function listUsers_() {
   do {
     const r = UrlFetchApp.fetch(FS_BASE() + '/users?pageSize=300' + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''),
       { headers: auth_(), muteHttpExceptions: true });
-    if (r.getResponseCode() !== 200) throw new Error('Firestore read failed: ' + r.getContentText());
+    if (r.getResponseCode() !== 200) throw dbFailed_(r);
     const body = JSON.parse(r.getContentText());
     (body.documents || []).forEach(function (d) { out[d.name.split('/').pop()] = fromFields_(d.fields || {}); });
     pageToken = body.nextPageToken || '';

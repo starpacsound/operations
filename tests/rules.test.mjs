@@ -101,10 +101,18 @@ async function t(name, p) {
     try { await p; results.push([name, true]); console.log("PASS", name); }
     catch (e) { results.push([name, false]); console.log("FAIL", name, "-", String(e.message).split("\n")[0]); }
 }
+const nowT = (min = 0) => new Date(Date.now() + min * 60000).toISOString();
 const mem = as("mem"), mem2 = as("mem2"), co = as("co"), coRO = as("coRO");
 
 // ---------- branding / sign-up ----------
-await t("anyone can read branding", assertSucceeds(getDoc(doc(anon, "settings/app"))));
+await t("v7.3.2: anyone can read the sign-in screen's name and logo", assertSucceeds(getDoc(doc(anon, "settings/brand"))));
+await t("v7.3.2: ...but not the settings with the Sheet and script addresses", assertFails(getDoc(doc(anon, "settings/app"))));
+await t("v7.3.2: ...nor someone still waiting for approval", assertFails(getDoc(doc(as("pend"), "settings/app"))));
+await t("v7.3.2: approved people read them", assertSucceeds(getDoc(doc(mem, "settings/app"))));
+await t("v7.3.2: a member can't change the sign-in screen", assertFails(setDoc(doc(mem, "settings/brand"), { appName: "X" })));
+await t("v7.3.2: an Admin can, and only the public boxes", assertSucceeds(setDoc(doc(as("primary"), "settings/brand"), { appName: "X", idleMinutes: 15 })));
+await t("v7.3.2: ...a sign-out time that isn't a number, or a picture that is too big, is refused", assertFails(setDoc(doc(as("primary"), "settings/brand"), { appName: "X", idleMinutes: "x" })).then(() => assertFails(setDoc(doc(as("primary"), "settings/brand"), { appName: "X", logo: "x".repeat(400001) }))));
+await t("v7.3.2: ...nothing private slips in", assertFails(setDoc(doc(as("primary"), "settings/brand"), { appName: "X", showsSheetId: "abc" })));
 await t("member can't change branding", assertFails(setDoc(doc(mem, "settings/app"), { appName: "Hacked" })));
 await t("admin edits role templates", assertSucceeds(setDoc(doc(as("admin2"), "settings/roles"), { Member: { perm: { logs: { view: true } } } }, { merge: true })));
 const pendingProfile = email => ({ email, displayName: "N", casualId: "C12345", role: "Member", status: "pending", isPrimary: false,
@@ -118,7 +126,7 @@ await t("member can't change own Casual ID", assertFails(updateDoc(doc(mem, "use
 await t("temp-password account can't read inventory", assertFails(getDocs(collection(as("tmp"), "inventory"))));
 await t("temp-password account can't write logs", assertFails(setDoc(doc(as("tmp"), "logs/tmp1"), { action: "x", byUid: "tmp" })));
 await t("temp-password account can't re-set the flag to true", assertFails(updateDoc(doc(as("tmp"), "users/tmp"), { mustChangePassword: true, passwordChangedAt: "now" })));
-await t("temp-password account clears its own flag", assertSucceeds(updateDoc(doc(as("tmp"), "users/tmp"), { mustChangePassword: false, passwordChangedAt: "now" })));
+await t("v7.3.2: a temp-password account can't clear its own flag (the backup script does, once the password is changed)", assertFails(updateDoc(doc(as("tmp"), "users/tmp"), { mustChangePassword: false, passwordChangedAt: "now" })));
 await t("member can't flag someone else for reset", assertFails(updateDoc(doc(mem, "users/tmp2"), { mustChangePassword: true })));
 await t("admin flags a user for reset", assertSucceeds(updateDoc(doc(as("primary"), "users/tmp2"), { mustChangePassword: true, tempPasswordSetAt: "now", tempPasswordSetBy: "primary@x.com" })));
 await t("admin can't flag the primary admin", assertFails(updateDoc(doc(as("admin2"), "users/primary"), { mustChangePassword: true })));
@@ -167,6 +175,7 @@ await t("workflow path needs a real document", assertFails(updateDoc(doc(coRO, "
 await t("member can't use the workflow path", assertFails(updateDoc(doc(mem, "inventory/spk1"), { condition: "Sold", wfCol: "maintenance", wfRef: "t1", wfStep: "x:5" })));
 // v5.10: a fault report marks the asset Faulty (awaiting confirmation) at once.
 {
+    await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "inventory/spk1"), { condition: "Available" }));
     const b = writeBatch(mem);
     b.set(doc(mem, "maintenance/fm1"), { stage: "request", assetId: "spk1", requestedByUid: "mem" });
     b.update(doc(mem, "inventory/spk1"), { condition: "Faulty", faultStatus: "pending", condBefore: "Available", wfCol: "maintenance", wfRef: "fm1", wfStep: "request:1" });
@@ -202,6 +211,210 @@ await t("unit fault report: needs the member's own report", assertFails(updateDo
 await t("unit fault report: nothing else changes with it", assertFails(updateDoc(doc(mem, "inventory/g1"), { faultyQty: 4, faultPendingQty: 4, qty: 99, wfCol: "maintenance", wfRef: "fq1", wfStep: "request:5" })));
 await t("unit fault report: a verifier confirms 1 of the 2 units", assertSucceeds(updateDoc(doc(as("verifier"), "inventory/g1"), { faultyQty: 1, faultPendingQty: 0, wfCol: "maintenance", wfRef: "fq1", wfStep: "confirmed:6" })));
 
+// ================= v7.3: the 47 controls. A tick a profile doesn't have reads as its default; the database holds each one.
+{
+    const TPL = { perm: { catalogue: { view: true }, avail: { view: true, edit: true }, loans: { view: true, request: true }, shows: { view: true, signOut: true } }, permV: 2, viewCols: ["qty"], editCols: [], viewCats: [], editCats: [] };
+    const CO = { catalogue: { view: true }, avail: { view: true, edit: true, viewAll: true, book: true }, loans: { view: true, request: true, viewAll: true, manage: true }, shows: { view: true, signOut: true, viewAll: true }, maintenance: { view: true, verify: true, repair: true }, check: { view: true, rounds: true } };
+    const mk = (id, role, perm, more) => ({ email: id + "@x.com", displayName: id, role, status: "active", emailVerified: true, perm, viewCols: [], editCols: [], viewCats: [], editCats: [], ...more });
+    const plus = (mod, more) => ({ ...CO, [mod]: { ...(CO[mod] || {}), ...more } });
+    const NOW = new Date().toISOString(), day = n => new Date(Date.now() + 8 * 3600e3 + n * 864e5).toISOString().slice(0, 10);
+    const seed = f => env.withSecurityRulesDisabled(c => f(c.firestore()));
+    await seed(async db => {
+        const put = (p, d) => setDoc(doc(db, p), d);
+        await setDoc(doc(db, "settings/roles"), { Member: TPL }, { mergeFields: ["Member"] });
+        await put("users/coPlain", mk("coPlain", "Co-Admin", CO));
+        for (const k of ["approve", "names", "disable", "ticks", "brand", "colours", "idle", "crewRoles", "importSource", "venues", "mails"]) await put("users/co_" + k, mk("co_" + k, "Co-Admin", plus("admin", { [k]: true })));
+        await put("users/co_publish", mk("co_publish", "Co-Admin", plus("avail", { publish: true })));
+        await put("users/co_others", mk("co_others", "Co-Admin", plus("shows", { others: true })));
+        for (const [k, m] of [["confirm", "avail"], ["jobs", "avail"], ["jobsDelete", "avail"], ["roles", "avail"], ["remind", "avail"], ["approve", "loans"], ["receive", "loans"], ["cancel", "loans"], ["send", "maintenance"], ["fix", "maintenance"], ["roundStart", "check"], ["roundFinish", "check"]]) await put("users/no_" + k, mk("no_" + k, "Co-Admin", plus(m, { [k]: false })));
+        const M = TPL.perm;
+        await put("users/m1", mk("m1", "Member", M)); await put("users/m2", mk("m2", "Member", M));
+        await put("users/mTools", mk("mTools", "Member", { ...M, admin: Object.fromEntries(["approve", "names", "disable", "ticks", "brand", "venues", "mails", "importSource"].map(k => [k, true])), avail: { ...M.avail, publish: true, book: true } }, { permV: 2 }));
+        await put("users/mOld", mk("mOld", "Member", { ...M, shows: { view: true, viewAll: true, others: true }, rack: { arrange: true }, net: { manage: true }, admin: { conditions: true }, avail: { softAlert: true } }));
+        await put("users/mNew", mk("mNew", "Member", { ...M, shows: { view: true, viewAll: true, others: true }, rack: { arrange: true }, net: { manage: true }, admin: { conditions: true }, avail: { softAlert: true } }, { permV: 2 }));
+        await put("users/mOff", mk("mOff", "Member", { ...M, avail: { view: true, edit: true, withdraw: false, push: false }, loans: { view: true, request: true, ownCancel: false, ownMove: false, ownDate: false }, shows: { view: true, signOut: true, shared: false, sharedIn: false, venue: false } }));
+        await put("users/pend1", mk("pend1", "Member", {}, { status: "pending" })); await put("users/pend2", mk("pend2", "Member", {}, { status: "pending" })); await put("users/pend3", mk("pend3", "Member", {}, { status: "pending", emailVerified: false }));
+        await put("users/off1", mk("off1", "Member", M, { status: "disabled" }));
+        await put("users/ended", mk("ended", "Member", M, { accessUntil: day(-1) })); await put("users/lastDay", mk("lastDay", "Member", M, { accessUntil: day(0) }));
+    });
+    const U = (who, id, d) => updateDoc(doc(as(who), "users/" + id), { ...d, updatedAt: NOW }), S = (who, d) => updateDoc(doc(as(who), "settings/app"), { ...d, updatedBy: who + "@x.com", updatedAt: NOW });
+    const okd = { status: "active", approvedBy: "x", approvedAt: NOW, ...TPL };
+    // ---- 4: approve, as Members only, with the template
+    await t("control 4: without the tick a Co-Admin can't approve", assertFails(U("coPlain", "pend1", okd)));
+    await t("control 4: with it, not as Co-Admin", assertFails(U("co_approve", "pend1", { ...okd, role: "Co-Admin" })));
+    await t("control 4: ...not as Admin", assertFails(U("co_approve", "pend1", { ...okd, role: "Admin" })));
+    await t("control 4: ...not with other ticks than the Member template", assertFails(U("co_approve", "pend1", { ...okd, perm: { ...TPL.perm, avail: { view: true, edit: true, book: true } } })));
+    await t("control 4: ...not before the email is verified", assertFails(U("co_approve", "pend3", okd)));
+    await t("control 4: as a Member with the template it works", assertSucceeds(U("co_approve", "pend1", okd)));
+    await t("control 4: ...and so does Reject", assertSucceeds(U("co_approve", "pend2", { status: "rejected" })));
+    await t("control 4: an approver lists the waiting sign-ups", assertSucceeds(getDocs(query(collection(as("co_approve"), "users"), where("status", "==", "pending")))));
+    await t("control 4: a plain Co-Admin doesn't", assertFails(getDocs(query(collection(as("coPlain"), "users"), where("status", "==", "pending")))));
+    // ---- 5, 6, 7
+    await t("control 5: names, without the tick", assertFails(U("coPlain", "m1", { displayName: "New" })));
+    await t("control 5: with it a Member's name and Casual ID", assertSucceeds(U("co_names", "m1", { displayName: "New", casualId: "C1" })));
+    await t("control 5: ...not a Co-Admin's", assertFails(U("co_names", "coPlain", { displayName: "New" })));
+    await t("control 5: ...not their own", assertFails(U("co_names", "co_names", { displayName: "New" })));
+    await t("control 5: ...and nothing else with it", assertFails(U("co_names", "m1", { displayName: "New", email: "ad@x.com" })));
+    await t("control 6: disable, without the tick", assertFails(U("coPlain", "m2", { status: "disabled" })));
+    await t("control 6: with it a Member", assertSucceeds(U("co_disable", "m2", { status: "disabled" })));
+    await t("control 6: ...and back", assertSucceeds(U("co_disable", "m2", { status: "active" })));
+    await t("control 6: ...not a Co-Admin", assertFails(U("co_disable", "coPlain", { status: "disabled" })));
+    await t("control 6: ...not an Admin", assertFails(U("co_disable", "admin2", { status: "disabled" })));
+    await t("control 6: ...and a waiting sign-up isn't let in this way", assertFails(U("co_disable", "pend3", { status: "active" })));
+    const newPerm = { perm: { ...TPL.perm, avail: { view: true, edit: true, book: true } }, permV: 2 };
+    await t("control 7: ticks, without the tick", assertFails(U("coPlain", "m2", newPerm)));
+    await t("control 7: with it a Member's", assertSucceeds(U("co_ticks", "m2", newPerm)));
+    await t("control 7: ...not their own", assertFails(U("co_ticks", "co_ticks", newPerm)));
+    await t("control 7: ...not a Co-Admin's", assertFails(U("co_ticks", "coPlain", newPerm)));
+    await t("control 7: ...never the role", assertFails(U("co_ticks", "m2", { ...newPerm, role: "Admin" })));
+    await t("control 7: ...no Co-Admin tool may wait in a Member's profile", assertFails(U("co_ticks", "m2", { perm: { ...TPL.perm, admin: { resetPw: true } } })));
+    await t("control 7: ...nor Publish", assertFails(U("co_ticks", "m2", { perm: { ...TPL.perm, avail: { publish: true } } })));
+    await t("control 7: ...the last day of access stays with Admins", assertFails(U("co_ticks", "m2", { accessUntil: "2030-01-01" })));
+    // a Member never gets these, whatever the profile says
+    await t("a Member with the Co-Admin tools forged in: can't approve", assertFails(U("mTools", "pend3", { ...okd })));
+    await t("...can't change ticks", assertFails(U("mTools", "m1", newPerm)));
+    await t("...can't publish", assertFails(S("mTools", { publishedMonths: ["2027-05"] })));
+    await t("...can't change the name", assertFails(S("mTools", { appName: "X" })));
+    // ---- 2, 8, 10 to 13: one field each of the app's settings
+    for (const [who, field] of [["co_brand", { appName: "Star" }], ["co_colours", { sheetColors: { THT: "#112233" }, appColors: { A: "#112233" } }], ["co_idle", { idleMinutes: 30 }], ["co_crewRoles", { crewRoleList: ["SE"] }], ["co_importSource", { sheetImportGeneral: "https://docs.google.com/x" }], ["co_publish", { publishedMonths: ["2027-01", "2027-05"] }]]) {
+        await t(`${who}: a plain Co-Admin can't`, assertFails(S("coPlain", field)));
+        await t(`${who}: its own setting`, assertSucceeds(S(who, field)));
+        await t(`${who}: not together with a script address`, assertFails(S(who, { ...field, sheetImportUrl: "https://evil" })));
+        await t(`${who}: not the pause switch or another tick's setting`, assertFails(S(who, { ...field, bookingPaused: true })));
+    }
+    await t("settings the sign-in page shows: the name with the brand tick", assertSucceeds(setDoc(doc(as("co_brand"), "settings/brand"), { appName: "Star" }, { merge: true })));
+    await t("...not by a plain Co-Admin", assertFails(setDoc(doc(as("coPlain"), "settings/brand"), { appName: "X" }, { merge: true })));
+    await t("control 3: booking emails", assertSucceeds(setDoc(doc(as("co_mails"), "settings/availability"), { emailOnBooking: true, updatedBy: "x", updatedAt: NOW }, { merge: true })));
+    await t("...not by a plain Co-Admin", assertFails(setDoc(doc(as("coPlain"), "settings/availability"), { emailOnBooking: false }, { merge: true })));
+    await seed(db => setDoc(doc(db, "settings/venues"), { list: ["A", "B"], colors: { A: "#111111" } }));
+    await t("control 9: venues can't be removed by a plain Co-Admin", assertFails(setDoc(doc(as("coPlain"), "settings/venues"), { list: ["A"], colors: { A: "#111111" } })));
+    await t("control 9: with the tick they can, and colours changed", assertSucceeds(setDoc(doc(as("co_venues"), "settings/venues"), { list: ["A"], colors: { A: "#222222" } })));
+    // ---- 16 to 27: pieces of the big ticks
+    const H = [];
+    await seed(async db => {
+        await setDoc(doc(db, "avail/m1_2026-12"), { uid: "m1", month: "2026-12", name: "m1", casualId: "", avail: ["05", "06", "07"], soft: ["06"], conf: ["07"], withdrawn: [] });
+        await setDoc(doc(db, "avail/mOff_2026-12"), { uid: "mOff", month: "2026-12", name: "mOff", casualId: "", avail: ["05", "06"], soft: ["06"], conf: [], withdrawn: [] });
+        await setDoc(doc(db, "jobs/jC"), { kind: "show", date: "2026-12-06", month: "2026-12", title: "T", crew: [], crewUids: ["mOff", "m1"] });
+        await setDoc(doc(db, "jobs/jD"), { kind: "show", date: "2026-12-06", month: "2026-12", title: "T", crew: [], crewUids: [] });
+        const L = more => ({ requestedByUid: "m1", source: "request", items: [], assigned: [], assetIds: [], history: H, returnTbc: false, returnDate: "2026-12-30", ...more });
+        for (const [k, s] of [["lR", "requested"], ["lA", "approved"], ["lC", "collected"], ["lB", "returnRequested"]]) { await setDoc(doc(db, "loans/" + k), L({ status: s })); await setDoc(doc(db, "loans/off" + k), L({ status: s, requestedByUid: "mOff" })); }
+        await setDoc(doc(db, "loans/offT"), L({ status: "collected", requestedByUid: "mOff", returnTbc: true, returnDate: "" }));
+        await setDoc(doc(db, "maintenance/tk1"), { stage: "confirmed", assetId: "x", requestedByUid: "m1" });
+        await setDoc(doc(db, "audits/rnd"), { status: "open", name: "R" });
+        await setDoc(doc(db, "shows/job_jC"), { jobId: "jC", crewUids: ["mOff", "m1"], createdByUid: "admin", status: "out", items: [{ name: "a", qty: 1 }], venue: "A", showDate: "2026-12-06" });
+        await setDoc(doc(db, "shows/own1"), { createdByUid: "m1", status: "out", items: [{ name: "a", qty: 1 }], venue: "A", showDate: "2026-12-06" });
+    });
+    const av = (who, d) => updateDoc(doc(as(who), "avail/m1_2026-12"), { ...d, updatedAt: NOW, updatedBy: who });
+    await t("control 16: without Confirm a booker soft books", assertSucceeds(av("no_confirm", { soft: ["05", "06"] })));
+    await t("control 16: ...can't confirm", assertFails(av("no_confirm", { conf: ["06", "07"], soft: ["05"] })));
+    await t("control 16: ...or undo a confirmed day", assertFails(av("no_confirm", { conf: [] })));
+    await t("control 16: whoever has Book people keeps confirming", assertSucceeds(av("coPlain", { conf: ["06", "07"], soft: ["05"] })));
+    const jd = { kind: "show", date: "2026-12-09", month: "2026-12", title: "N", crew: [], crewUids: [] };
+    await t("control 17: no new show without the tick", assertFails(setDoc(doc(as("no_jobs"), "jobs/jN"), jd)));
+    await t("control 17: ...no new title", assertFails(updateDoc(doc(as("no_jobs"), "jobs/jD"), { title: "X" })));
+    await t("control 17: ...but still putting people on", assertSucceeds(updateDoc(doc(as("no_jobs"), "jobs/jD"), { crew: [{ uid: "m1" }], crewUids: ["m1"], updatedBy: "x", updatedAt: NOW })));
+    await t("control 18: no delete without the tick", assertFails(deleteDoc(doc(as("no_jobsDelete"), "jobs/jD"))));
+    await t("control 18: whoever has Book people still deletes", assertSucceeds(deleteDoc(doc(as("coPlain"), "jobs/jD"))));
+    const cr = who => setDoc(doc(as(who), "crewRoles/all"), { roles: {}, updatedAt: NOW, updatedBy: who });
+    await t("control 19: crew roles need the tick", assertFails(cr("no_roles"))); await t("control 19: ...kept by Book people", assertSucceeds(cr("coPlain")));
+    const rm = who => setDoc(doc(as(who), "reminders/r_" + who), { month: "2027-01", uids: ["m1"], byUid: who, byName: who, at: NOW });
+    await t("control 20: reminders need the tick", assertFails(rm("no_remind"))); await t("control 20: ...kept by Book people", assertSucceeds(rm("coPlain")));
+    const ln = (who, id, d) => updateDoc(doc(as(who), "loans/" + id), { history: [{ x: who }], ...d });
+    await t("control 21: approve needs its piece", assertFails(ln("no_approve", "lR", { status: "approved" })));
+    await t("control 21: reject too", assertFails(ln("no_approve", "lR", { status: "rejected" })));
+    await t("control 21: ...receiving is still there", assertSucceeds(ln("no_approve", "lB", { status: "returned" })));
+    await t("control 22: receive needs its piece", assertFails(ln("no_receive", "lC", { status: "returned" })));
+    await t("control 22: ...a part check-in too", assertFails(ln("no_receive", "lC", { recv: 1 })));
+    await t("control 22: ...approving is still there", assertSucceeds(ln("no_receive", "lR", { status: "approved" })));
+    await t("control 23: cancelling an approved loan needs its piece", assertFails(ln("no_cancel", "lA", { status: "cancelled" })));
+    await t("control 23: ...changing the return date too", assertFails(ln("no_cancel", "lC", { returnDate: "2026-12-31" })));
+    await t("control 23: kept by the big tick", assertSucceeds(ln("coPlain", "lA", { status: "cancelled" })));
+    const tk = (who, stage) => updateDoc(doc(as(who), "maintenance/tk1"), { stage });
+    await t("control 24: send to repair needs its piece", assertFails(tk("no_send", "repairing"))); await t("control 25: mark repaired needs its piece", assertFails(tk("no_fix", "closed")));
+    await t("control 24: without Mark repaired, sending still works", assertSucceeds(tk("no_fix", "repairing"))); await t("control 25: without Send, marking repaired still works", assertSucceeds(tk("no_send", "closed")));
+    const rd = (who, id) => setDoc(doc(as(who), "audits/" + id), { status: "open", name: "N" });
+    await t("control 26: start a round needs its piece", assertFails(rd("no_roundStart", "r1"))); await t("control 26: ...kept without Finish", assertSucceeds(rd("no_roundFinish", "r2")));
+    await t("control 27: finish needs its piece", assertFails(updateDoc(doc(as("no_roundFinish"), "audits/rnd"), { status: "closed" }))); await t("control 27: ...kept without Start", assertSucceeds(updateDoc(doc(as("no_roundStart"), "audits/rnd"), { status: "closed" })));
+    // ---- 29 to 39: what every Member could do, now a tick
+    const wd = (who, days) => updateDoc(doc(as(who), `avail/${who}_2026-12`), { soft: [], withdrawn: days, updatedAt: new Date().toISOString(), updatedBy: who });
+    await t("control 29: unticked, no withdrawing", assertFails(wd("mOff", ["06"]))); await t("control 29: everyone else still can", assertSucceeds(wd("m1", ["05"])));
+    await t("control 29: ...free days can still be changed", assertSucceeds(updateDoc(doc(as("mOff"), "avail/mOff_2026-12"), { avail: ["05", "06", "09"], updatedAt: NOW, updatedBy: "x" })));
+    await t("control 35: unticked, no cancelling", assertFails(ln("mOff", "offlR", { status: "cancelled" })));
+    await t("control 36: unticked, no Collected", assertFails(ln("mOff", "offlA", { status: "collected" }))); await t("control 36: ...no Return", assertFails(ln("mOff", "offlC", { status: "returnRequested" })));
+    await t("control 37: unticked, no return date", assertFails(ln("mOff", "offT", { returnTbc: false, returnDate: "2026-12-31" })));
+    const sh = (who, id, d) => updateDoc(doc(as(who), "shows/" + id), { ...d, updatedAt: NOW, updatedBy: who }), two = [{ name: "a", qty: 1 }, { name: "b", qty: 1 }], signIn = { status: "in", items: [{ name: "a", qty: 1 }], signedInAt: NOW, signedInBy: "x", missingCount: 0, history: [] };
+    await t("control 32: unticked, no adding to the shared list", assertFails(sh("mOff", "job_jC", { items: two }))); await t("control 33: unticked, no signing it in", assertFails(sh("mOff", "job_jC", signIn)));
+    await t("control 32: other crew still add", assertSucceeds(sh("m1", "job_jC", { items: two })));
+    await t("control 34: unticked, no new venue", assertFails(setDoc(doc(as("mOff"), "settings/venues"), { list: ["A", "New"], colors: { A: "#222222" } }))); await t("control 34: others still add one", assertSucceeds(setDoc(doc(as("m1"), "settings/venues"), { list: ["A", "New"], colors: { A: "#222222" } })));
+    const ps = who => setDoc(doc(as(who), "prefs/" + who), { pushToken: "abc", pushAt: NOW });
+    await t("control 39: unticked, no phone alerts", assertFails(ps("mOff"))); await t("control 39: others can", assertSucceeds(ps("m1")));
+    // ---- 1, 40 to 45
+    await t("control 1: a Co-Admin can't sign in someone else's list", assertFails(sh("coPlain", "own1", signIn)));
+    await t("control 1: with the tick: add and tick", assertSucceeds(sh("co_others", "own1", { items: two })));
+    await t("control 1: ...lines can't be dropped", assertFails(sh("co_others", "own1", { items: [] })));
+    await t("control 1: ...nor the owner changed", assertFails(sh("co_others", "own1", { createdByUid: "co_others" })));
+    await t("control 40: an old forgotten tick opens nothing for a Member", assertFails(getDoc(doc(as("mOld"), "shows/own1")))); await t("control 40: ticked since then it does", assertSucceeds(getDoc(doc(as("mNew"), "shows/own1"))));
+    await t("control 41: ...the old tick doesn't sign in", assertFails(sh("mOld", "own1", { ...signIn, items: two }))); await t("control 41: the new one does", assertSucceeds(sh("mNew", "own1", { ...signIn, items: two })));
+    const rk = who => updateDoc(doc(as(who), "inventory/g1"), { rackPos: 5, updatedAt: NOW, updatedBy: who }), nw = who => setDoc(doc(as(who), "settings/networks"), { list: [], updatedAt: NOW, updatedBy: who }), cd = who => setDoc(doc(as(who), "settings/conditions"), { list: [], updatedAt: NOW, updatedBy: who }), al = who => getDocs(collection(as(who), "alerts"));
+    for (const [no, f] of [["42 racks", rk], ["43 networks", nw], ["44 conditions", cd], ["45 softbook alerts", al]]) { await t(`control ${no}: the old tick opens nothing`, assertFails(f("mOld"))); await t(`control ${no}: ticked since then`, assertSucceeds(f("mNew"))); }
+    // ---- how far back people see
+    const mth = n => { const d = new Date(Date.now() + 8 * 3600e3); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + n); return d.toISOString().slice(0, 7); };
+    const limit = (m, c) => seed(db => updateDoc(doc(db, "settings/app"), { backMember: m, backCo: c }));
+    await seed(async db => {
+        await setDoc(doc(db, "settings/app"), { publishedMonths: [0, -1, -2, -3, -4].map(mth) }, { merge: true });
+        for (const n of [0, -1, -2, -3]) {
+            await setDoc(doc(db, "jobs/bk" + n), { kind: "show", date: mth(n) + "-05", month: mth(n), title: "T", crew: [], crewUids: ["m1"] });
+            await setDoc(doc(db, "shows/bk" + n), { createdByUid: "m1", status: "in", items: [], venue: "A", showDate: mth(n) + "-05" });
+        }
+        await setDoc(doc(db, "shows/bkOut"), { createdByUid: "m1", status: "out", items: [], venue: "A", showDate: mth(-3) + "-06" });
+    });
+    const J = (who, n) => getDoc(doc(as(who), "jobs/bk" + n)), H2 = (who, n) => getDoc(doc(as(who), "shows/bk" + n));
+    const jq = (who, ms) => getDocs(query(collection(as(who), "jobs"), where("crewUids", "array-contains", "m1"), where("month", "in", ms)));
+    const sq = (who, from) => getDocs(query(collection(as(who), "shows"), where("createdByUid", "==", "m1"), where("showDate", ">=", from)));
+    await t("how far back: no limit, an old show opens", assertSucceeds(J("m1", -3))); await t("...and an old gear list", assertSucceeds(H2("m1", -3)));
+    await limit(1, 2);
+    await t("Members 1 month back: last month opens", assertSucceeds(J("m1", -1))); await t("...two months back doesn't", assertFails(J("m1", -2)));
+    await t("...the gear list of last month opens", assertSucceeds(H2("m1", -1))); await t("...two months back doesn't", assertFails(H2("m1", -2)));
+    await t("...gear still out opens however old", assertSucceeds(getDoc(doc(as("m1"), "shows/bkOut"))));
+    await t("...their list of shows for the open months", assertSucceeds(jq("m1", [mth(-1), mth(0)]))); await t("...not with an older month in it", assertFails(jq("m1", [mth(-2), mth(0)])));
+    await t("...their gear lists from the first open month", assertSucceeds(sq("m1", mth(-1) + "-01"))); await t("...not from before it", assertFails(sq("m1", mth(-2) + "-01")));
+    await t("...what is still out, whatever the date", assertSucceeds(getDocs(query(collection(as("m1"), "shows"), where("createdByUid", "==", "m1"), where("status", "==", "out")))));
+    await t("Co-Admins 2 months back: that month opens", assertSucceeds(J("coPlain", -2))); await t("...the one before doesn't", assertFails(J("coPlain", -3)));
+    await t("...the days ahead, asked by date (Today page)", assertSucceeds(getDocs(query(collection(as("coPlain"), "jobs"), where("date", ">=", day(0)), where("date", "<=", day(6))))));
+    await t("...one month, asked by month", assertSucceeds(getDocs(query(collection(as("coPlain"), "jobs"), where("month", "==", mth(-1))))));
+    await t("...an Admin sees everything", assertSucceeds(J("primary", -3)));
+    await limit(0, 0);
+    await t("this month only: this month opens", assertSucceeds(J("m1", 0))); await t("...last month doesn't", assertFails(J("m1", -1)));
+    await limit(-1, -1);
+    await t("back to no limit", assertSucceeds(J("m1", -3)));
+    await t("a Co-Admin can't lift the limit", assertFails(S("co_brand", { backCo: 12 })));
+    // ---- a last day of access
+    await t("access end date: the day after it the database is shut", assertFails(getDoc(doc(as("ended"), "settings/app")))); await t("...on the last day itself it is open", assertSucceeds(getDoc(doc(as("lastDay"), "settings/app"))));
+    await t("...their own profile still opens, so the app can say why", assertSucceeds(getDoc(doc(as("ended"), "users/ended"))));
+    await t("...and they can't move the date", assertFails(U("lastDay", "lastDay", { accessUntil: "" })));
+}
+
+await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "settings/venues"), { list: ["LT1", "The Arc"] }));
+
+// v7.3 (B29): a general asset is lent by the piece: only a loan step of someone who runs loans moves the count.
+await env.withSecurityRulesDisabled(async c => {
+    const db = c.firestore();
+    await setDoc(doc(db, "inventory/gL"), { kind: "general", category: "Cables", condition: "Available", qty: 10, faultyQty: 1 });
+    await setDoc(doc(db, "loans/pL"), { status: "returnRequested", requestedByUid: "mem", source: "request", items: [], assigned: [{ assetId: "gL", lent: 4, qty: 4 }], assetIds: ["gL"], history: [], recv: 0 });
+    await setDoc(doc(db, "users/pLoans"), { ...(await getDoc(doc(db, "users/verifier"))).data(), role: "Co-Admin", viewCats: [], perm: { loans: { view: true, manage: true } } });
+});
+const lender = as("pLoans"), piece = more => ({ loanOut: { pL: 4 }, loanQty: 4, wfCol: "loans", wfRef: "pL", wfStep: "approved:1", ...more });
+await t("lending by the piece: a loan manager lends 4 of 10", assertSucceeds(updateDoc(doc(lender, "inventory/gL"), piece())));
+await t("lending by the piece: not more than there is", assertFails(updateDoc(doc(lender, "inventory/gL"), piece({ loanOut: { pL: 10 }, loanQty: 10, wfStep: "approved:2" }))));
+await t("lending by the piece: a member can't move the count", assertFails(updateDoc(doc(mem, "inventory/gL"), piece({ loanQty: 0, loanOut: {}, wfStep: "returned:3" }))));
+await t("lending by the piece: a repair step can't move it either", assertFails(updateDoc(doc(as("verifier"), "inventory/gL"), piece({ loanQty: 0, loanOut: {}, wfCol: "maintenance", wfRef: "fq1", wfStep: "closed:4" }))));
+await t("lending by the piece: a detailed asset has no such count", assertFails(updateDoc(doc(lender, "inventory/spk1"), piece({ wfStep: "approved:5" }))));
+await t("part of a loan back: it goes on loan again, counted", assertSucceeds(updateDoc(doc(lender, "loans/pL"), { status: "collected", recv: 1, assigned: [{ assetId: "gL", lent: 4, qty: 2 }] })));
+await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "loans/pL"), { status: "returnRequested" }));
+await t("...a loan doesn't go back a step without a check-in", assertFails(updateDoc(doc(lender, "loans/pL"), { status: "collected" })));
+await t("...and the borrower can't do it", assertFails(updateDoc(doc(mem, "loans/pL"), { status: "collected", recv: 2 })));
+await t("lending by the piece: 2 back", assertSucceeds(updateDoc(doc(lender, "inventory/gL"), piece({ loanOut: { pL: 2 }, loanQty: 2, wfStep: "returned:6" }))));
+
 // ---------- loans ----------
 await t("member requests a loan", assertSucceeds(setDoc(doc(mem, "loans/L9"), { status: "requested", requestedByUid: "mem", assigned: [], items: [], borrowerName: "Choir" })));
 await t("member can't create an already-out loan", assertFails(setDoc(doc(mem, "loans/L10"), { status: "collected", source: "catalogue", requestedByUid: "mem", assigned: [] })));
@@ -209,7 +422,7 @@ await t("restricted user without request permission can't request", assertFails(
 {
     const lender = as("lender");
     const b = writeBatch(lender);
-    b.set(doc(lender, "loans/C1"), { status: "collected", source: "catalogue", requestedByUid: "lender", borrowerName: "Drama Club", assigned: [{ assetId: "wired1" }] });
+    b.set(doc(lender, "loans/C1"), { status: "collected", source: "catalogue", requestedByUid: "lender", borrowerName: "Drama Club", assigned: [{ assetId: "wired1" }], assetIds: ["wired1"] });
     b.update(doc(lender, "inventory/wired1"), { condition: "On Loan", wfCol: "loans", wfRef: "C1", wfStep: "lent:1" });
     await t("catalogue lender creates a linked loan + sets On Loan", assertSucceeds(b.commit()));
 }
@@ -242,7 +455,7 @@ await t("member can't drop a confirmed day", assertFails(updateDoc(doc(mem, "ava
 await t("member can't confirm themselves", assertFails(updateDoc(doc(mem, "avail/mem_2026-11"), { conf: ["05", "09"] })));
 await t("member can't soft-book themselves", assertFails(updateDoc(doc(mem, "avail/mem_2026-11"), { soft: ["04", "09"] })));
 await t("member can't change roles", assertFails(updateDoc(doc(mem, "avail/mem_2026-11"), { roles: ["SE", "ST"] })));
-await t("member withdraws a soft booking", assertSucceeds(updateDoc(doc(mem, "avail/mem_2026-11"), { avail: ["03", "05", "09"], soft: [], withdrawn: ["04"], updatedAt: "t" })));
+await t("member withdraws a soft booking", assertSucceeds(updateDoc(doc(mem, "avail/mem_2026-11"), { avail: ["03", "05", "09"], soft: [], withdrawn: ["04"], updatedAt: nowT() })));
 await t("member can't hide a withdrawal", assertFails(updateDoc(doc(mem, "avail/mem_2026-11"), { withdrawn: [] })));
 await t("other member can't read my availability", assertFails(getDoc(doc(mem2, "avail/mem_2026-11"))));
 await t("member reads own availability", assertSucceeds(getDocs(query(collection(mem, "avail"), where("uid", "==", "mem")))));
@@ -257,7 +470,7 @@ await t("crew roles record takes no other fields", assertFails(setDoc(doc(co, "c
 await t("crew roles live only in crewRoles/all", assertFails(setDoc(doc(co, "crewRoles/other"), { roles: {} })));
 await t("old per-person rosterRoles records are gone", assertFails(getDoc(doc(co, "rosterRoles/mem"))));
 await t("crew member reads their show (with teammates)", assertSucceeds(getDoc(doc(mem, "jobs/J1"))));
-await t("crew member lists their shows", assertSucceeds(getDocs(query(collection(mem, "jobs"), where("crewUids", "array-contains", "mem")))));
+await t("crew member lists their shows of a month", assertSucceeds(getDocs(query(collection(mem, "jobs"), where("crewUids", "array-contains", "mem"), where("month", "==", "2026-11")))));
 await t("member not on the show can't read it", assertFails(getDoc(doc(mem2, "jobs/J1"))));
 await t("member can't list everyone's shows", assertFails(getDocs(collection(mem, "jobs"))));
 await t("member with 'see every event' lists the month's shows", assertSucceeds(getDocs(query(collection(as("evAll"), "jobs"), where("month", "==", "2026-11")))));
@@ -287,6 +500,17 @@ const netDoc = { list: [{ name: "Control", start: "192.168.1.0", end: "192.168.1
 await t("admin saves the networks list", assertSucceeds(setDoc(doc(as("primary"), "settings/networks"), netDoc)));
 await t("co-admin with the Networks tick saves it", assertSucceeds(setDoc(doc(co, "settings/networks"), netDoc)));
 await t("co-admin without the Networks tick can't", assertFails(setDoc(doc(as("co2"), "settings/networks"), netDoc)));
+// v7.3: equipment kits and venue cards
+const kitDoc = { kits: { k1: "Basic vocal kit\n4\tSM58\n8\tXLR 5m" }, updatedAt: "2026-12-27T00:00:00Z", updatedBy: "x" };
+const cardDoc = { name: "LT1", bay: "Level 1, gate B", lift: "", meet: "", mrt: "Boon Lay", park: "", map: "https://maps.app.goo.gl/x", note: "", updatedAt: "2026-12-27T00:00:00Z", updatedBy: "x" };
+await t("admin saves kits and a venue card", assertSucceeds((async () => { await setDoc(doc(as("primary"), "settings/kits"), kitDoc); await setDoc(doc(as("primary"), "venueCards/lt1"), cardDoc); })()));
+await t("member reads kits and venue cards", assertSucceeds((async () => { await getDoc(doc(mem, "settings/kits")); await getDoc(doc(mem, "venueCards/lt1")); })()));
+await t("co-admins and members can't change kits", assertFails(setDoc(doc(co, "settings/kits"), kitDoc)));
+await t("co-admins and members can't change a venue card", assertFails(setDoc(doc(mem, "venueCards/lt1"), cardDoc)));
+await t("more than 30 kits are refused", assertFails(setDoc(doc(as("primary"), "settings/kits"), { ...kitDoc, kits: Object.fromEntries(Array.from({ length: 31 }, (_, i) => ["k" + i, "x"])) })));
+await t("a venue card can't be huge", assertFails(setDoc(doc(as("primary"), "venueCards/lt1"), { ...cardDoc, note: "x".repeat(4000) })));
+await t("a map link must be https", assertFails(setDoc(doc(as("primary"), "venueCards/lt1"), { ...cardDoc, map: "javascript:alert(1)" })));
+await t("a venue card holds only its own fields", assertFails(setDoc(doc(as("primary"), "venueCards/lt1"), { ...cardDoc, doorCode: "1234" })));
 await t("member reads the networks list", assertSucceeds(getDoc(doc(mem, "settings/networks"))));
 await t("member can't change the networks list", assertFails(setDoc(doc(mem, "settings/networks"), netDoc)));
 await t("networks list can't carry other fields", assertFails(setDoc(doc(as("primary"), "settings/networks"), { ...netDoc, x: 1 })));
@@ -343,7 +567,7 @@ await t("finished rounds can't be edited", assertFails(updateDoc(doc(co, "audits
 await t("co-admin reads history", assertSucceeds(getDocs(collection(co, "audits"))));
 await t("member can't delete history", assertFails(deleteDoc(doc(mem, "audits/R0"))));
 await t("co-admin deletes a history record", assertSucceeds(deleteDoc(doc(co, "audits/R0"))));
-await t("member reports a discrepancy", assertSucceeds(setDoc(doc(mem, "discrepancies/d9"), { status: "pending", byUid: "mem", assetId: "spk1" })));
+await t("member reports a discrepancy", assertSucceeds(setDoc(doc(mem, "discrepancies/d9"), { status: "pending", byUid: "mem", assetId: "spk1", note: "Wrong shelf", proposed: { itemLocation: "Bay C" }, current: { itemLocation: "Bay A" } })));
 await t("member can't approve a discrepancy", assertFails(updateDoc(doc(mem, "discrepancies/d1"), { status: "approved" })));
 
 // ---------- restricted rows ----------
@@ -445,6 +669,11 @@ await t("bundles: change record can't skip ahead", (async () => {
 await t("bundles: members can't delete the change record", assertFails(deleteDoc(doc(mem, "invMeta/changes"))));
 await t("month copy: booker saves a copy of the month", assertSucceeds(setDoc(doc(co, "availMonths/2026-11"),
     { month: "2026-11", rows: { "mem_2026-11": { uid: "mem" } }, mark: "2026-10-01T00:00:00Z", builtAt: "2026-10-21T00:00:00Z", n: 1 })));
+const mCopy = o => setDoc(doc(co, "availMonths/2026-11"), { month: "2026-11", rows: { "mem_2026-11": { uid: "mem" } }, mark: nowT(), builtAt: nowT(), n: 1, ...o });
+await t("v7.3.2: month copy: one dated ahead is refused (it would hide later changes)", assertFails(mCopy({ mark: nowT(60) })));
+await t("v7.3.2: month copy: ...one with a wrong count", assertFails(mCopy({ n: 9 })));
+await t("v7.3.2: month copy: ...and one with a date that isn't one", assertFails(mCopy({ builtAt: "soon" })));
+await t("v7.3.2: the change record can't lose the bundles", (async () => { const m = await raw("invMeta/changes"); await assertFails(setDoc(doc(mem, "invMeta/changes"), { ...m, seq: m.seq + 1, bundles: {} })); })());
 await t("month copy: member can't read it", assertFails(getDoc(doc(mem, "availMonths/2026-11"))));
 await t("month copy: member can't write it", assertFails(setDoc(doc(mem, "availMonths/2026-12"), { month: "2026-12", rows: {}, mark: "", builtAt: "", n: 0 })));
 await t("month copy: id must match the month", assertFails(setDoc(doc(co, "availMonths/2026-12"), { month: "2026-11", rows: {}, mark: "", builtAt: "", n: 0 })));
@@ -452,7 +681,8 @@ await t("month copy: booker queries only changed avail docs",
     assertSucceeds(getDocs(query(collection(co, "avail"), where("month", "==", "2026-11"), where("updatedAt", ">", "2026-10-01")))));
 
 // ---------- v5.1: people copy + updatedAt on profiles ----------
-await t("people: member stamps updatedAt with their last-seen/name change", assertSucceeds(updateDoc(doc(mem, "users/mem"), { displayName: "M2", updatedAt: "2026-10-21T01:00:00Z" })));
+await t("people: member stamps updatedAt with their last-seen change", assertSucceeds(updateDoc(doc(mem, "users/mem"), { lastSeen: nowT(), updatedAt: nowT() })));
+await t("v7.3.2: a member can't rename themself (to look like an Admin)", assertFails(updateDoc(doc(mem, "users/mem"), { displayName: "Boss", updatedAt: nowT() })));
 await t("people: member still can't sneak a role change in with updatedAt", assertFails(updateDoc(doc(mem, "users/mem"), { role: "Admin", updatedAt: "2026-10-21T01:00:00Z" })));
 await t("people: admin saves the full people copy", assertSucceeds(setDoc(doc(admin2, "peopleCopy/all"),
     { rows: { mem: { email: "mem@x.com", status: "active" }, pend: { email: "pend@x.com", status: "pending" } }, mark: "2026-10-21T00:00:00Z", builtAt: "2026-10-21T00:00:00Z", n: 2 })));
@@ -518,7 +748,7 @@ await t("tools: conditions right doesn't open branding", assertFails(setDoc(doc(
 await t("tools: Co-Admin with 'Reset passwords' lists active people", assertSucceeds(getDocs(query(collection(as("coPw"), "users"), where("status", "==", "active")))));
 await t("tools: ... and reads the active people copy", assertSucceeds(getDoc(doc(as("coPw"), "peopleCopy/active"))));
 await t("tools: Co-Admin flags a member for a password reset", assertSucceeds(updateDoc(doc(as("coPw"), "users/mem3"), { mustChangePassword: true, tempPasswordSetAt: "t", tempPasswordSetBy: "copw@x.com" })));
-await t("tools: ... and can undo the flag if the reset fails", assertSucceeds(updateDoc(doc(as("coPw"), "users/mem3"), { mustChangePassword: false })));
+await t("tools: ... but can not take the flag off again (only the person can, or an Admin)", assertFails(updateDoc(doc(as("coPw"), "users/mem3"), { mustChangePassword: false })));
 await t("tools: can't flag an Admin", assertFails(updateDoc(doc(as("coPw"), "users/admin2"), { mustChangePassword: true })));
 await t("tools: can't flag a pending sign-up", assertFails(updateDoc(doc(as("coPw"), "users/pend"), { mustChangePassword: true })));
 await t("tools: can't change anything else on the profile", assertFails(updateDoc(doc(as("coPw"), "users/mem3"), { mustChangePassword: true, role: "Co-Admin" })));
@@ -593,7 +823,7 @@ const V5 = await (async () => {
         `${gone}\n${fn("jobCrewOp")}\n${fn("dayStateOp")}\nreturn { jobCrewOp, dayStateOp };`)(
         B.Fv, a => [...new Set(a.filter(Boolean))], () => "booker@x.com", () => new Date().toISOString(), dayState,
         // shows.js jobShowCrewOps: only a show with a sign-out list still out has one to keep in step (here V5A)
-        (jobId, crewUids) => jobId === "V5A" ? [{ op: "update", col: "shows", id: "job_" + jobId, data: { crewUids: crewUids.slice(), updatedAt: "t", updatedBy: "booker@x.com" } }] : [], "2027-03");
+        (jobId, crewUids) => jobId === "V5A" ? [{ op: "update", col: "shows", id: "job_" + jobId, data: { crewUids: crewUids.slice(), updatedAt: "t", updatedBy: "booker@x.com" } }] : [], "2026-11");
     // what store.js does with a list without a read step: one batch, markers as Firestore transforms
     const batch = async (who, list) => { const b = who.batch(); list.forEach(o => { const ref = who.collection(o.col).doc(o.id), data = S.fvToFs(o.data, NS);
         if (o.op === "set") b.set(ref, data); else if (o.op === "merge") b.set(ref, data, { merge: true }); else if (o.op === "update") b.update(ref, data); else b.delete(ref); }); await b.commit(); };
@@ -601,35 +831,35 @@ const V5 = await (async () => {
     return { ...ops, save };
 })();
 const FV = B.Fv;
-const v5row = (uid, d) => ({ uid, name: uid, casualId: "", doc: d ? { id: `${uid}_2027-03`, ...d } : null });
-const v5job = (title, crewUids) => ({ kind: "show", date: "2027-03-10", month: "2027-03", title, start: "14:00", end: "17:00", venue: "LT1", manpower: [],
+const v5row = (uid, d) => ({ uid, name: uid, casualId: "", doc: d ? { id: `${uid}_2026-11`, ...d } : null });
+const v5job = (title, crewUids) => ({ kind: "show", date: "2026-11-10", month: "2026-11", title, start: "14:00", end: "17:00", venue: "LT1", manpower: [],
     crew: crewUids.map(u => ({ uid: u, name: u, role: "ST" })), crewUids });
 await env.withSecurityRulesDisabled(async c => {
     const db = c.firestore();
-    await setDoc(doc(db, "avail/mem_2027-03"), { uid: "mem", month: "2027-03", name: "M", casualId: "C1", avail: ["09", "10", "11", "12"], soft: [], conf: ["12"], withdrawn: [] });
+    await setDoc(doc(db, "avail/mem_2026-11"), { uid: "mem", month: "2026-11", name: "M", casualId: "C1", avail: ["09", "10", "11", "12"], soft: [], conf: ["12"], withdrawn: [] });
     await setDoc(doc(db, "jobs/V5A"), v5job("V5 Show A", []));
     await setDoc(doc(db, "jobs/V5B"), v5job("V5 Show B", ["mem2"]));
-    await setDoc(doc(db, "shows/job_V5A"), { title: "V5", titleLower: "v5", showDate: "2027-03-10", venue: "LT1", jobId: "V5A", crewUids: [], createdByUid: "co", status: "out", items: [], missingCount: 0, history: [] });
-    await setDoc(doc(db, "avail/mem2_2027-03"), { uid: "mem2", month: "2027-03", name: "", casualId: "", avail: ["10"], soft: ["10"], conf: [], withdrawn: [] });
+    await setDoc(doc(db, "shows/job_V5A"), { title: "V5", titleLower: "v5", showDate: "2026-11-10", venue: "LT1", jobId: "V5A", crewUids: [], createdByUid: "co", status: "out", items: [], missingCount: 0, history: [] });
+    await setDoc(doc(db, "avail/mem2_2026-11"), { uid: "mem2", month: "2026-11", name: "", casualId: "", avail: ["10"], soft: ["10"], conf: [], withdrawn: [] });
 });
-const v5mem = await raw("avail/mem_2027-03");
+const v5mem = await raw("avail/mem_2026-11");
 // Reads inside a save need read permission on each record read.
-await t("v6.5: a booker may read another person's month record (read inside a booking save)", assertSucceeds(getDoc(doc(coRO, "avail/mem_2027-03"))));
-await t("v6.5: ...and a month record that doesn't exist yet", assertSucceeds(getDoc(doc(coRO, "avail/mem3_2027-03"))));
+await t("v6.5: a booker may read another person's month record (read inside a booking save)", assertSucceeds(getDoc(doc(coRO, "avail/mem_2026-11"))));
+await t("v6.5: ...and a month record that doesn't exist yet", assertSucceeds(getDoc(doc(coRO, "avail/mem3_2026-11"))));
 await t("v6.5: a booker may read a show inside a save (also one deleted meanwhile)", assertSucceeds(coRO.runTransaction(async tx => {
-    await tx.get(coRO.collection("jobs").doc("V5A")); await tx.get(coRO.collection("jobs").doc("V5GONE")); await tx.get(coRO.collection("avail").doc("mem3_2027-03")); })));
-await t("v6.5: a member's own day saves read nothing inside the save; they may still read their own record", assertSucceeds(getDoc(doc(mem, "avail/mem_2027-03"))));
-await t("v6.5: a member can't read someone else's record inside a save", assertFails(mem.runTransaction(async tx => { await tx.get(mem.collection("avail").doc("mem2_2027-03")); })));
+    await tx.get(coRO.collection("jobs").doc("V5A")); await tx.get(coRO.collection("jobs").doc("V5GONE")); await tx.get(coRO.collection("avail").doc("mem3_2026-11")); })));
+await t("v6.5: a member's own day saves read nothing inside the save; they may still read their own record", assertSucceeds(getDoc(doc(mem, "avail/mem_2026-11"))));
+await t("v6.5: a member can't read someone else's record inside a save", assertFails(mem.runTransaction(async tx => { await tx.get(mem.collection("avail").doc("mem2_2026-11")); })));
 // Booker writes: the same shapes jobs.js builds
 await t("v6.5: two bookers book different days for one person from the same old copy: both stay", (async () => {
-    await Promise.all([V5.save(coRO, [V5.dayStateOp(v5row("mem", v5mem), "09", "S", "2027-03")]), V5.save(as("coCond"), [V5.dayStateOp(v5row("mem", v5mem), "10", "C", "2027-03")])]);
-    const d = await raw("avail/mem_2027-03");
+    await Promise.all([V5.save(coRO, [V5.dayStateOp(v5row("mem", v5mem), "09", "S", "2026-11")]), V5.save(as("coCond"), [V5.dayStateOp(v5row("mem", v5mem), "10", "C", "2026-11")])]);
+    const d = await raw("avail/mem_2026-11");
     if (!d.soft.includes("09") || !d.conf.includes("10") || !d.conf.includes("12") || d.avail.length !== 4) throw new Error(JSON.stringify(d));
 })());
-await t("v6.5: a booking that must find the day free reads the month inside the save (K5) and passes the rules", assertSucceeds(V5.save(coRO, [V5.dayStateOp(v5row("mem", v5mem), "11", "S", "2027-03", true)])));
+await t("v6.5: a booking that must find the day free reads the month inside the save (K5) and passes the rules", assertSucceeds(V5.save(coRO, [V5.dayStateOp(v5row("mem", v5mem), "11", "S", "2026-11", true)])));
 await t("v6.5: booking someone with no month record yet creates it inside the save (B8)", (async () => {
-    await assertSucceeds(V5.save(coRO, [V5.dayStateOp(v5row("mem3", null), "10", "S", "2027-03")]));
-    const d = await raw("avail/mem3_2027-03");
+    await assertSucceeds(V5.save(coRO, [V5.dayStateOp(v5row("mem3", null), "10", "S", "2026-11")]));
+    const d = await raw("avail/mem3_2026-11");
     if (!d || d.soft.join() !== "10" || d.uid !== "mem3") throw new Error(JSON.stringify(d));
 })());
 await t("v6.5: two bookers add different people to one show at once: both stay, and its sign-out list matches", (async () => {
@@ -639,8 +869,8 @@ await t("v6.5: two bookers add different people to one show at once: both stay, 
     if (j.crewUids.length !== 2 || j.crew.length !== 2 || s.crewUids.join() !== j.crewUids.join()) throw new Error(JSON.stringify({ j: j.crewUids, s: s.crewUids }));
 })());
 await t("v6.5: taking someone off a show clears their stored day when their month isn't loaded (B8)", (async () => {
-    await assertSucceeds(V5.save(coRO, [V5.jobCrewOp("V5B", "mem2", null), V5.dayStateOp(v5row("mem2", null), "10", "", "2027-03")]));
-    const d = await raw("avail/mem2_2027-03");
+    await assertSucceeds(V5.save(coRO, [V5.jobCrewOp("V5B", "mem2", null), V5.dayStateOp(v5row("mem2", null), "10", "", "2026-11")]));
+    const d = await raw("avail/mem2_2026-11");
     if (d.soft.length || !d.avail.includes("10") || (await raw("jobs/V5B")).crewUids.length) throw new Error(JSON.stringify(d));
 })());
 await t("v6.5: the show editor's role change on the stored crew passes the rules", assertSucceeds(V5.save(coRO, [{ op: "read", reads: [["jobs", "V5A"]],
@@ -654,23 +884,23 @@ await t("v6.5: two bookers ticking crew roles for one person at once: both stay"
 })());
 // Still refused where it was refused before
 await t("v6.5: a member can't add people to a show, even read inside the save", assertFails(V5.save(mem, [V5.jobCrewOp("V5A", "mem", { uid: "mem", name: "M", role: "ST" })])));
-await t("v6.5: a member can't book themselves with a list change", assertFails(V5.save(mem, [V5.dayStateOp(v5row("mem", v5mem), "10", "S", "2027-03")])));
+await t("v6.5: a member can't book themselves with a list change", assertFails(V5.save(mem, [V5.dayStateOp(v5row("mem", v5mem), "10", "S", "2026-11")])));
 await t("v6.5: a member can't tick crew roles with a list change", assertFails(V5.save(mem, [{ op: "merge", col: "crewRoles", id: "all", data: { roles: { mem: FV.union("SE") } } }])));
-await t("v6.5: a booker still can't rename people through a booking save", assertFails(V5.save(coRO, [{ op: "update", col: "avail", id: "mem_2027-03", data: { soft: FV.union("11"), name: "X" } }])));
-await t("v6.5: someone without booking rights can't book with a list change", assertFails(V5.save(as("coPw"), [V5.dayStateOp(v5row("mem", v5mem), "11", "C", "2027-03")])));
+await t("v6.5: a booker still can't rename people through a booking save", assertFails(V5.save(coRO, [{ op: "update", col: "avail", id: "mem_2026-11", data: { soft: FV.union("11"), name: "X" } }])));
+await t("v6.5: someone without booking rights can't book with a list change", assertFails(V5.save(as("coPw"), [V5.dayStateOp(v5row("mem", v5mem), "11", "C", "2026-11")])));
 // Member writes: availability.js saveMine sends only the days changed, with the member's own name stamp
 const v5me = { name: "M", casualId: "C1", updatedAt: "t", updatedBy: "mem@x.com" };
 await t("v6.5: a member adds a free day as a list change while keeping a booker's bookings", (async () => {
-    await assertSucceeds(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03", data: { avail: FV.union("20"), times: { "20": "09:00-18:00" }, ...v5me } }]));
-    const d = await raw("avail/mem_2027-03");
+    await assertSucceeds(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2026-11", data: { avail: FV.union("20"), times: { "20": "09:00-18:00" }, ...v5me } }]));
+    const d = await raw("avail/mem_2026-11");
     if (!d.avail.includes("20") || !d.soft.includes("09") || !d.conf.includes("10")) throw new Error(JSON.stringify(d));
 })());
-await t("v6.5: a member withdraws from one soft day as list changes", assertSucceeds(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03",
-    data: { avail: FV.remove("09"), soft: FV.remove("09"), withdrawn: FV.union("09"), ...v5me } }])));
-await t("v6.5: a member can't drop a confirmed day with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03", data: { avail: FV.remove("10"), ...v5me } }])));
-await t("v6.5: a member can't add a soft booking for themselves with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03", data: { soft: FV.union("20"), ...v5me } }])));
-await t("v6.5: a member can't hide a withdrawal with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2027-03", data: { withdrawn: FV.remove("09"), ...v5me } }])));
-await t("v6.5: a member can't change someone else's month with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem2_2027-03", data: { avail: FV.union("21"), ...v5me } }])));
+await t("v6.5: a member withdraws from one soft day as list changes", assertSucceeds(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2026-11",
+    data: { avail: FV.remove("09"), soft: FV.remove("09"), withdrawn: FV.union("09"), ...v5me, updatedAt: nowT() } }])));
+await t("v6.5: a member can't drop a confirmed day with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2026-11", data: { avail: FV.remove("10"), ...v5me } }])));
+await t("v6.5: a member can't add a soft booking for themselves with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2026-11", data: { soft: FV.union("20"), ...v5me } }])));
+await t("v6.5: a member can't hide a withdrawal with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem_2026-11", data: { withdrawn: FV.remove("09"), ...v5me } }])));
+await t("v6.5: a member can't change someone else's month with a list change", assertFails(V5.save(mem, [{ op: "update", col: "avail", id: "mem2_2026-11", data: { avail: FV.union("21"), ...v5me } }])));
 // ----- end of the v6.5 rules checks -----
 
 // ===== v6.8 (change 5: big saves and stock sync) rules checks =====
@@ -685,7 +915,7 @@ await t("v6.5: a member can't change someone else's month with a list change", a
     const report = who => ids.flatMap((id, i) => [
         { op: "set", col: "maintenance", id: "frt" + i, data: { stage: "request", assetId: id, requestedByUid: who } },
         { op: "update", col: "inventory", id, data: { condition: "Faulty", faultStatus: "pending", condBefore: "Available", wfCol: "maintenance", wfRef: "frt" + i, wfStep: "request:1", updatedAt: "t", updatedBy: "mem@x.com" } },
-        { op: "set", col: "logs", id: "frl" + i, data: { action: "Maintenance request", assetId: id, byUid: who } }]);
+        { op: "set", col: "logs", id: "frl" + i, data: { action: "Maintenance request", assetId: id, byUid: who, by: "mem@x.com", byName: "M", note: "", changes: [] } }]);
     await t("v6.8 B6: a member's 12-asset fault report is saved in parts that each pass the rules", (async () => {
         await assertSucceeds(save(mem, report("mem")));
         for (const id of ids) if ((await raw("inventory/" + id)).condition !== "Faulty") throw new Error(id + " not saved");
@@ -820,11 +1050,19 @@ await t("v6.8 B1: ...and a missing Networks tick is off", assertFails(setDoc(doc
 // ----- end of the v6.8d rules checks -----
 
 // ----- v7.0 rules checks: softbook change alerts and each person's own small record -----
-const alertDoc = (u, extra = {}) => ({ uid: u, name: "M", month: "2027-01", day: "05", titles: "ABC", at: "2027-01-01T10:00:00.000Z", ...extra });
+const alertDoc = (u, extra = {}) => ({ uid: u, name: "M", month: "2027-01", day: "05", titles: "ABC", at: nowT(), ...extra });
+await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "bookings/mem_2027-01"), { uid: "mem", month: "2027-01", name: "M", casualId: "C1", soft: ["05"], conf: ["06"], withdrawn: [], shows: {}, updatedAt: "t", updatedBy: "x" }));
+await t("v7.3.2: a softbook-change note needs a real soft booking (none that day)", assertFails(setDoc(doc(as("mem"), "alerts/a5"), alertDoc("mem", { day: "20" }))));
+await t("v7.3.2: ...a confirmed day is no soft booking", assertFails(setDoc(doc(as("mem"), "alerts/a6"), alertDoc("mem", { day: "06" }))));
+await t("v7.3.2: ...and the time is now", assertFails(setDoc(doc(as("mem"), "alerts/a7"), alertDoc("mem", { at: nowT(-600) }))));
+await t("v7.3.2: no note about a month that is still hidden (the answer would tell them they are booked)", assertFails(setDoc(doc(as("mem"), "alerts/a1"), alertDoc("mem"))));
+const openJan = on => env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "settings/app"), { publishedMonths: on ? firebase.firestore.FieldValue.arrayUnion("2027-01") : firebase.firestore.FieldValue.arrayRemove("2027-01") }, { merge: true }));
+await openJan(true);
 await t("v7.0: a member can leave a softbook-change note under their own name", assertSucceeds(setDoc(doc(as("mem"), "alerts/a1"), alertDoc("mem"))));
 await t("v7.0: ...but not under someone else's name", assertFails(setDoc(doc(as("mem"), "alerts/a2"), alertDoc("mem2"))));
 await t("v7.0: ...nor with extra fields", assertFails(setDoc(doc(as("mem"), "alerts/a3"), alertDoc("mem", { sneaky: 1 }))));
 await t("v7.0: ...nor with a bad month", assertFails(setDoc(doc(as("mem"), "alerts/a4"), alertDoc("mem", { month: "next" }))));
+await openJan(false);
 await t("v7.0: a member cannot read the notes", assertFails(getDoc(doc(as("mem"), "alerts/a1"))));
 await t("v7.0: an Admin reads them", assertSucceeds(getDoc(doc(as("primary"), "alerts/a1"))));
 await t("v7.0: a Co-Admin without the tick cannot read them", assertFails(getDoc(doc(as("co"), "alerts/a1"))));
@@ -839,6 +1077,170 @@ await t("v7.0: ...nor anything beyond its three fields", assertFails(setDoc(doc(
 await t("v7.0: ...nor a list longer than 200", assertFails(setDoc(doc(as("co"), "prefs/co"), { dismissed: Array.from({ length: 201 }, (_, i) => "x" + i) })));
 await t("v7.0: nobody else can read someone's record", assertFails(getDoc(doc(as("primary"), "prefs/co"))));
 // ----- end of the v7.0 rules checks -----
+
+// ---------- v7.3: hidden months, ticks saved together, a first save that looks before it writes ----------
+const vJob = (month, crewUids) => ({ kind: "show", date: month + "-05", month, title: "V73", start: "14:00", end: "17:00", venue: "LT1", manpower: [], crew: crewUids.map(uid => ({ uid, name: uid, role: "ST" })), crewUids });
+const draft = (uid, month, more = {}) => ({ uid, month, name: uid, casualId: "", soft: ["05"], conf: [], withdrawn: [], shows: {}, updatedAt: "now", updatedBy: "co@x.com", ...more });
+const publish = months => env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "settings/app"), { appName: "Showbase", publishedMonths: months }));
+await env.withSecurityRulesDisabled(async c => {
+    const db = c.firestore();
+    await setDoc(doc(db, "jobs/H27a"), vJob("2027-01", ["mem"]));
+    await setDoc(doc(db, "jobs/H27b"), vJob("2027-02", ["mem", "mem2"]));
+    await setDoc(doc(db, "bookings/mem_2027-02"), draft("mem", "2027-02"));
+    await setDoc(doc(db, "avail/mem_2027-02"), { uid: "mem", month: "2027-02", name: "mem", avail: ["05"], soft: [], conf: [], updatedAt: "now" });
+    await deleteDoc(doc(db, "avail/mem2_2026-11"));
+});
+await publish(["2027-01"]);
+const myJobsIn = (who, uid, months) => getDocs(query(collection(who, "jobs"), where("crewUids", "array-contains", uid), where("month", "in", months)));
+const myJobsOf = (who, uid, month) => getDocs(query(collection(who, "jobs"), where("crewUids", "array-contains", uid), where("month", "==", month)));
+await t("v7.3: crew read their show in a published month", assertSucceeds(getDoc(doc(mem, "jobs/H27a"))));
+await t("v7.3: crew can't read their show in a hidden month", assertFails(getDoc(doc(mem, "jobs/H27b"))));
+await t("v7.3: months before 2027 need no publishing", assertSucceeds(myJobsOf(mem, "mem", "2026-11")));
+await t("v7.3: crew list their shows of one published month", assertSucceeds(myJobsOf(mem, "mem", "2027-01")));
+await t("v7.3: ...and of several open months at once", assertSucceeds(myJobsIn(mem, "mem", ["2026-11", "2026-12", "2027-01"])));
+await t("v7.3: crew can't list a hidden month", assertFails(myJobsOf(mem, "mem", "2027-02")));
+await t("v7.3: ...nor slip it in between open ones", assertFails(myJobsIn(mem, "mem", ["2026-11", "2027-02"])));
+await t("v7.3: ...nor ask for all their shows at once and find it there", assertFails(getDocs(query(collection(mem, "jobs"), where("crewUids", "array-contains", "mem")))));
+await t("v7.3: 'see every event' can't list a hidden month", assertFails(getDocs(query(collection(as("evAll"), "jobs"), where("month", "==", "2027-02")))));
+await t("v7.3: ...a published one is fine", assertSucceeds(getDocs(query(collection(as("evAll"), "jobs"), where("month", "==", "2027-01")))));
+// "See everyone's availability" without "Book people": a Co-Admin still sees hidden months, a Member only published ones
+await env.withSecurityRulesDisabled(async c => { const db = c.firestore(); for (const [id, role] of [["seesMem", "Member"], ["seesCo", "Co-Admin"]]) await setDoc(doc(db, "users/" + id), { email: id + "@x.com", displayName: id, casualId: "", role, status: "active", permV: 2, perm: { avail: { view: true, edit: true, viewAll: true } } }); });
+for (const m of ["2027-01", "2027-02"]) for (const col of ["jobs", "bookings"]) {
+    const ask = who => getDocs(query(collection(as(who), col), where("month", "==", m))), open = m === "2027-01";
+    await t(`v7.3.2: a Member who sees everyone's availability: ${col} of a ${open ? "published" : "hidden"} month`, open ? assertSucceeds(ask("seesMem")) : assertFails(ask("seesMem")));
+    await t(`v7.3.2: ...a Co-Admin with only that tick: ${col}`, assertSucceeds(ask("seesCo")));
+}
+await t("v7.3.2: ...the app's one question whether these rules are in place gets an answer", assertSucceeds(getDoc(doc(as("seesMem"), "bookings/check"))).then(() => assertFails(getDoc(doc(as("mem"), "bookings/check")))));
+await t("v7.3.2: ...nor the saved copy of a hidden month's bookings", assertFails(getDoc(doc(as("seesMem"), "bookingMonths/2027-02"))));
+await t("v7.3.2: ...nor one person's record in it", assertFails(getDoc(doc(as("seesMem"), "bookings/mem_2027-02"))));
+// a booker who may not confirm: confirmed days saved out of date order are still "left as they are"
+await env.withSecurityRulesDisabled(async c => {
+    const db = c.firestore();
+    await setDoc(doc(db, "users/noConf"), { email: "noconf@x.com", displayName: "N", casualId: "", role: "Co-Admin", status: "active", permV: 2, perm: { avail: { view: true, viewAll: true, book: true, confirm: false } } });
+    await setDoc(doc(db, "bookings/seesCo_2027-02"), draft("seesCo", "2027-02", { soft: [], conf: ["20", "25", "15"] }));
+});
+const noConf = conf => setDoc(doc(as("noConf"), "bookings/seesCo_2027-02"), draft("seesCo", "2027-02", { soft: ["10"], conf }));
+await t("v7.3.2: without Confirm bookings, a soft booking beside confirmed days in any order", assertSucceeds(noConf(["15", "20", "25"])));
+await t("v7.3.2: ...a confirmed day can't be added or dropped", assertFails(noConf(["15", "20", "25", "26"])).then(() => assertFails(noConf(["15", "20"]))));
+await t("v7.3: a booker lists a hidden month", assertSucceeds(getDocs(query(collection(co, "jobs"), where("month", "==", "2027-02")))));
+await t("v7.3: a booker edits a show in a hidden month", assertSucceeds(updateDoc(doc(co, "jobs/H27b"), { start: "15:00" })));
+await t("v7.3: a member can't read their own kept-apart bookings", assertFails(getDoc(doc(mem, "bookings/mem_2027-02"))));
+await t("v7.3: ...nor find them with a query", assertFails(getDocs(query(collection(mem, "bookings"), where("uid", "==", "mem")))));
+await t("v7.3: ...nor write them", assertFails(setDoc(doc(mem, "bookings/mem_2027-02"), draft("mem", "2027-02"))));
+await t("v7.3: ...but still reads their own free days of that month", assertSucceeds(getDoc(doc(mem, "avail/mem_2027-02"))));
+await t("v7.3: a booker reads a month's kept-apart bookings", assertSucceeds(getDocs(query(collection(co, "bookings"), where("month", "==", "2027-02")))));
+await t("v7.3: a booker keeps a booking apart", assertSucceeds(setDoc(doc(co, "bookings/mem2_2027-02"), draft("mem2", "2027-02"))));
+await t("v7.3: ...in a published month too, in the same place", assertSucceeds(setDoc(doc(co, "bookings/mem2_2027-01"), draft("mem2", "2027-01"))));
+await t("v7.3: ...nor in a month before 2027", assertFails(setDoc(doc(co, "bookings/mem2_2026-12"), draft("mem2", "2026-12"))));
+await t("v7.3: ...nor under someone else's record name", assertFails(setDoc(doc(co, "bookings/mem_2027-02"), draft("mem2", "2027-02"))));
+await t("v7.3: ...nor with extra fields", assertFails(setDoc(doc(co, "bookings/mem2_2027-02"), draft("mem2", "2027-02", { note: "x" }))));
+await t("v7.3: only an Admin deletes a kept-apart record", assertFails(deleteDoc(doc(co, "bookings/mem2_2027-02"))));
+await t("v7.3: a booker saves the grid's copy of a hidden month", assertSucceeds(setDoc(doc(co, "bookingMonths/2027-02"), { month: "2027-02", rows: {}, mark: nowT(), builtAt: nowT(), n: 0 })));
+await t("v7.3: a member can't read that copy", assertFails(getDoc(doc(mem, "bookingMonths/2027-02"))));
+await publish(["2027-01", "2027-02"]);
+await t("v7.3: once published, crew read the show", assertSucceeds(getDoc(doc(mem, "jobs/H27b"))));
+await t("v7.3.1: once published, the person reads their own bookings", assertSucceeds(getDoc(doc(mem, "bookings/mem_2027-02"))));
+await t("v7.3.1: ...an answer also comes when there are none yet", assertSucceeds(getDoc(doc(as("lender"), "bookings/lender_2027-02"))));
+await t("v7.3.1: ...never someone else's", assertFails(getDoc(doc(mem2, "bookings/mem_2027-02"))));
+await t("v7.3.1: the person can't book themselves", assertFails(updateDoc(doc(mem, "bookings/mem_2027-02"), { conf: ["28"] })));
+await t("v7.3.2: a withdrawal with an old time (which would hide it from the bookers) is refused", assertFails(updateDoc(doc(mem, "bookings/mem_2027-02"), { soft: [], withdrawn: draft("mem", "2027-02").soft, updatedAt: "2026-10-01T00:00:00.000Z" })));
+await t("v7.3.1: ...but can withdraw from a soft booking", assertSucceeds(updateDoc(doc(mem, "bookings/mem_2027-02"), { soft: [], withdrawn: draft("mem", "2027-02").soft, updatedAt: nowT() })));
+await t("v7.3.1: a booking can't be put in the person's own month record any more", assertFails(updateDoc(doc(co, "avail/mem_2027-02"), { soft: ["27"] })));
+await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "avail/mem_2027-02"), { avail: ["07"], soft: ["07"], withdrawn: [] }));
+await t("v7.3.1: a soft booking still saved the old way can be withdrawn from", assertSucceeds(updateDoc(doc(mem, "avail/mem_2027-02"), { avail: [], soft: [], withdrawn: ["07"], updatedAt: nowT() })));
+await t("v7.3.1: a crew member may ask whether a gear list was started (it wasn't)", assertSucceeds(getDoc(doc(mem, "shows/job_H27a"))));
+await t("v7.3.1: ...and start it", assertSucceeds(setDoc(doc(mem, "shows/job_H27a"), { title: "V73", titleLower: "v73", showDate: "2027-01-05", venue: "LT1", createdByUid: "mem", status: "out", items: [{ name: "x", qty: 1, accounted: false }], missingCount: 0, history: [], jobId: "H27a", crewUids: ["mem"] })));
+await t("v7.3.1: ...but still can't read someone else's list", assertFails(getDoc(doc(mem2, "shows/job_H27a"))));
+await t("v7.3.1: no bookings record for a month before 2027 or after 2035", assertFails(setDoc(doc(co, "bookings/mem2_2036-01"), draft("mem2", "2036-01"))));
+await t("v7.3.1: any approved person may ask which rules are published", assertSucceeds(getDoc(doc(mem, "release/rules-7-3-1"))));
+// v7.3.2: one show per person per day. A show's crew can only grow by someone whose day is given to that show.
+await env.withSecurityRulesDisabled(async c => {
+    const db = c.firestore();
+    await setDoc(doc(db, "jobs/P1"), vJob("2027-03", []));
+    await setDoc(doc(db, "jobs/P2"), vJob("2027-03", []));
+    await setDoc(doc(db, "jobs/PM"), { ...vJob("2027-03", []), kind: "maint" });
+    await setDoc(doc(db, "jobs/PO"), vJob("2026-12", []));
+});
+const crewOf = uids => ({ crew: uids.map(uid => ({ uid, name: uid, role: "ST" })), crewUids: uids });
+const book = (job, uids, uid, shows, more = {}) => { const b = writeBatch(co); if (uid) b.set(doc(co, `bookings/${uid}_2027-03`), draft(uid, "2027-03", { shows })); b.update(doc(co, `jobs/${job}`), { ...crewOf(uids), ...more }); return b.commit(); };
+await t("v7.3.2: nobody is put on a show without their day", assertFails(book("P1", ["mem"], null)));
+await t("v7.3.2: ...nor with the day given to another show", assertFails(book("P1", ["mem"], "mem", { "05": "P2" })));
+await t("v7.3.2: ...nor with another day", assertFails(book("P1", ["mem"], "mem", { "06": "P1" })));
+await t("v7.3.2: a booking with its day goes through", assertSucceeds(book("P1", ["mem"], "mem", { "05": "P1" })));
+await t("v7.3.2: the same person can't be put on a second show that day", assertFails(book("P2", ["mem"], null)));
+await t("v7.3.2: ...nor by handing the taken day over", assertFails(book("P2", ["mem"], "mem", { "05": "P2" })));
+await t("v7.3.2: a maintenance call may share the day", assertSucceeds(book("PM", ["mem"], null)));
+await t("v7.3.2: ...but can't be turned into a show afterwards", assertFails(updateDoc(doc(co, "jobs/PM"), { kind: "show" })));
+await t("v7.3.2: a show keeps its date", assertFails(updateDoc(doc(co, "jobs/P1"), { date: "2027-03-06" })));
+await t("v7.3.2: ...and its month", assertFails(updateDoc(doc(co, "jobs/P1"), { month: "2027-04" })));
+await t("v7.3.2: a show before 2027 can't be moved into it with its crew", assertFails(updateDoc(doc(co, "jobs/PO"), { date: "2027-03-05", month: "2027-03", ...crewOf(["mem2"]) })));
+await t("v7.3.2: two people can't be slipped in at once", assertFails(book("P2", ["mem2", "lender"], "mem2", { "05": "P2" })));
+await t("v7.3.2: other details of the show can be changed", assertSucceeds(updateDoc(doc(co, "jobs/P1"), { start: "16:00", title: "Renamed" })));
+await t("v7.3.2: taken off, the day is free and another show can have them", assertSucceeds((async () => { await book("P1", [], "mem", {}); await book("P2", ["mem"], "mem", { "05": "P2" }); })()));
+await t("v7.3.2: before 2027 nothing changes", assertSucceeds(updateDoc(doc(co, "jobs/PO"), crewOf(["mem2"]))));
+await t("v7.3.2: a new show with its first person", assertSucceeds((async () => { const b = writeBatch(co); b.set(doc(co, "bookings/mem2_2027-03"), draft("mem2", "2027-03", { shows: { "05": "PN" } })); b.set(doc(co, "jobs/PN"), vJob("2027-03", ["mem2"])); await b.commit(); })()));
+await t("v7.3.2: an approved person may ask for this version's rules", assertSucceeds(getDoc(doc(mem, "release/rules-7-3-2"))));
+await t("v7.3.2: ...not for any other name", assertFails(getDoc(doc(mem, "release/rules-9"))));
+await t("v7.3.2: ...and a person with a temporary password may not", assertFails(getDoc(doc(as("tmp"), "release/rules-7-3-2"))));
+await t("v7.3: a person may ask whether they have a record for a month yet", assertSucceeds(getDoc(doc(mem2, "avail/mem2_2026-11"))));
+await t("v7.3: ...not whether someone else has", assertFails(getDoc(doc(mem2, "avail/mem_2026-11"))));
+
+await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "audits/R73"), { status: "open", venue: "Warehouse", name: "v7.3", shards: 2 }));
+const tk = (uid, more = {}) => ({ checked: true, at: "t", by: uid + "@x.com", byName: uid, byUid: uid, ...more });
+const group = (uid, ids, more = {}) => ({ roundId: "R73", shard: 0, last: ids[ids.length - 1], many: ids, ticks: Object.fromEntries(ids.map(i => [i, tk(uid)])), ...more });
+const ten = Array.from({ length: 10 }, (_, i) => "g" + i);
+await t("v7.3: ten ticks saved together, new record", assertSucceeds(tickSet(mem, "R73_0", group("mem", ten))));
+await t("v7.3: ten more on the same record", assertSucceeds(tickSet(mem2, "R73_0", group("mem2", ten.map(x => "h" + x)))));
+await t("v7.3: a single tick afterwards, as older pages save it", assertSucceeds(tickSet(mem, "R73_0", { roundId: "R73", shard: 0, last: "solo", ticks: { solo: tk("mem") } })));
+await t("v7.3: eleven at once are refused", assertFails(tickSet(mem, "R73_0", group("mem", Array.from({ length: 11 }, (_, i) => "k" + i)))));
+await t("v7.3: one tick in the group in someone else's name is refused", assertFails(tickSet(mem, "R73_0", group("mem", ["p1", "p2", "p3"], { ticks: { p1: tk("mem"), p2: tk("co"), p3: tk("mem") } }))));
+await t("v7.3: a changed tick the group doesn't name is refused", assertFails(tickSet(mem, "R73_0", group("mem", ["q1", "q2"], { ticks: { q1: tk("mem"), q2: tk("mem"), hg3: tk("mem", { checked: false }) } }))));
+await t("v7.3: the last group's names can't cover a later single save", assertFails(tickSet(mem, "R73_0", { roundId: "R73", shard: 0, last: "solo", ticks: { solo: tk("mem"), hg3: tk("co", { checked: false }) } })));
+await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "audits/R73"), { status: "closed" }));
+await t("v7.3: a group can't be saved into a finished round", assertFails(tickSet(mem, "R73_0", group("mem", ["z1", "z2"]))));
+// v7.3.2 (B10, B32): a loan only moves forward, whoever presses, and from whatever old screen
+await env.withSecurityRulesDisabled(async c => { const db = c.firestore();
+    for (const s of ["requested", "approved", "collected", "returnRequested", "returned", "cancelled", "rejected"]) await setDoc(doc(db, "loans/ST_" + s), { status: s, requestedByUid: "mem", items: [], assigned: [], assetIds: [], history: [], source: "request" });
+    for (let i = 0; i < 3; i++) await setDoc(doc(db, "logs/AH" + i), { at: "2026-12-0" + (i + 1), assetId: "spk1", action: "Condition change", category: "Speakers", byUid: "x", by: "x@x.com" });
+    await setDoc(doc(db, "users/coHist"), prof("cohist@x.com", "Co-Admin", { perm: permWith(permWith(CO, { logs: { view: false } }), { catalogue: { history: false } }) }));
+    await setDoc(doc(db, "users/coNoLog"), prof("conolog@x.com", "Co-Admin", { perm: permWith(CO, { logs: { view: false } }) }));
+    await setDoc(doc(db, "users/coCats"), prof("cocats@x.com", "Co-Admin", { viewCats: ["Wired Mics"], perm: permWith(CO, { logs: { view: false } }) }));
+    await setDoc(doc(db, "users/memHist"), prof("memhist@x.com", "Member", { perm: permWith(MEM, { catalogue: { history: true } }) }));
+    for (const n of ["A", "B", "C"]) await setDoc(doc(db, "discrepancies/DR" + n), { status: "pending", byUid: "mem", assetId: "spk1", note: "n", proposed: { itemLocation: "Bay B" } });
+});
+const step = (who, from, to) => updateDoc(doc(who, "loans/ST_" + from), { status: to });
+for (const [from, to] of [["cancelled", "collected"], ["cancelled", "approved"], ["returned", "collected"], ["returned", "approved"], ["rejected", "approved"], ["collected", "cancelled"], ["collected", "approved"], ["requested", "collected"], ["requested", "returned"]])
+    await t(`v7.3.2: a loan can't go from ${from} to ${to}`, assertFails(step(co, from, to)));
+await t("v7.3.2: ...not even an Admin", assertFails(step(as("admin2"), "returned", "requested")));
+await t("v7.3.2: the normal steps work", assertSucceeds((async () => { await step(co, "requested", "approved"); await step(co, "requested", "collected"); await step(co, "requested", "returnRequested"); await step(co, "requested", "returned"); })()));
+await t("v7.3.2: an approved loan can be cancelled before it is collected", assertSucceeds(step(co, "approved", "cancelled")));
+await t("v7.3.2: a finished loan can still be annotated", assertSucceeds(updateDoc(doc(co, "loans/ST_rejected"), { history: [{ note: "x" }] })));
+const hist = (who, id, n = 20) => getDocs(query(collection(who, "logs"), where("assetId", "==", id), orderBy("at", "desc"), limit(n)));
+await t("v7.3.2: a Co-Admin without the Log tab reads one asset's history (On when never ticked)", assertSucceeds(hist(as("coNoLog"), "spk1")));
+await t("v7.3.2: ...not the whole log", assertFails(getDocs(query(collection(as("coNoLog"), "logs"), orderBy("at", "desc"), limit(20)))));
+await t("v7.3.2: ...not entries that are about no asset", assertFails(hist(as("coNoLog"), "")));
+await t("v7.3.2: ...and only a page at a time", assertFails(hist(as("coNoLog"), "spk1", 500)));
+await t("v7.3.2: unticked for a Co-Admin, it is refused", assertFails(hist(as("coHist"), "spk1")));
+await t("v7.3.2: refused for a person limited to some categories", assertFails(hist(as("coCats"), "spk1")));
+await t("v7.3.2: refused for a Member", assertFails(hist(mem, "spk1")));
+await t("v7.3.2: a Member with the tick reads it", assertSucceeds(hist(as("memHist"), "spk1")));
+const disc = (id, more) => setDoc(doc(mem, "discrepancies/" + id), { status: "pending", byUid: "mem", assetId: "spk1", note: "n", proposed: { qty: 3 }, current: {}, ...more });
+await t("v7.3.2: a check report with a count", assertSucceeds(disc("DN1", {})));
+await t("v7.3.2: ...not with an impossible one", assertFails(disc("DN2", { proposed: { qty: 1e9 } })));
+await t("v7.3.2: ...not with other fields of the asset", assertFails(disc("DN3", { proposed: { faultyQty: 0 } })));
+await t("v7.3.2: ...not without an asset", assertFails(disc("DN4", { assetId: "" })));
+const answer = (id, d) => updateDoc(doc(co, "discrepancies/" + id), d);
+await t("v7.3.2: a reviewer answers a report", assertSucceeds(answer("DRA", { status: "approved", reviewedBy: "co@x.com", reviewedAt: "now", reviewNote: "" })));
+await t("v7.3.2: ...once", assertFails(answer("DRA", { status: "rejected" })));
+await t("v7.3.2: ...and can't point it at another asset", assertFails(answer("DRB", { status: "approved", assetId: "wired1" })));
+await t("v7.3.2: ...or change what it said", assertFails(answer("DRC", { status: "approved", proposed: { qty: 1 } })));
+// chg: the database's own time of the last save (what phones that keep a copy ask by)
+await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "shows/CHG"), { title: "C", showDate: nowT().slice(0, 10), venue: "LT1", createdByUid: "mem", status: "out", items: [{ name: "x", qty: 1, accounted: false }], missingCount: 0, history: [] }));
+const signIn = chg => updateDoc(doc(mem, "shows/CHG"), { status: "in", items: [{ name: "x", qty: 1, accounted: true }], signedInAt: nowT(), signedInBy: "m", updatedAt: nowT(), updatedBy: "m", ...(chg === undefined ? {} : { chg }) });
+await t("v7.3.2: a made-up save time is refused", assertFails(signIn(new Date(Date.now() - 86400000))));
+await t("v7.3.2: the database's own time is taken", assertSucceeds(signIn(firebase.firestore.FieldValue.serverTimestamp())));
+await t("v7.3.2: a kept copy asks only for what is newer", assertSucceeds(getDocs(query(collection(as("primary"), "shows"), where("chg", ">", new Date(Date.now() - 600000))))));
+// ----- end of the v7.3 rules checks -----
 
 await t("disabled user loses access", (async () => {
     await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "users/co"), { status: "disabled" }));

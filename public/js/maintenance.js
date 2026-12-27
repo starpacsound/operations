@@ -19,12 +19,13 @@ function ticketAssetCell(t) {
     const a = ticketAsset(t) || t;
     const ids = [canViewCol("serialNo") && dv(a.serialNo) ? `S/N ${esc(dv(a.serialNo))}` : "",
         canViewCol("assetNo") && dv(a.assetNo) ? esc(dv(a.assetNo)) : ""].filter(Boolean).join(" · ");
-    return `<div class="asset-cell"><b>${esc(ticketAsset(t) ? assetLabel(a) : t.assetLabel)}</b><span>${esc(`${dv(a.brand)} ${dv(a.model)}`)} · ${esc(a.category)}${t.faultQty ? ` · <b>${t.faultQty} faulty unit${t.faultQty === 1 ? "" : "s"}</b>` : ""}</span>
+    return `<div class="asset-cell"><b>${esc(ticketAsset(t) ? assetLabel(a) : t.assetLabel)}</b><span>${esc(`${dv(a.brand)} ${dv(a.model)}`)} · ${esc(a.category)}${t.faultQty ? ` · <b>${num0(t.faultQty)} faulty unit${t.faultQty === 1 ? "" : "s"}</b>` : ""}</span>
         ${ids ? `<span class="ids">${ids}</span>` : ""}${ticketAsset(t) ? "" : `<span class="warn-text">asset no longer in inventory</span>`}</div>`;
 }
 
 const canVerify = () => can("maintenance", "verify");
 const canRepair = () => can("maintenance", "repair");
+const canSend = () => can("maintenance", "send"), canFix = () => can("maintenance", "fix");   // v7.3: the two halves of it
 const seeAllRequests = () => can("maintenance", "viewAll") || canVerify();
 const seeWork = () => can("maintenance", "viewWork") || canRepair();
 
@@ -59,12 +60,13 @@ function renderMaintenance() {
                     `<div class="who">${esc(t.verifiedBy)}<span>${fmtDateTime(t.verifiedAt)}</span></div>`,
                     `<div class="desc">${esc(t.verifyNotes)}</div>`,
                     a ? `<span class="pill ${condClass(a.condition)}">${esc(a.condition)}</span><div class="muted small">${esc([dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › "))}</div>` : "—",
-                    canRepair() ? `<button type="button" class="btn btn-primary btn-sm" data-act="send" data-id="${esc(t.id)}">Send to Repair</button>
-                           <button type="button" class="btn btn-sm" data-act="resolve" data-id="${esc(t.id)}" title="Fixed without a vendor">Fixed in-house</button>`
+                    canSend() || canFix() ? `${canSend() ? `<button type="button" class="btn btn-primary btn-sm" data-act="send" data-id="${esc(t.id)}">Send to Repair</button>` : ""}
+                           ${canFix() ? `<button type="button" class="btn btn-sm" data-act="resolve" data-id="${esc(t.id)}" title="Fixed without a vendor">Fixed in-house</button>` : ""}`
                         : `<span class="muted small">With the repair team</span>`
                 ];
             };
         }
+        if (!list.length) return `<div class="none-fold stage-${stage}"><h3>${title}</h3><span class="muted small">${stage === "request" ? "No open fault reports" : "Nothing here"}</span></div>`;
         const body = list.length
             ? list.map(t => `<tr data-ticket="${esc(t.id)}">${row(t).map(c => `<td>${c}</td>`).join("")}</tr>`).join("")
             : `<tr><td colspan="${head.length}" class="empty-cell">${stage === "request" ? "No open fault reports" : "Nothing here"}</td></tr>`;
@@ -125,8 +127,8 @@ function renderRepairRows() {
             <td><b>${esc(t.vendor)}</b>${t.sendNotes ? `<div class="muted small">${esc(t.sendNotes)}</div>` : ""}</td>
             <td><div class="who">${fmtDate(t.dateSent)}<span>by ${esc(t.sentBy)}</span>${t.expectedReturn ? `<span>ETA ${fmtDate(t.expectedReturn)}</span>` : ""}</div></td>
             <td><span class="days ${over ? "over" : ""}">${days}d</span></td>
-            <td>${canRepair() ? `<button type="button" class="btn btn-ok btn-sm" data-act="resolve" data-id="${esc(t.id)}">Mark Repaired</button>
-                <button type="button" class="btn btn-sm" data-act="editrepair" data-id="${esc(t.id)}" title="Change the vendor, dates or notes">Edit</button>` : `<span class="muted small">At vendor</span>`}</td>
+            <td>${canSend() || canFix() ? `${canFix() ? `<button type="button" class="btn btn-ok btn-sm" data-act="resolve" data-id="${esc(t.id)}">Mark Repaired</button>` : ""}
+                ${canSend() ? `<button type="button" class="btn btn-sm" data-act="editrepair" data-id="${esc(t.id)}" title="Change the vendor, dates or notes">Edit</button>` : ""}` : `<span class="muted small">At vendor</span>`}</td>
         </tr>`;
     }).join("") : `<tr><td colspan="6" class="empty-cell">${all.length ? "No repair jobs match these filters" : "Nothing at a vendor right now"}</td></tr>`;
 }
@@ -143,7 +145,8 @@ $("view-maintenance").addEventListener("click", e => {
     if (!t) return;
     const act = b.dataset.act;
     if ((act === "verify" || act === "reject") && !canVerify()) return;
-    if ((act === "send" || act === "resolve" || act === "editrepair") && !canRepair()) return;
+    if ((act === "send" || act === "editrepair") && !canSend()) return;
+    if (act === "resolve" && !canFix()) return;
     ({ verify: openVerifyModal, reject: rejectTicket, send: openSendRepairModal, resolve: openResolveModal, editrepair: openEditRepairModal })[act](t);
 });
 
@@ -160,7 +163,7 @@ function openLogMaintenance(preselectId, opts) {
     let stoppedSig = "";
     const saveKey = "fault-report:" + Date.now();      // B6: a report over many assets that stopped part-way is finished by pressing Submit again
     Combo.register("maintAsset", () => inventory.map(a => ({
-        value: assetLabel(a), data: a, disabled: (openFor.has(a.id) && !isGeneral(a)) || selected.has(a.id) || (isGeneral(a) && usableUnits(a) < 1),
+        value: assetLabel(a), data: a, disabled: (openFor.has(a.id) && !isGeneral(a)) || selected.has(a.id) || (isGeneral(a) && usableUnits(a) < 1 && !(mgr && looseUnits(a))),
         sub: [`${dv(a.brand)} ${dv(a.model)}`, isGeneral(a) && `${usableUnits(a)} of ${units(a)} available`, canViewCol("assetNo") && a.assetNo, canViewCol("serialNo") && a.serialNo && `S/N ${a.serialNo}`,
             openFor.has(a.id) ? stageLabel(openFor.get(a.id).stage) : selected.has(a.id) ? "selected" : ""].filter(Boolean).join(" · "),
         search: [a.assetNo, a.serialNo, a.code, a.brand, a.model].filter((v, i) => i > 2 || canViewCol(["assetNo", "serialNo", "code"][i])).join(" ")
@@ -186,8 +189,9 @@ function openLogMaintenance(preselectId, opts) {
                 <div class="field"><label for="lm-date">Date</label><input type="date" id="lm-date" value="${today()}" max="${today()}"></div>
             </div>
             <p class="muted small" style="margin:-.4rem 0 0">Assets can only have one status. ${mgr ? "" : "Status and location are applied once an Admin / Co-Admin verifies the report."}</p>
+            ${faultTagsHtml()}
             <div class="field"><label for="lm-desc">Fault description / log entry *</label>
-                <textarea id="lm-desc" rows="3" placeholder="Describe the fault or the work done…"></textarea></div>
+                <textarea id="lm-desc" rows="3" placeholder="Anything more to say about it…"></textarea></div>
             <div class="form-grid">${placeFields("lm", "", "", { space: "New item space (optional)", location: "New item location (optional)", ph: "Leave blank to keep current" })}</div>
             ${mgr ? `<div class="field box"><label>Workflow</label>
                 <label class="radio-row"><input type="radio" name="lm-mode" value="request" ${opts.fromFaulty ? "" : "checked"}> Submit as a fault request (goes to <b>Requests</b>)</label>
@@ -200,7 +204,7 @@ function openLogMaintenance(preselectId, opts) {
 
     showModal({
         title: "Log Maintenance", size: "lg", body, onClose: opts.onClose, onMount(root) {
-            const search = root.querySelector("#lm-search");
+            const search = root.querySelector("#lm-search"), tags = bindFaultTags(root);
             const err = m => { const p = root.querySelector("#lm-error"); p.textContent = m || ""; p.classList.toggle("hidden", !m); };
             const renderSelected = () => {
                 root.querySelector("#lm-count").textContent = selected.size;
@@ -213,13 +217,14 @@ function openLogMaintenance(preselectId, opts) {
                                 ? `<label class="fault-units">Faulty units <input type="number" min="1" max="${usableUnits(a)}" value="${faultQtys.get(a.id) || 1}" data-fq="${esc(a.id)}"> <span class="muted small">of ${usableUnits(a)} available</span></label>`
                                 : `<span class="pill ${condClass(a.condition)}">${esc(a.condition)}</span>`}
                             <button type="button" class="icon-btn" data-remove="${esc(a.id)}" title="Remove" aria-label="Remove">✕</button></div>
+                        ${mgr && looseUnits(a) ? `<p class="muted small" style="margin:.2rem 0">${plural(looseUnits(a), "piece")} kept as not usable. To put them back into stock: status <b>Available</b>, enter how many, and choose <b>Log only</b>.</p>` : ""}
                         <div class="sel-grid">${fields.map(([k, l]) => `<div><span>${l}</span>${esc(dv(a[k]) || "—")}</div>`).join("")}</div>
                     </div>`).join("") : `<div class="muted small sel-empty">No assets selected yet - search above.</div>`;
             };
             const add = a => {
                 if (!a) return;
                 if (openFor.has(a.id) && !isGeneral(a)) return err(`${assetLabel(a)} already has an open ticket (${stageLabel(openFor.get(a.id).stage)}).`);
-                if (isGeneral(a) && usableUnits(a) < 1) return err(`${assetLabel(a)} has no available units left to report.`);
+                if (isGeneral(a) && usableUnits(a) < 1 && !(mgr && looseUnits(a))) return err(`${assetLabel(a)} has no available units left to report.`);
                 err("");
                 selected.set(a.id, a);
                 search.value = "";
@@ -239,11 +244,11 @@ function openLogMaintenance(preselectId, opts) {
                 if (e.target.value === "Fault" && !c.value) c.value = "Faulty";
                 if (["General", "Update", "Preventative maintenance"].includes(e.target.value) && c.value === "Faulty") c.value = "";
             });
-            root.querySelector("#lm-form").addEventListener("submit", async e => {
+            onSubmit(root.querySelector("#lm-form"), async e => {
                 e.preventDefault();
-                const desc = root.querySelector("#lm-desc").value.trim();
+                const desc = tags.text(root.querySelector("#lm-desc").value);
                 if (!selected.size) return err("Select at least one asset.");
-                if (!desc) return err("Describe the fault or the work done.");
+                if (!desc) return err(tags.isFault() ? "Press at least one fault button, or write a note." : "Describe the work done.");
                 const mode = mgr ? root.querySelector('input[name="lm-mode"]:checked').value : "request";
                 const v = {
                     logType: root.querySelector("#lm-type").value,
@@ -265,10 +270,10 @@ function openLogMaintenance(preselectId, opts) {
                 btn.disabled = true;
                 try {
                     const ops = [];
-                    selected.forEach(a => ops.push(...newTicketOps(a, isGeneral(a) && mode !== "log" ? { ...v, faultQty: faultQtys.get(a.id) || 1 } : v, mode)));
+                    selected.forEach(a => ops.push(...newTicketOps(a, isGeneral(a) ? { ...v, [mode === "log" ? "backQty" : "faultQty"]: faultQtys.get(a.id) || 1 } : v, mode)));
                     await commitOps(ops, { resume: saveKey });
                     closeDynModal();
-                    toast(mode === "request" ? `Fault report submitted for ${selected.size} asset(s)` : mode === "confirm" ? `${selected.size} asset(s) filed as Confirmed Faulty` : "Maintenance logged");
+                    toast(mode === "request" ? `${isRoutine(v) ? "Report" : "Fault report"} submitted for ${plural(selected.size, "asset")}` : mode === "confirm" ? `${plural(selected.size, "asset")} filed as Confirmed Faulty` : "Maintenance logged");
                     if (currentView !== "maintenance" && mode !== "log" && tabOn("maintenance")) switchView("maintenance");
                 } catch (er) { console.error(er); if (er && er.partial) stoppedSig = sig; err(friendlyError(er)); btn.disabled = false; }
             });
@@ -278,6 +283,24 @@ function openLogMaintenance(preselectId, opts) {
     });
 }
 
+// v7.3.2: a step on a ticket goes through only while the ticket is still at the step this screen shows.
+const ticketMust = t => ({ must: { stage: t.stage }, mustSay: "This ticket" });
+// Pieces of a general asset: always "so many more / fewer than there are now", worked out inside the save, so two people closing two
+// repairs at once don't undo each other. more = { faultyQty: +2, faultPendingQty: -1, qty: -1 }.
+const pieces = more => (cur, data) => {
+    const d = { ...data };
+    ["faultyQty", "faultPendingQty", "qty"].forEach(k => { delete d[k]; if (more[k]) d[k] = Math.max(0, rawN(cur[k]) + more[k]); });
+    const qty = d.qty === undefined ? units(cur) : d.qty, bad = d.faultyQty === undefined ? rawN(cur.faultyQty) : d.faultyQty;
+    const left = usableUnits(cur);
+    if (more.faultyQty > 0 && more.faultyQty > left) throw new Error(`${assetLabel(cur)}: only ${left} usable ${left === 1 ? "piece is" : "pieces are"} left, someone reported more a moment ago. Nothing was saved.`);
+    if (bad > qty) d.faultyQty = qty;
+    return Object.keys(d).length ? d : null;
+};
+// Routine work (not a fault): the asset's condition and counts are left alone, unless the person says it is faulty.
+const isRoutine = v => !!v.logType && v.logType !== "Fault" && v.requestedCondition !== "Faulty";
+const routineTicket = t => isRoutine(t) && !t.faultQty;
+// Pieces of a general asset counted as not usable with no open ticket behind them (a repair closed as Faulty, On Repair or Missing).
+const looseUnits = a => !isGeneral(a) ? 0 : Math.max(0, faultyUnits(a) - tickets.filter(t => t.assetId === a.id && t.stage !== "closed" && t.stage !== "rejected").reduce((n, t) => n + rawN(t.faultQty), 0));
 function newTicketOps(a, v, mode) {
     const id = store.newId("maintenance");
     const stage = mode === "request" ? "request" : mode === "confirm" ? "confirmed" : "closed";
@@ -291,12 +314,14 @@ function newTicketOps(a, v, mode) {
     };
     const ops = [{ op: "set", col: "maintenance", id, data: ticket }];
     let changes = [];
-    if (isGeneral(a) && mode !== "log") {
+    if (mode === "request" && isRoutine(v)) {
+        delete ticket.faultQty;            // nothing is faulty: the asset stays as it is until someone verifies the report
+    } else if (isGeneral(a) && mode !== "log") {
         // v5.13: a general asset keeps its condition; only the faulty units are counted (the rest stay available).
         const n = v.faultQty;
         const patch = { faultyQty: faultyUnits(a) + n };
         if (mode === "request") patch.faultPendingQty = pendingUnits(a) + n;
-        const m = wfAssetOps(a, patch, "maintenance", id, stage);
+        const m = wfAssetOps(a, patch, "maintenance", id, stage, pieces({ faultyQty: n, ...(mode === "request" ? { faultPendingQty: n } : {}) }));
         ops.push(...m.ops);
         if (mode === "confirm") Object.assign(ticket, { verifiedBy: myEmail(), verifiedAt: now, verifyNotes: "Confirmed on submission", confirmedCondition: "Faulty" });
         if (mode === "confirm") ticket.history.push(histEntry(stage));
@@ -305,7 +330,9 @@ function newTicketOps(a, v, mode) {
         const patch = { faultStatus: "pending" };
         if (a.condition !== "Faulty") { patch.condition = "Faulty"; patch.condBefore = a.condition || "Available"; }
         if (!a.faultStatus) {
-            const m = wfAssetOps(a, patch, "maintenance", id, "request");
+            // the condition to go back to is the one stored when the save lands; an asset someone reported a moment ago is left alone
+            const m = wfAssetOps(a, patch, "maintenance", id, "request", cur => cur.faultStatus ? null
+                : { faultStatus: "pending", ...(cur.condition !== "Faulty" ? { condition: "Faulty", condBefore: cur.condition || "Available" } : {}) });
             changes = m.changes;
             ops.push(...m.ops);
         }
@@ -316,7 +343,11 @@ function newTicketOps(a, v, mode) {
         else if (rc) patch.condition = rc;
         if (v.newSpace) patch.itemSpace = v.newSpace;
         if (v.newLocation) patch.itemLocation = v.newLocation;
-        const m = wfAssetOps(a, patch, "maintenance", id, stage);
+        // "Log only" with status Available on a general asset: pieces that were kept as not usable go back into stock
+        const back = mode === "log" && rc === "Available" ? Math.min(v.backQty || 0, looseUnits(a)) : 0;
+        if (!back) delete ticket.backQty;
+        if (back) { delete patch.condition; patch.faultyQty = faultyUnits(a) - back; ticket.backQty = back; }
+        const m = wfAssetOps(a, patch, "maintenance", id, stage, back ? pieces({ faultyQty: -back }) : undefined);
         changes = m.changes;
         ops.push(...m.ops);
         if (mode === "confirm") Object.assign(ticket, { verifiedBy: myEmail(), verifiedAt: now, verifyNotes: "Confirmed on submission", confirmedCondition: patch.condition });
@@ -324,7 +355,7 @@ function newTicketOps(a, v, mode) {
         ticket.history.push(histEntry(stage));
     }
     const action = mode === "request" ? "Maintenance request" : mode === "confirm" ? "Maintenance confirmed" : `Maintenance log: ${v.logType}`;
-    const unitNote = v.faultQty ? `${v.faultQty} unit${v.faultQty === 1 ? "" : "s"} · ` : "";
+    const unitNote = ticket.backQty ? `${plural(ticket.backQty, "piece")} back in stock · ` : ticket.faultQty ? `${v.faultQty} unit${v.faultQty === 1 ? "" : "s"} · ` : "";
     ops.push(makeLog(action, a, changes, unitNote + v.faultDescription, { ticketId: id }));
     return ops;
 }
@@ -342,18 +373,18 @@ function openVerifyModal(t) {
             </div>
             <div class="form-grid">
                 ${a && isGeneral(a) && t.faultQty
-                    ? `<div class="field"><label for="vf-qty">Units confirmed faulty <span class="hint">reported: ${t.faultQty}</span></label><input type="number" id="vf-qty" min="1" max="${t.faultQty}" value="${t.faultQty}"></div>`
-                    : `<div class="field"><label for="vf-cond">Confirmed condition</label><select id="vf-cond">${condOptions(t.requestedCondition || "Faulty")}</select></div>`}
+                    ? `<div class="field"><label for="vf-qty">Units confirmed faulty <span class="hint">reported: ${num0(t.faultQty)}</span></label><input type="number" id="vf-qty" min="1" max="${num0(t.faultQty)}" value="${num0(t.faultQty)}"></div>`
+                    : `<div class="field"><label for="vf-cond">Confirmed condition</label><select id="vf-cond">${routineTicket(t) ? condOptions(t.requestedCondition || "", "No change (routine work)") : condOptions(t.requestedCondition || "Faulty")}</select></div>`}
                 <div class="field"><label>Current condition · location</label><input type="text" readonly value="${esc(a ? `${a.condition} · ${[dv(a.itemSpace), dv(a.itemLocation)].filter(Boolean).join(" › ")}` : "—")}"></div>
                 ${placeFields("vf", t.newSpace || (a ? dv(a.itemSpace) : ""), t.newLocation || (a ? dv(a.itemLocation) : ""), { space: "Move to item space", location: "Move to item location" })}
                 <div class="field span2"><label for="vf-notes">Verification notes *</label>
                     <textarea id="vf-notes" rows="3" placeholder="What did you check? What's the confirmed fault?"></textarea></div>
             </div>
             <p id="vf-error" class="error-msg hidden"></p>
-            <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="submit" class="btn btn-ok">Confirm faulty</button></div>
+            <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="submit" class="btn btn-ok">${routineTicket(t) ? "Confirm" : "Confirm faulty"}</button></div>
         </form>`,
         onMount(root) {
-            root.querySelector("#vf-form").addEventListener("submit", async e => {
+            onSubmit(root.querySelector("#vf-form"), async e => {
                 e.preventDefault();
                 const notes = root.querySelector("#vf-notes").value.trim();
                 const errEl = root.querySelector("#vf-error");
@@ -362,7 +393,7 @@ function openVerifyModal(t) {
                 let cond = "Faulty", confirmedQty = 0;
                 if (unit) {
                     confirmedQty = parseInt(root.querySelector("#vf-qty").value, 10) || 0;
-                    if (confirmedQty < 1 || confirmedQty > t.faultQty) { errEl.textContent = `Confirm 1 to ${t.faultQty} units (use Reject if none are faulty).`; errEl.classList.remove("hidden"); return; }
+                    if (confirmedQty < 1 || confirmedQty > t.faultQty) { errEl.textContent = `Confirm 1 to ${num0(t.faultQty)} units (use Reject if none are faulty).`; errEl.classList.remove("hidden"); return; }
                 } else cond = root.querySelector("#vf-cond").value;
                 const patch = unit
                     // units that were reported but not confirmed go back to available
@@ -370,18 +401,21 @@ function openVerifyModal(t) {
                         faultyQty: Math.max(0, faultyUnits(a) - (t.faultQty - confirmedQty)), faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty) }
                     : { condition: cond, itemSpace: root.querySelector("#vf-space").value.trim(), itemLocation: root.querySelector("#vf-loc").value.trim(),
                         faultStatus: cond === "Available" ? "" : "confirmed", condBefore: "" };
-                const m = wfAssetOps(a, patch, "maintenance", t.id, "confirmed");
+                const routine = routineTicket(t), done = routine && !["Faulty", "On Repair", "Missing"].includes(cond);
+                if (routine && !cond) { delete patch.condition; delete patch.faultStatus; delete patch.condBefore; }
+                const m = wfAssetOps(a, patch, "maintenance", t.id, done ? "closed" : "confirmed", unit ? pieces({ faultyQty: confirmedQty - t.faultQty, faultPendingQty: -t.faultQty }) : undefined);
                 try {
                     await commitOps([
-                        { op: "update", col: "maintenance", id: t.id, data: {
-                            stage: "confirmed", verifiedBy: myEmail(), verifiedAt: nowIso(), verifyNotes: notes,
+                        { op: "update", col: "maintenance", id: t.id, ...ticketMust(t), data: {
+                            stage: done ? "closed" : "confirmed", verifiedBy: myEmail(), verifiedAt: nowIso(), verifyNotes: notes,
+                            ...(done ? { resolvedBy: myEmail(), resolvedAt: nowIso(), resolution: "Logged (no repair needed)", finalCondition: cond || (a ? a.condition : "") } : {}),
                             confirmedCondition: cond, ...(unit ? { faultQty: confirmedQty, reportedQty: t.faultQty } : {}),
-                            history: [...(t.history || []), histEntry("confirmed", notes)] } },
+                            history: [...(t.history || []), histEntry(done ? "closed" : "confirmed", notes)] } },
                         ...m.ops,
                         makeLog("Maintenance verified", a || { label: t.assetLabel }, m.changes, notes, { ticketId: t.id })
                     ]);
                     closeDynModal();
-                    toast(`${t.assetLabel} moved to Confirmed Faulty`);
+                    toast(done ? `${t.assetLabel}: work logged, nothing to repair` : `${t.assetLabel} moved to Confirmed Faulty`);
                 } catch (er) { errEl.textContent = friendlyError(er); errEl.classList.remove("hidden"); }
             });
         }
@@ -397,13 +431,15 @@ async function rejectTicket(t) {
     const others = tickets.some(x => x.id !== t.id && x.assetId === t.assetId && x.stage === "request");
     const back = a && isGeneral(a) && t.faultQty
         // general asset: the reported units simply stop counting as faulty
-        ? wfAssetOps(a, { faultyQty: Math.max(0, faultyUnits(a) - t.faultQty), faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty) }, "maintenance", t.id, "rejected")
+        ? wfAssetOps(a, { faultyQty: Math.max(0, faultyUnits(a) - t.faultQty), faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty) }, "maintenance", t.id, "rejected", pieces({ faultyQty: -t.faultQty, faultPendingQty: -t.faultQty }))
         : a && !others && a.faultStatus === "pending"
-        ? wfAssetOps(a, { condition: a.condition === "Faulty" && a.condBefore ? a.condBefore : a.condition, faultStatus: "", condBefore: "" }, "maintenance", t.id, "rejected")
+        ? wfAssetOps(a, { condition: a.condition === "Faulty" && a.condBefore ? a.condBefore : a.condition, faultStatus: "", condBefore: "" }, "maintenance", t.id, "rejected",
+            // the condition from before the report, as stored now (a loan received meanwhile may have changed it)
+            cur => cur.faultStatus !== "pending" ? null : { faultStatus: "", condBefore: "", ...(cur.condition === "Faulty" && cur.condBefore ? { condition: cur.condBefore } : {}) })
         : { ops: [], changes: [] };
     try {
         await commitOps([
-            { op: "update", col: "maintenance", id: t.id, data: {
+            { op: "update", col: "maintenance", id: t.id, ...ticketMust(t), data: {
                 stage: "rejected", rejectReason: reason, rejectedBy: myEmail(), rejectedAt: nowIso(),
                 history: [...(t.history || []), histEntry("rejected", reason)] } },
             ...back.ops,
@@ -431,7 +467,7 @@ function openSendRepairModal(t) {
             <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="submit" class="btn btn-primary">Send to Repair</button></div>
         </form>`,
         onMount(root) {
-            root.querySelector("#sr-form").addEventListener("submit", async e => {
+            onSubmit(root.querySelector("#sr-form"), async e => {
                 e.preventDefault();
                 const vendor = root.querySelector("#sr-vendor").value.trim();
                 const date = root.querySelector("#sr-date").value;
@@ -442,7 +478,7 @@ function openSendRepairModal(t) {
                     : wfAssetOps(a, { condition: "On Repair", faultStatus: "", condBefore: "" }, "maintenance", t.id, "repairing");
                 try {
                     await commitOps([
-                        { op: "update", col: "maintenance", id: t.id, data: {
+                        { op: "update", col: "maintenance", id: t.id, ...ticketMust(t), data: {
                             stage: "repairing", vendor, dateSent: date, expectedReturn: root.querySelector("#sr-eta").value, sendNotes: notes,
                             sentBy: myEmail(), sentAt: nowIso(), history: [...(t.history || []), histEntry("repairing", `Vendor: ${vendor}`)] } },
                         ...m.ops,
@@ -473,7 +509,7 @@ function openEditRepairModal(t) {
             <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="submit" class="btn btn-primary">Save changes</button></div>
         </form>`,
         onMount(root) {
-            root.querySelector("#er-form").addEventListener("submit", async e => {
+            onSubmit(root.querySelector("#er-form"), async e => {
                 e.preventDefault();
                 const errEl = root.querySelector("#er-error");
                 const next = { vendor: root.querySelector("#er-vendor").value.trim(), dateSent: root.querySelector("#er-date").value,
@@ -485,7 +521,7 @@ function openEditRepairModal(t) {
                 const summary = changes.map(c => `${c.field}: ${c.from || "-"} → ${c.to || "-"}`).join(" · ");
                 try {
                     await commitOps([
-                        { op: "update", col: "maintenance", id: t.id, data: { ...next, history: [...(t.history || []), histEntry("repairing", `Repair details edited - ${summary}`)] } },
+                        { op: "update", col: "maintenance", id: t.id, ...ticketMust(t), data: { ...next, history: [...(t.history || []), histEntry("repairing", `Repair details edited - ${summary}`)] } },
                         makeLog("Repair details edited", a || { label: t.assetLabel }, [], summary, { ticketId: t.id })
                     ]);
                     closeDynModal();
@@ -509,8 +545,8 @@ function openResolveModal(t) {
             </div>
             <p class="muted small">Check every field before the asset goes back into the catalogue.</p>
             <div class="form-grid cols-3">
-                <div class="field"><label for="rs-cond">${a && isGeneral(a) && t.faultQty ? `Condition of the ${t.faultQty} unit${t.faultQty === 1 ? "" : "s"} *` : "Condition / status *"}</label><select id="rs-cond">${condOptions("Available")}</select>
-                    ${a && isGeneral(a) && t.faultQty ? `<span class="muted small">Available puts them back in stock; a retired condition removes them from the quantity.</span>` : ""}</div>
+                <div class="field"><label for="rs-cond">${a && isGeneral(a) && t.faultQty ? `Condition of the ${num0(t.faultQty)} unit${t.faultQty === 1 ? "" : "s"} *` : "Condition / status *"}</label><select id="rs-cond">${condOptions("Available", "", ["On Loan"])}</select>
+                    ${a && isGeneral(a) && t.faultQty ? `<span class="muted small">Available puts them back in stock. Faulty, On Repair or Missing keeps them counted as not usable. A retired condition takes them off the quantity.</span>` : ""}</div>
                 ${placeFields("rs", a ? dv(a.itemSpace) : "", a ? dv(a.itemLocation) : "")}
                 <div class="field"><label for="rs-serial">Serial no <span class="hint">change if replaced</span></label><input type="text" id="rs-serial" class="mono" value="${esc(a ? dv(a.serialNo) : "")}"></div>
                 <div class="field"><label for="rs-date">Date returned</label><input type="date" id="rs-date" value="${today()}"></div>
@@ -523,7 +559,7 @@ function openResolveModal(t) {
             <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="submit" class="btn btn-ok">Return to inventory</button></div>
         </form>`,
         onMount(root) {
-            root.querySelector("#rs-form").addEventListener("submit", async e => {
+            onSubmit(root.querySelector("#rs-form"), async e => {
                 e.preventDefault();
                 const notes = root.querySelector("#rs-notes").value.trim();
                 const errEl = root.querySelector("#rs-error");
@@ -537,18 +573,19 @@ function openResolveModal(t) {
                 let m;
                 if (unit) {
                     // the repaired units go back to available; units that are written off leave the quantity
-                    const gone = RETIRED.includes(cond) ? t.faultQty : 0;
+                    // Faulty, On Repair or Missing: they are still not usable, so they stay counted as that (B30)
+                    const gone = RETIRED.includes(cond) ? t.faultQty : 0, still = ["Faulty", "On Repair", "Missing"].includes(cond), was = t.stage === "request" ? -t.faultQty : 0;
                     m = wfAssetOps(a, { itemSpace: patch.itemSpace, itemLocation: patch.itemLocation, remarks: patch.remarks, serialNo: patch.serialNo,
                         // v6.8 (H7): confirming already took these units off "awaiting confirmation" (only a report closed unconfirmed still counts there)
-                        faultyQty: Math.max(0, faultyUnits(a) - t.faultQty), ...(t.stage === "request" ? { faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty) } : {}),
+                        ...(still ? {} : { faultyQty: Math.max(0, faultyUnits(a) - t.faultQty) }), ...(t.stage === "request" ? { faultPendingQty: Math.max(0, pendingUnits(a) - t.faultQty) } : {}),
                         ...(gone ? { qty: Math.max(0, units(a) - gone) } : {}) },
-                        "maintenance", t.id, "closed");
+                        "maintenance", t.id, "closed", pieces({ faultyQty: still ? 0 : -t.faultQty, faultPendingQty: was, qty: -gone }));
                 } else m = wfAssetOps(a, patch, "maintenance", t.id, "closed");
                 const cost = root.querySelector("#rs-cost").value.trim();
                 const summary = [notes || (fromVendor ? "Repaired" : "Fixed in-house"), cost && `cost ${cost}`, fromVendor && `Vendor: ${t.vendor}`].filter(Boolean).join(" · ");
                 try {
                     await commitOps([
-                        { op: "update", col: "maintenance", id: t.id, data: {
+                        { op: "update", col: "maintenance", id: t.id, ...ticketMust(t), data: {
                             stage: "closed", resolution: notes, finalCondition: cond, dateReturned: root.querySelector("#rs-date").value,
                             cost, resolvedBy: myEmail(), resolvedAt: nowIso(), history: [...(t.history || []), histEntry("closed", notes)] } },
                         ...m.ops,
