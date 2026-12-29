@@ -69,7 +69,7 @@ async function readTx(db, ns, ops, step) {
             if (!seen.has(key)) {
                 const s = await t.get(db.collection(col).doc(id));
                 ReadStats.add(col, 1); if (ReadStats.rule) ReadStats.rule();
-                seen.set(key, s.exists ? { id: s.id, ...s.data() } : null);
+                seen.set(key, s.exists ? { id: s.id, ...Bundles.mend(col, id, s.data()) } : null);
             }
             const d = seen.get(key);
             return d ? clone(d) : null;   // each build gets its own copy
@@ -108,7 +108,7 @@ function createFirebaseStore() {
         if (q.limit) ref = ref.limit(q.limit);
         return ref;
     };
-    const rows = snap => snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const rows = snap => snap.docs.map(d => ({ id: d.id, ...Bundles.mend(d.ref && d.ref.parent ? d.ref.parent.id : "", d.id, d.data()) }));
 
     const store = {
         mode: "cloud",
@@ -180,14 +180,14 @@ function createFirebaseStore() {
             // R9: the rules look up the caller's profile once per listener (not for their own profile)
             if (ReadStats.rule && !(col === "users" && auth.currentUser && id === auth.currentUser.uid)) ReadStats.rule();
             if (!(opts && opts.cacheFlag))
-                return db.collection(col).doc(id).onSnapshot(s => { if (!s.metadata.fromCache && !s.metadata.hasPendingWrites) ReadStats.add(col, 1); cb(s.exists ? { id: s.id, ...s.data() } : null); }, onErr);
+                return db.collection(col).doc(id).onSnapshot(s => { if (!s.metadata.fromCache && !s.metadata.hasPendingWrites) ReadStats.add(col, 1); cb(s.exists ? { id: s.id, ...Bundles.mend(col, id, s.data()) } : null); }, onErr);
             let last = null, unconfirmed = false;
             return db.collection(col).doc(id).onSnapshot({ includeMetadataChanges: true }, s => {
                 const fromCache = s.metadata.fromCache, now = s.exists ? JSON.stringify(s.data()) : "";
                 if (now === last && !(unconfirmed && !fromCache)) return;
                 last = now; unconfirmed = fromCache && !s.exists;
                 if (!fromCache && !s.metadata.hasPendingWrites) ReadStats.add(col, 1);
-                cb(s.exists ? { id: s.id, ...s.data() } : null, fromCache);
+                cb(s.exists ? { id: s.id, ...Bundles.mend(col, id, s.data()) } : null, fromCache);
             }, onErr);
         },
         // Second argument: true while the answer comes only from what this browser already holds (not yet confirmed by the server).
@@ -209,7 +209,7 @@ function createFirebaseStore() {
             if (ReadStats.rule) ReadStats.rule();
             return (await ref.count().get()).data().count;
         },
-        async getDoc(col, id) { const s = await db.collection(col).doc(id).get(); ReadStats.add(col, 1); if (ReadStats.rule) ReadStats.rule(); return s.exists ? { id: s.id, ...s.data() } : null; },
+        async getDoc(col, id) { const s = await db.collection(col).doc(id).get(); ReadStats.add(col, 1); if (ReadStats.rule) ReadStats.rule(); return s.exists ? { id: s.id, ...Bundles.mend(col, id, s.data()) } : null; },
         timeOf: ms => firebase.firestore.Timestamp.fromMillis(ms),
         newId: col => db.collection(col).doc().id,
         // ops: [{ op: "set" | "merge" | "update" | "delete", col, id, data }]
@@ -497,6 +497,8 @@ function seedDemo() {
 
     const accounts = Object.entries(users).map(([uid, u]) => ({ uid, email: u.email, password: "123", emailVerified: uid !== "u-pending2" }));
     const built = Bundles.build(Object.entries(inventory).map(([id, a]) => ({ id, ...a })), 0);
+    // v7.3.4: each list says its month ("" = an ordinary sign-out)
+    Object.values(shows).forEach(s => { s.month = s.jobId ? ((jobs[s.jobId] || {}).month || String(s.showDate || "").slice(0, 7)) : ""; });
     return { data: { settings, users, inventory, maintenance, loans, shows, audits, checkTicks, discrepancies, logs, avail, crewRoles: { all: { roles: crewRoleTicks, updatedAt: day(0), updatedBy: "demo" } }, jobs, bookings: {}, bookingMonths: {}, reminders: {},
         invBundles: built.bundles, invMeta: { changes: built.meta }, availMonths: {} }, accounts };
 }

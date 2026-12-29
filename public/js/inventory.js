@@ -860,6 +860,7 @@ const csvBlob = text => new Blob(["﻿" + text], { type: "text/csv;charset=utf-8
 const stockNotReady = () => invError ? "The stock list couldn't be loaded. Check your connection, then reload the page."
     : !invLoaded ? "Stock is still loading. Try again in a moment."
     : invShort === "part" ? "Part of the stock list couldn't be loaded, so this has to wait. It is asked for again every 30 seconds."
+    : invShort === "damaged" ? "The stock list on the server is damaged. What you see is the last good copy, so this has to wait. An Admin can repair it: Settings › Inventory bundles › Rebuild. No asset is lost."
     : invShort === "count" ? "This device's stock list is shorter than it should be, so this has to wait. Reload the page; if it stays, ask an Admin to press Rebuild bundles in Settings." : "";
 const seesAllStock = () => isAdmin() || !pList("viewCats").length;
 

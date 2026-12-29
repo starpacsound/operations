@@ -62,13 +62,13 @@ const asset = (id, cat, extra) => ({ id, category: cat, brand: "Shure", model: "
     check("expand: the recent list is capped at 300", r.meta.recent.length <= 300 && entries(r.meta).length === 1 && entries(r.meta)[0].id === "x1" && r.meta.recent[0].b === "");
 }
 
-// ---------------------------------------------------------------- chunk (rules check 5 assets per bundle for non-Admins)
+// ---------------------------------------------------------------- chunk (rules can take 4 assets per save for non-Admins)
 {
     const ops = Array.from({ length: 23 }, (_, i) => ({ op: "set", col: "inventory", id: "c" + i, data: {} })).concat([{ op: "set", col: "logs", id: "l", data: {} }]);
     B.setTrusted(() => false);
     const parts = B.chunk(ops, 400);
-    // v6.8 B6/H15: 8 assets per non-Admin save (was 10), the shared log line in the last one
-    check("chunk: a non-Admin bulk save is split into saves of 8 assets", parts.length === 3 && parts[0].length === 8 && parts[2].length === 8 && parts[2].some(o => o.col === "logs"));
+    // v6.8 B6/H15: 4 assets per non-Admin save since v7.3.4 (was 8, 10), the shared log line in the last one
+    check("chunk: a non-Admin bulk save is split into saves of 4 assets", parts.length === 6 && parts[0].length === 4 && parts[5].length === 4 && parts[5].some(o => o.col === "logs"));
     B.setTrusted(() => true);
     check("chunk: an Admin save stays in one piece", B.chunk(ops, 400).length === 1);
 }

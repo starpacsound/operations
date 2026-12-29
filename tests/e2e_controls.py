@@ -202,7 +202,7 @@ def two_at_once(browser):
     check("...then goes through", page.evaluate("store.getDoc('shows', 'OWN')")["status"] == "in")
     # Hide cut off half-way
     page.evaluate("""async () => { await store.commitPlain([{ op: 'merge', col: 'settings', id: 'app', data: { publishedMonths: ['2027-05'] } }, { op: 'set', col: 'jobs', id: 'HL', data: { kind: 'show', date: '2027-05-05', month: '2027-05', title: 'H', start: '10:00', end: '11:00', venue: 'LT1', manpower: [], crew: [{ uid: 'u-member', name: 'Marcus', role: 'ST', st: 'C' }], crewUids: ['u-member'] } },
-        { op: 'set', col: 'shows', id: 'job_HL', data: { jobId: 'HL', title: 'H', showDate: '2027-05-05', status: 'out', items: [], crewUids: ['u-member'], createdByUid: 'u-admin', createdBy: 'admin@showbase.com', createdAt: nowIso() } }]);
+        { op: 'set', col: 'shows', id: 'job_HL', data: { jobId: 'HL', month: '2027-05', title: 'H', showDate: '2027-05-05', status: 'out', items: [], crewUids: ['u-member'], createdByUid: 'u-admin', createdBy: 'admin@showbase.com', createdAt: nowIso() } }]);
         window.__c = store.commit; store.commit = (ops, o) => ops.some(x => x.op === 'read' && x.reads.some(r => r[0] === 'shows')) ? Promise.reject(Object.assign(new Error('cut off'), { code: 'unavailable' })) : window.__c(ops, o); }"""); page.wait_for_timeout(200)
     page.evaluate("setMonthPublishedNow('2027-05', false)"); page.wait_for_timeout(300)
     half = page.evaluate("[ListCrew.waiting().join(), localStorage.getItem('sb_listcrew')]")

@@ -93,14 +93,14 @@ const inStep = st => {
         let parts = B.chunk(fault(12, "f"), 400);
         check("B6 chunk: a Member's 12-asset fault report goes in parts that each carry their own assets' tickets", parts.length >= 2 && selfContained(parts));
         check("B6 chunk: ...and each asset's log line goes with it", parts.every(p => p.filter(o => o.col === "logs").every(o => assetsOf(p).has(o.data.assetId))));
-        check("B6 chunk: ...in parts of 8 + 4", parts.length === 2 && assetsOf(parts[0]).size === 8 && assetsOf(parts[1]).size === 4);
+        check("B6 chunk: ...in parts of 4 + 4 + 4", parts.map(p => assetsOf(p).size).join() === "4,4,4");
         const approve = [{ op: "update", col: "loans", id: "L", data: { status: "approved" } }, ...Array.from({ length: 12 }, (_, i) => [inv("u" + i, { condition: "On Loan", wfCol: "loans", wfRef: "L", wfStep: "approved:1" }), lg("u" + i, "a" + i)]).flat()];
         parts = B.chunk(approve, 400);
-        check("B6 chunk: a loan approval sends the loan's own change last, after all its units", parts.length === 2 && !parts[0].some(o => o.col === "loans") && parts[1].some(o => o.col === "loans")
+        check("B6 chunk: a loan approval sends the loan's own change last, after all its units", parts.length === 3 && !parts[0].some(o => o.col === "loans") && !parts[1].some(o => o.col === "loans") && parts[2].some(o => o.col === "loans")
             && parts.every(p => p.filter(o => o.col === "logs").every(o => assetsOf(p).has(o.data.assetId))));
         const lend = [{ op: "set", col: "loans", id: "N", data: { status: "collected" } }, ...Array.from({ length: 12 }, (_, i) => inv("n" + i, { condition: "On Loan", wfCol: "loans", wfRef: "N", wfStep: "lent:1" }))];
         parts = B.chunk(lend, 400);
-        check("B6 chunk: a NEW record several assets point at goes in the first part", parts.length === 2 && parts[0].some(o => o.col === "loans") && !parts[1].some(o => o.col === "loans"));
+        check("B6 chunk: a NEW record several assets point at goes in the first part", parts.length === 3 && parts[0].some(o => o.col === "loans") && !parts[1].some(o => o.col === "loans") && !parts[2].some(o => o.col === "loans"));
         check("B6 chunk: nothing is lost or doubled by the split", parts.flat().length === lend.length && new Set(parts.flat()).size === lend.length);
         // Software and IPs are asset fields: they travel inside the asset's own op, never split off.
         const sw = Array.from({ length: 20 }, (_, i) => inv("s" + i, { software: "V2.14.1 What for", softwareAt: "t", ips: "10.0.0." + i, ipsAt: "t" }));
@@ -119,7 +119,7 @@ const inStep = st => {
         let t0 = Date.now(); const pa = B.chunk(big, 400); const ta = Date.now() - t0;
         B.setTrusted(() => false);
         t0 = Date.now(); const pm = B.chunk(big, 400); const tm = Date.now() - t0;
-        check("B6 chunk: 20,000 assets are split in well under a second, Admin or not, nothing lost", ta < 1000 && tm < 1000 && pa.length === 50 && pm.length === 2500
+        check("B6 chunk: 20,000 assets are split in well under a second, Admin or not, nothing lost", ta < 1000 && tm < 1000 && pa.length === 50 && pm.length === 5000
             && pm.flat().length === big.length && pm[pm.length - 1].some(o => o.col === "logs"));
     }
     {
@@ -128,11 +128,15 @@ const inStep = st => {
             inv("h" + i, { condition: "Faulty", wfCol: "maintenance", wfRef: "ht" + i }), { op: "set", col: "logs", id: "hl" + i, data: { assetId: "h" + i } }]).flat();
         const moves = Array.from({ length: 30 }, (_, i) => inv("m" + i, { category: "Other", wfCol: "loans", wfRef: "L" + i }));
         const plain = Array.from({ length: 30 }, (_, i) => inv("q" + i, { remarks: "x" }));
-        const lookups = p => { const a = p.filter(o => o.col === "inventory"); return 1 + new Set(a.filter(o => o.data.wfRef).map(o => o.data.wfCol + "/" + o.data.wfRef)).size + a.length + a.filter(o => "category" in o.data).length; };
+        const lookups = p => { const a = p.filter(o => o.col === "inventory"); return 1 + new Set(a.filter(o => o.data.wfRef).map(o => o.data.wfCol + "/" + o.data.wfRef)).size + 2 * (a.length + a.filter(o => "category" in o.data).length); };
         const parts = [...B.chunk(report, 400), ...B.chunk(moves, 400), ...B.chunk(plain, 400)];
         const most = Math.max(...parts.map(p => p.filter(o => o.col === "inventory").length));
-        check("H15: a non-Admin part holds at most 8 assets (profile + 8 = 9 look-ups per bundle write, one under the limit of 10)", most === 8);
-        check("H15: ...and at most 18 look-ups per transaction (two under the limit of 20)", parts.every(p => lookups(p) <= 18) && Math.max(...parts.map(lookups)) >= 17);
+        check("H15: a non-Admin part holds at most 4 assets, fewer when some change category", most === 4 && parts.every(p => { const a = p.filter(o => o.col === "inventory"); return a.length + a.filter(o => "category" in o.data).length <= 4; }));
+        // stock in several categories: the database can work out only so much per save
+        B.index.clear(); for (let i = 0; i < 12; i++) B.index.set("k" + i, "group" + i % 6);
+        const wide = B.chunk(Array.from({ length: 12 }, (_, i) => inv("k" + i, { remarks: "x" })), 400), cost = p => p.length + new Set(p.map(o => B.index.get(o.id))).size - 1;
+        check("H15: assets of 6 categories in one save: few enough groups in each part, nothing lost", wide.flat().length === 12 && wide.every(p => cost(p) <= 4)); B.index.clear();
+        check("H15: ...and at most 18 look-ups per transaction (two under the limit of 20)", parts.every(p => lookups(p) <= 18) && Math.max(...parts.map(lookups)) >= 12);
     }
     // commitTx: a save that stops part-way
     {
@@ -144,9 +148,9 @@ const inStep = st => {
         try { await B.commitTx(db, db.ns, ops); } catch (e) { err = e; }
         const faulty = () => Object.keys(db.store).filter(k => k.startsWith("inventory/") && db.store[k].condition === "Faulty").length;
         const tix = () => Object.keys(db.store).filter(k => k.startsWith("maintenance/")).length;
-        check("B6 commitTx: a save stopped after part 1 says how far it got", !!(err && err.partial && err.partial.done === 8 && err.partial.total === 12 && err.partial.rest.length === 12));
-        check("B6 commitTx: ...and what is saved is whole: 8 assets with their 8 tickets and log lines, bundle copy in step",
-            faulty() === 8 && tix() === 8 && Object.keys(db.store).filter(k => k.startsWith("logs/")).length === 8 && inStep(db.store));
+        check("B6 commitTx: a save stopped after part 1 says how far it got", !!(err && err.partial && err.partial.done === 4 && err.partial.total === 12 && err.partial.rest.length === 24));
+        check("B6 commitTx: ...and what is saved is whole: 4 assets with their 4 tickets and log lines, bundle copy in step",
+            faulty() === 4 && tix() === 4 && Object.keys(db.store).filter(k => k.startsWith("logs/")).length === 4 && inStep(db.store));
         db.failAt = 0;
         if (err && err.partial) await B.commitTx(db, db.ns, err.partial.rest);
         check("B6 commitTx: sending the rest finishes it with nothing doubled", faulty() === 12 && tix() === 12 && Object.keys(db.store).filter(k => k.startsWith("logs/")).length === 12 && inStep(db.store));

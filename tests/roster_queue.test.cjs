@@ -237,6 +237,18 @@ const J = x => JSON.stringify(x);
     check("a refused update ({ ok: false }) is kept for a retry, as before", !!stored("u1") && J(stored("u1").months) === J([M]));
     answer = () => ({ ok: true, months: [] }); await advance(60000);
 
+    // v7.3.4: an earlier try is still sending the same emails: the notices stay and are asked for again
+    reset();
+    a = openApp("u1"); a.start();
+    answer = () => ({ ok: true, months: [M], emails: { sent: 0, unsent: 0, repeat: 0, busy: 1, unsure: 0 } });
+    a.R.note({ uid: "c1", month: M, day: 5, now: "C" }); a.R.push(M); await advance(20000);
+    const held = stored("u1"), first = sent.length;
+    answer = () => ({ ok: true, months: [M], emails: { sent: 0, unsent: 0, repeat: 1, busy: 0, unsure: 0 } });
+    await advance(60000);
+    check("emails still being sent by an earlier try: the notice is kept, asked for again with the same time, then forgotten", first === 1 && !!held && held.notices.length === 1
+        && sent.length === 2 && sent[1].body.notices[0].t === sent[0].body.notices[0].t && !stored("u1"));
+    answer = () => ({ ok: true, months: [] }); await advance(60000);
+
     // ---------- P4: each notice carries the time it was made ----------
     reset();
     a = openApp("u1"); a.start();

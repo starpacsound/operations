@@ -537,7 +537,14 @@ with sync_playwright() as p:
     if went_next: page.click("[data-av-month='1']"); page.wait_for_timeout(200)
     check("withdrawn soft bookings are flagged", page.locator(".av-gc.wd").count() >= 1 and page.locator(".av-banner.warn").count() == 1)
     if went_next: page.click("[data-av-month='0']"); page.wait_for_timeout(200)
+    # early in a month nobody of the demo has filled in the next one yet
+    ev(page, """(async () => { const m = addMonths(thisMonth(), 1), ops = [];
+        for (const [uid, name, avail] of [['u-member', 'Marcus', ['02']], ['u-crew', 'Priya', ['12', '14']]]) if (!(await store.getDoc('avail', `${uid}_${m}`)))
+            ops.push({ op: 'set', col: 'avail', id: `${uid}_${m}`, data: { uid, name, month: m, avail, soft: [], conf: [], withdrawn: [], updatedAt: nowIso(), updatedBy: 'test' } });
+        if (ops.length) await store.commitPlain(ops); })()""")
     page.click("[data-av-month='1']")
+    page.wait_for_function("availGrid.some(d => d.uid === 'u-crew' && d.month === availMonth)")      # a slow computer: the month may still be loading
+    ev(page, "renderAvailability(); 0")      # ...and drawn: the cells below are read from the page
     # a day Marcus hasn't marked and Priya is free but not booked (demo data moves with today's date)
     bday = ev(page, """(() => {
         const p = availGrid.find(d => d.uid === 'u-crew') || { avail: [], soft: [], conf: [] };
@@ -617,7 +624,7 @@ with sync_playwright() as p:
     page.click("[data-av-tab=team]"); page.wait_for_timeout(100)
     page.click(f".av-dh[data-av-dayfilter='{bday}']"); page.wait_for_timeout(100)
     check("click a date to see who's free", ev(page, "availDay") == bday)
-    page.fill("#av-search", "C20533"); page.wait_for_timeout(100)
+    page.fill("#av-search", "C20533"); page.wait_for_timeout(400)
     check("roster search by Casual ID", page.locator(".av-grid tbody tr").count() <= 1)
     page.fill("#av-search", "")
     shot(page, "availability-team")
@@ -647,6 +654,9 @@ with sync_playwright() as p:
     ev(page, "availTab = 'shows'; availMonth = (() => { const d = new Date(); d.setDate(d.getDate() + 9); return d.toLocaleDateString('en-CA').slice(0, 7); })(); renderAvailability()"); page.wait_for_timeout(400)
     check("same venue colour on the Shows & manpower list", page.locator(".job-group", has_text="Welcome Concert").evaluate("e => e.style.getPropertyValue('--vc')") == chip_vc)
     # Reminders: who hasn't filled next month, Remind now (selected), remind again
+    # (early in a month Marcus has only booked days there: give him a free day of his own)
+    ev(page, """(async () => { const id = `u-member_${addMonths(thisMonth(), 1)}`, d = await store.getDoc('avail', id);
+        if (d && !d.avail.includes('02')) await store.commitPlain([{ op: 'update', col: 'avail', id, data: { avail: [...d.avail, '02'].sort(), updatedAt: nowIso(), updatedBy: 'test' } }]); })()""")
     ev(page, "availTab = 'team'; availMonth = addMonths(thisMonth(), 1); availQuery = ''; availRole = ''; availDay = ''; renderAvailability()"); page.wait_for_timeout(200)
     panel = page.locator("#av-remind")
     check("co-admin sees who hasn't filled next month", panel.count() == 1 and panel.locator("tr", has_text="Ken").locator(".warn-tag").count() == 1
@@ -815,6 +825,8 @@ with sync_playwright() as p:
     if ev(page, "availGrid.length") == 0:   # late in a month the demo days fall in the next month
         page.click("[data-av-month='1']"); page.wait_for_timeout(500)
     am = ev(page, "availMonth")
+    # (near the end of a month this month's grid was opened before, so its copy is older than the grid: start again without one)
+    ev(page, f"(async () => {{ stopAvailGrid(); await store.commitPlain([{{ op: 'delete', col: 'availMonths', id: '{am}' }}]); watchAvailGrid(); }})()"); page.wait_for_timeout(500)
     copy = ev(page, f"store.getDoc('availMonths', '{am}')")
     check("avail bundle: opening the team grid saves one copy of the month", copy and copy["n"] == ev(page, "availGrid.length") and copy["n"] > 0)
     # someone changes their availability while the grid is open
@@ -2264,7 +2276,7 @@ with sync_playwright() as p:
     # ----- end of the v6.7 checks -----
 
     # ===== v6.8 (change 5: big saves and stock sync) =====
-    # B6 / H1: a Co-Admin's (non-Admin) big save goes in self-contained parts of 8 assets; one that stops part-way says how
+    # B6 / H1: a Co-Admin's (non-Admin) big save goes in self-contained parts of 4 assets (8 before v7.3.4); one that stops part-way says how
     # far it got and the same button finishes it; after a reload (memory lost) the loan itself shows what is already done.
     ctx, pg = fresh_page(browser, "v6.8a")
     login(pg, "coadmin@showbase.com")
@@ -2291,16 +2303,16 @@ with sync_playwright() as p:
     msg = pg.inner_text("#la-error")
     on_loan = ev(pg, f"{units10!r}.filter(id => assetById(id).condition === 'On Loan').length")
     check("v6.8 B6: a 10-unit approval by a Co-Admin that stops part-way says how much was saved and that pressing again finishes it",
-          "Saved 8 of 10 assets, then stopped (Connection lost (demo))" in msg and "press the same button again to save the rest" in msg)
-    check("v6.8 B6: ...the first part is whole (8 units On Loan, each logged once) and the loan itself is not changed yet",
-          on_loan == 8 and loan_logs("Loan approved") == 8 and ev(pg, "loans.find(l => l.id === 'loan-h1').status") == "requested")
+          "Saved 4 of 10 assets, then stopped (Connection lost (demo))" in msg and "press the same button again to save the rest" in msg)
+    check("v6.8 B6: ...the first part is whole (4 units On Loan, each logged once) and the loan itself is not changed yet",
+          on_loan == 4 and loan_logs("Loan approved") == 4 and ev(pg, "loans.find(l => l.id === 'loan-h1').status") == "requested")
     # H1: a reload loses the kept rest (memory only): the loan screen shows the set-aside units instead.
     ev(pg, "store._failPart = null; unfinishedSaves.clear(); closeDynModal()"); pg.wait_for_timeout(150)
     ev(pg, "openLoanApprove(loans.find(l => l.id === 'loan-h1'))"); pg.wait_for_selector("#la-form")
     picked = ev(pg, "Array.from(document.querySelectorAll(\"#la-form input[data-combo='loanAsset']\")).filter(i => i.dataset.assetId).length")
     check("v6.8 H1: after a reload, Approve says units are already set aside for this loan and picks them",
-          "8 units already set aside for this loan by an approval that stopped part-way are picked below" in pg.inner_text("#la-form") and picked == 8)
-    fill_slots(units10[8:])
+          "4 units already set aside for this loan by an approval that stopped part-way are picked below" in pg.inner_text("#la-form") and picked == 4)
+    fill_slots(units10[4:])
     pg.click("#la-form button[type=submit]"); pg.wait_for_timeout(500)
     lo = ev(pg, "loans.find(l => l.id === 'loan-h1')")
     check("v6.8 H1: ...approving then finishes it: loan approved with all 10 units, none moved or logged twice",
@@ -2313,12 +2325,12 @@ with sync_playwright() as p:
     ev(pg, "store._failPart = p => p === 1")
     pg.click("#rc-form button[type=submit]"); pg.wait_for_timeout(500)
     back = ev(pg, f"{units10!r}.filter(id => assetById(id).condition === 'Available').length")
-    check("v6.8 B6: a Receive that stops part-way has 8 units back, the loan still out", back == 8 and loan_logs("Loan returned") == 8
-          and ev(pg, "loans.find(l => l.id === 'loan-h1').status") == "collected" and "Saved 8 of 10 assets" in pg.inner_text("#rc-error"))
+    check("v6.8 B6: a Receive that stops part-way has 4 units back, the loan still out", back == 4 and loan_logs("Loan returned") == 4
+          and ev(pg, "loans.find(l => l.id === 'loan-h1').status") == "collected" and "Saved 4 of 10 assets" in pg.inner_text("#rc-error"))
     ev(pg, "store._failPart = null; unfinishedSaves.clear(); closeDynModal()"); pg.wait_for_timeout(150)
     ev(pg, "openLoanReceive(loans.find(l => l.id === 'loan-h1'))"); pg.wait_for_selector("#rc-form")
     pg.click("#rc-form button[type=submit]"); pg.wait_for_timeout(500)
-    check("v6.8 H1: Receive pressed again after a reload closes the loan without moving or logging the 8 done units again",
+    check("v6.8 H1: Receive pressed again after a reload closes the loan without moving or logging the 4 done units again",
           ev(pg, "loans.find(l => l.id === 'loan-h1').status") == "returned" and loan_logs("Loan returned") == 10
           and ev(pg, f"{units10!r}.every(id => assetById(id).condition === 'Available')"))
     # H1: a stopped approval, then Reject: the set-aside units go back on the shelf.
@@ -2357,7 +2369,7 @@ with sync_playwright() as p:
     changed = pg.inner_text("#lm-error") if pg.is_visible("#lm-error") else ""
     mine9 = "tickets.filter(t => %s.includes(t.assetId)).length" % repr(ids10)
     check("v6.8 B6: a stopped fault report with a changed pick of assets is refused with a plain message, nothing sent",
-          "Saved 8 of 9 assets" in stopped and "Part of this report is already saved" in changed and ev(pg, mine9) == 8)
+          "Saved 4 of 9 assets" in stopped and "Part of this report is already saved" in changed and ev(pg, mine9) == 4)
     if pg.is_visible("#lm-form"):
         pg.click(f"#lm-form [data-remove='{ids10[9]}']"); pg.wait_for_timeout(100)
         pg.click("#lm-form button[type=submit]"); pg.wait_for_timeout(500)
@@ -2377,11 +2389,11 @@ with sync_playwright() as p:
     first = ev(pg, "commitOps(window.__h5ops, { resume: 'h5-fault' }).then(() => 'ok', e => friendlyError(e))")
     ev(pg, "store._failPart = null"); pg.wait_for_timeout(200)
     mine = "tickets.filter(t => %s.includes(t.assetId)).length" % repr(ids12)
-    check("v6.8 B6: a Member's 12-asset fault report that stops part-way keeps 8 whole reports (asset Faulty with its ticket)",
-          sel == 36 and first.startswith("Saved 8 of 12 assets") and ev(pg, mine) == 8
-          and ev(pg, f"{ids12!r}.filter(id => assetById(id).faultStatus === 'pending').length") == 8)
+    check("v6.8 B6: a Member's 12-asset fault report that stops part-way keeps 4 whole reports (asset Faulty with its ticket)",
+          sel == 36 and first.startswith("Saved 4 of 12 assets") and ev(pg, mine) == 4
+          and ev(pg, f"{ids12!r}.filter(id => assetById(id).faultStatus === 'pending').length") == 4)
     again = ev(pg, "commitOps([], { resume: 'h5-fault' }).then(() => 'ok', e => friendlyError(e))"); pg.wait_for_timeout(200)
-    check("v6.8 B6: ...pressing Submit again sends just the other 4 (12 reports, none twice)", again == "ok" and ev(pg, mine) == 12
+    check("v6.8 B6: ...pressing Submit again sends just the other 8 (12 reports, none twice)", again == "ok" and ev(pg, mine) == 12
           and ev(pg, f"{ids12!r}.every(id => assetById(id).faultStatus === 'pending')"))
     ev(pg, "store._failPart = p => p === 1")
     ev(pg, "commitOps(%s.map(id => ({ op: 'update', col: 'inventory', id, data: { remarks: 'left ' + id } })), { resume: 'h5-left' }).catch(() => 0)" % repr(ids12))
@@ -2487,7 +2499,7 @@ with sync_playwright() as p:
     # (the rules refuse them those saves); they can still sign the list in, which the rules allow.
     ctx, pg = fresh_page(browser, "rounds-h14")
     login(pg, "member@showbase.com", stay=True); pg.wait_for_timeout(300)
-    ev(pg, "store.commitPlain([{ op: 'set', col: 'shows', id: 'job_h14', data: { title: 'H14 Show', showDate: today(), venue: 'LT1', status: 'out', jobId: 'h14', crewUids: ['u-crew'],"
+    ev(pg, "store.commitPlain([{ op: 'set', col: 'shows', id: 'job_h14', data: { title: 'H14 Show', showDate: today(), venue: 'LT1', status: 'out', jobId: 'h14', month: thisMonth(), crewUids: ['u-crew'],"
            " items: [{ name: 'H14 Mic', qty: 2, accounted: true }, { name: 'H14 Stand', qty: 1, accounted: false }], createdBy: 'member@showbase.com', createdByName: 'Marcus', createdByUid: 'u-member',"
            " signedOutAt: nowIso(), updatedAt: nowIso() } }])")
     go(pg, "shows"); pg.wait_for_timeout(300)
@@ -2504,7 +2516,7 @@ with sync_playwright() as p:
     # F6: a shared gear tick shows at once, and goes back with the red message if the save fails
     ctx, pg = fresh_page(browser, "rounds-f6")
     login(pg, "crew@showbase.com", stay=True); pg.wait_for_timeout(300)
-    ev(pg, "store.commitPlain([{ op: 'set', col: 'shows', id: 'job_f6', data: { title: 'F6 Show', showDate: today(), venue: 'LT1', status: 'out', jobId: 'f6', crewUids: ['u-crew'],"
+    ev(pg, "store.commitPlain([{ op: 'set', col: 'shows', id: 'job_f6', data: { title: 'F6 Show', showDate: today(), venue: 'LT1', status: 'out', jobId: 'f6', month: thisMonth(), crewUids: ['u-crew'],"
            " items: [{ name: 'F6 Mic', qty: 1, accounted: false }, { name: 'F6 Stand', qty: 1, accounted: false }], createdBy: 'member@showbase.com', createdByName: 'Marcus', createdByUid: 'u-member',"
            " signedOutAt: nowIso(), updatedAt: nowIso() } }])")
     go(pg, "shows"); pg.wait_for_timeout(300)

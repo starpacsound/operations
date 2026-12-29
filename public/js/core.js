@@ -506,6 +506,36 @@ function closeDynModal() {
 
 // uiConfirm({ title, message, confirmText, danger, input: { label, placeholder, required, value, multiline, match } })
 // Resolves to false (cancelled), true (confirmed), or the typed string when an input is requested.
+// damaged lines of a gear list or a loan (bundles.js mend). What was on them can't be known, so nothing is signed in, approved or received
+// until an Admin has typed it.
+const damagedLines = r => ((r && r.items) || []).map((it, i) => it && it.damaged ? i : -1).filter(i => i >= 0);
+const damagedUnits = r => ((r && r.assigned) || []).filter(u => u && u.damaged).length;
+const damagedSay = (what, done) => `This ${what} has a damaged line, so it can't be ${done} yet. ${isAdmin() ? "Open it and press “Put it right”." : "Ask an Admin to put it right."}`;
+function damagedHtml(col, r) {
+    const n = damagedLines(r).length, u = damagedUnits(r);
+    return !n && !u ? "" : `<p class="warn-tag">⚠ ${n ? `${plural(n, "line")} of this list ${n === 1 ? "is" : "are"} damaged, so the counts here are not complete.` : `${plural(u, "unit")} of this loan ${u === 1 ? "is" : "are"} damaged.`} ${n && isAdmin() ? `<button type="button" class="btn btn-sm" data-fix-lines="${esc(r.id)}">Put it right</button>` : "Ask an Admin to check it."}</p>`;
+}
+// An Admin types what was on each damaged line. The line keeps its place, so nobody's ticks move.
+async function fixDamagedLines(col, r) {
+    if (!r || !isAdmin()) return;
+    const typed = {};
+    for (const i of damagedLines(r)) {
+        const v = await uiConfirm({ title: `Line ${i + 1} is damaged`, message: "Type what was on it, with the number in front, for example: 2 x SM58. Type 0 if there was nothing on it.", confirmText: "Save line",
+            input: { label: "What was on this line", required: true, requiredMsg: "Type a number and a name, or 0." } });
+        if (!v) return;
+        const m = /^\s*(\d{1,5})\s*[x×]?\s*(.*)$/i.exec(v), qty = m ? +m[1] : 0, name = m ? m[2].trim().slice(0, 200) : "";
+        if (!m || (qty && !name)) return toast("Type a number and a name, for example: 2 x SM58. Nothing was saved.", "err");
+        typed[i] = qty ? { name, qty } : { name: "(empty line)", qty: 0, ...(col === "shows" ? { accounted: true } : {}) };
+    }
+    try {
+        await commitOps([{ op: "read", reads: [[col, r.id]], build: ([d]) => {
+            if (!d) throw new Error("This list was deleted.");
+            if (JSON.stringify(damagedLines(d)) !== JSON.stringify(Object.keys(typed).map(Number))) throw new Error("The list changed a moment ago, so nothing was saved. Try again.");
+            return [{ op: "update", col, id: r.id, data: { items: d.items.map((it, i) => typed[i] || it), ...meta() } }];
+        } }, makeLog("Damaged line put right", { label: r.title || r.requestedByName || "" }, [], Object.keys(typed).map(i => `Line ${+i + 1}: ${typed[i].qty} × ${typed[i].name}`).join("; "))]);
+        toast("Saved");
+    } catch (er) { toast(friendlyError(er), "err"); }
+}
 function uiConfirm(opts) {
     return new Promise(resolve => {
         const host = $("dialog-host");
@@ -616,7 +646,7 @@ async function sendOps(ops, opts) {
     ops = left || keepUsefulLogs(ops);
     if (!ops.length) return;
     if (store.mode === "cloud" && plainlyOffline()) { if (left) unfinishedSaves.set(opts.resume, left); throw Object.assign(new Error(NO_CONNECTION), { code: "unavailable" }); }
-    if (ops.some(o => o.book)) await Release.guard();           // v7.3: no booking while the database rules or the Shows script belong to another version
+    if (ops.some(o => o.book || o.sched)) await Release.guard();   // v7.3: no booking, and no new, repeated or deleted show, while booking is paused or the rules or the Shows script belong to another version
     if (ops.some(o => o.book)) ops = await Hidden.split(ops);   // v7.3: bookings of a hidden month go to their own place (availability.js)
     const keep = () => { if (left) unfinishedSaves.set(opts.resume, left); };
     if (ops.some(o => o.op === "read") && !Fv.ready()) { keep(); throw new Error("The app is updating on this device. Reload the page and try again."); }

@@ -52,8 +52,11 @@ const Bundles = (() => {
     // B6: for non-Admins the bundle rule looks up every asset it is given, plus the profile look-up every rule makes.
     // Firestore allows 10 look-ups per write and 20 per transaction. H15: keep one look-up of margin per write and two per
     // transaction (in case Firestore counts exists() and get() of the profile apart), so 8 assets per save: 9 and 18 at most.
-    const UNTRUSTED_PER_BUNDLE = 8;
+    // v7.3.4: the rules now also look at every group a save changes (at most 5), so a save holds 4 assets, or fewer when some change category.
     const CALLS_PER_SAVE = 18;
+    // The rules may also work out 1,000 things per save at most. Each asset, each change of category and each further group costs a share, and the
+    // first save after a rebuild a little more: together at most 4 (tried on the emulator: 5 assets in 2 groups are too many then).
+    const weight = (assets, moves, groups) => assets + moves + Math.max(0, groups - 1), WEIGHT_PER_SAVE = 4;
     const ASK_ASSETS = 10;            // B11: an Admin save reads at most this many assets to find their bundles (see locate)
 
     const clone = o => JSON.parse(JSON.stringify(o));
@@ -194,8 +197,18 @@ const Bundles = (() => {
             return { bid, isNew, cat: info[bid].cat, v: seq, sets: ch.sets, dels: ch.dels, last: ids };
         });
         // Empty bundles stay (keeping their id avoids clashes); they cost one tiny read on a new device.
-        return { bundleOps, meta: { seq, bundles: info, recent: trimRecent(meta, added, seq), updatedAt: new Date().toISOString() } };
+        return { bundleOps, meta: { seq, bundles: info, recent: trimRecent(meta, added, seq), updatedAt: new Date().toISOString(), touched: bundleOps.map(b => b.bid) } };
     }
+    // v7.3.4: a damaged line in the change record (nothing, or no category or version) must not stop the stock for everyone. sound = the record
+    // without such lines; bad = their names, so what is on screen of them stays and nothing is thrown away.
+    function readMeta(meta) {
+        if (!meta) return { sound: meta, bad: [], broken: false };
+        const isObj = x => !!x && typeof x === "object" && !Array.isArray(x), all = isObj(meta.bundles) ? meta.bundles : {}, list = Array.isArray(meta.recent) ? meta.recent : [];
+        const ok = b => isObj(b) && typeof b.cat === "string" && typeof b.v === "number", okE = e => isObj(e) && typeof e.s === "number" && typeof e.b === "string" && typeof e.id === "string";
+        const bad = Object.keys(all).filter(k => !ok(all[k])), recent = list.filter(okE), broken = bad.length > 0 || recent.length !== list.length || !isObj(meta.bundles) || !Array.isArray(meta.recent);
+        return broken ? { sound: { ...meta, seq: +meta.seq || 0, bundles: Object.fromEntries(Object.entries(all).filter(([, b]) => ok(b))), recent }, bad, broken } : { sound: meta, bad, broken };
+    }
+    const DAMAGED = "The stock list on the server is damaged, so nothing was saved. An Admin can repair it: Settings › Inventory bundles › Rebuild. No asset is lost.";
     // B11: drop whole saves from the front, never part of one, so a reader can tell exactly which saves it can catch up
     // on from the list; see sinceOf(). One save too big for the list on its own is listed as "re-download" per bundle.
     function trimRecent(meta, added, seq) {
@@ -253,17 +266,24 @@ const Bundles = (() => {
             if (r) refsOf.get(o.id).add(r);
             if (o.op !== "set" && o.data && "category" in o.data) movesOf.set(o.id, movesOf.get(o.id) + 1);
         });
-        const group = () => ({ ids: new Set(), refs: new Set(), moves: 0, n: 0 });
+        // the groups an asset's save touches: the one it is in, and the one it goes to
+        const touches = new Map();
+        if (!trust) inv.forEach(o => {
+            if (!touches.has(o.id)) touches.set(o.id, new Set(index.has(o.id) ? [index.get(o.id)] : index.size && o.op !== "set" ? ["?" + o.id] : []));
+            if (o.data && "category" in o.data) touches.get(o.id).add("to " + (o.data.category || "General"));
+        });
+        const groupsWith = (g, id) => { const x = new Set(g.groups); (touches.get(id) || []).forEach(b => x.add(b)); return x.size; };
+        const group = () => ({ ids: new Set(), refs: new Set(), groups: new Set(), moves: 0, n: 0 });
         const costWith = (g, id) => {
             let refs = g.refs.size;
             refsOf.get(id).forEach(r => { if (!g.refs.has(r)) refs++; });
-            return 1 + refs + (trust ? 0 : g.ids.size + 1 + g.moves + movesOf.get(id));
+            return 1 + refs + (trust ? 0 : 2 * (g.ids.size + 1 + g.moves + movesOf.get(id)));
         };
-        const fitsWith = (g, id, k) => costWith(g, id) <= CALLS_PER_SAVE && (trust || g.ids.size + 1 <= UNTRUSTED_PER_BUNDLE) && g.n + k <= size;
-        const addTo = (g, id, k) => { g.ids.add(id); refsOf.get(id).forEach(r => g.refs.add(r)); g.moves += movesOf.get(id); g.n += k; };
+        const fitsWith = (g, id, k) => costWith(g, id) <= CALLS_PER_SAVE && (trust || weight(g.ids.size + 1, g.moves + movesOf.get(id), groupsWith(g, id)) <= WEIGHT_PER_SAVE) && g.n + k <= size;
+        const addTo = (g, id, k) => { g.ids.add(id); refsOf.get(id).forEach(r => g.refs.add(r)); (touches.get(id) || []).forEach(b => g.groups.add(b)); g.moves += movesOf.get(id); g.n += k; };
         const whole = group();
         units.forEach((k, id) => addTo(whole, id, k));
-        if (1 + whole.refs.size + (trust ? 0 : whole.ids.size + whole.moves) <= CALLS_PER_SAVE && (trust || whole.ids.size <= UNTRUSTED_PER_BUNDLE) && ops.length <= size) return [ops];
+        if (1 + whole.refs.size + (trust ? 0 : 2 * (whole.ids.size + whole.moves)) <= CALLS_PER_SAVE && (trust || weight(whole.ids.size, whole.moves, whole.groups.size) <= WEIGHT_PER_SAVE) && ops.length <= size) return [ops];
         const groups = [];
         let cur = group();
         cur.n = ops.filter(o => unitOf.get(o) === "head").length;
@@ -422,7 +442,8 @@ const Bundles = (() => {
                 await db.runTransaction(async t => {
                     applied = null;
                     let part = parts[p];
-                    const metaSnap = await t.get(metaRef);
+                    const metaSnap = await t.get(metaRef), metaNow = readMeta(metaSnap.exists ? metaSnap.data() : null);
+                    if (metaNow.broken && part.some(o => o.col === "inventory")) throw new Error(DAMAGED);
                     ReadStats.add("invMeta", 1); ReadStats.rule(2);      // R9: this read, and the save at the end
                     const current = new Map();
                     const must = (p === 0 ? ops : part).filter(o => o.must), held = new Map();
@@ -584,7 +605,46 @@ const Bundles = (() => {
     // before, whose saves carry no chg.
     const KEPT_COLS = new Set(["maintenance", "loans", "shows", "reminders", "discrepancies"]);
     let stampOn = false;
-    const withChg = (o, data, ns) => stampOn && data && KEPT_COLS.has(o.col) && o.op !== "delete" ? { ...data, chg: ns.FieldValue.serverTimestamp() } : data;
+    // v7.3.4: bookings carry it too; the rules before this version do not know it there (stampBooks).
+    let stampBooks = false;
+    const stamps = col => col === "bookings" ? stampBooks : stampOn && KEPT_COLS.has(col);
+    const withChg = (o, data, ns) => !data || o.op === "delete" ? data : o.col === "logs" ? packLog(data) : stamps(o.col) ? { ...data, chg: ns.FieldValue.serverTimestamp() } : data;
+    // A log line in the database: what changed is one text (changesText) of a limited size, because the rules can't measure a list. In the app it is
+    // always the list (changes), whichever way a line was saved.
+    const LOG_MAX = { text: 20000, note: 4000, label: 1000, value: 1500 };
+    const cut = (s, n) => { const t = String(s === undefined || s === null ? "" : s); return t.length > n ? t.slice(0, n - 1) + "…" : t; };
+    function packLog(d) {
+        const out = { ...d, note: cut(d.note, LOG_MAX.note), assetLabel: cut(d.assetLabel, LOG_MAX.label), changes: [] }, list = (d.changes || []).filter(Boolean);
+        delete out.changesText;
+        if (!list.length) return out;
+        let rows = list.slice(0, 60).map(c => ({ ...c, from: cut(c.from, LOG_MAX.value), to: cut(c.to, LOG_MAX.value) }));
+        while (rows.length && JSON.stringify(rows).length > LOG_MAX.text) rows = rows.length > 1 ? rows.slice(0, -1) : [{ ...rows[0], from: cut(rows[0].from, 500), to: cut(rows[0].to, 500) }];
+        if (rows.length < list.length) out.note = cut(`${out.note ? out.note + " · " : ""}${list.length - rows.length} more changes not listed`, LOG_MAX.note);
+        out.changesText = JSON.stringify(rows);
+        return out;
+    }
+    // v7.3.4: a record as the pages use it. A damaged line of a gear list or a loan (nothing in it, or no name) keeps its place and is shown as damaged:
+    // left out, every tick below it would move to other gear. (core.js damagedLines: totals are marked and it can't be signed in until it is put right.)
+    const DAMAGED_LINE = "⚠ Damaged line", lineOk = x => !!x && typeof x === "object" && !Array.isArray(x);
+    function mend(col, id, d) {
+        if (!d) return d;
+        if (col === "logs") return readLog(d);
+        if (col === "settings" && id === "venues") return Array.isArray(d.list) && d.list.some(v => typeof v !== "string" || !v) ? { ...d, list: d.list.filter(v => typeof v === "string" && v) } : d;
+        if (col !== "shows" && col !== "loans") return d;
+        let out = d;
+        const each = (k, ok, make) => { if (k in d && !Array.isArray(d[k])) out = { ...out, [k]: [make()] }; else if (Array.isArray(d[k]) && !d[k].every(ok)) out = { ...out, [k]: d[k].map(x => ok(x) ? x : { ...(lineOk(x) ? x : {}), ...make() }) }; };
+        each("items", x => lineOk(x) && typeof x.name === "string" && x.name !== "", () => ({ name: DAMAGED_LINE, qty: 0, damaged: true }));
+        if (col === "loans") each("assigned", x => lineOk(x) && typeof x.assetId === "string", () => ({ assetId: "", label: DAMAGED_LINE, damaged: true }));
+        if (Array.isArray(d.history) && !d.history.every(lineOk)) out = { ...out, history: d.history.filter(lineOk) };
+        return out;
+    }
+    function readLog(d) {
+        if (!d || typeof d.changesText !== "string") return d;
+        const { changesText, ...rest } = d;
+        let list = null;
+        try { list = JSON.parse(changesText); } catch (e) { /* damaged: shown without the changes */ }
+        return { ...rest, changes: Array.isArray(list) ? list.filter(c => c && typeof c === "object") : [] };
+    }
     function watchKept(store, o, cb, onErr) {
         if (!cache) cache = makeCache(store.mode === "cloud");
         let stopped = false, unsub = null, map = null, mark = 0, keeping = false, timer = null;
@@ -713,8 +773,9 @@ const Bundles = (() => {
         const stopLegacy = () => { if (legacyUnsub) { try { legacyUnsub(); } catch (e) { /* ignore */ } legacyUnsub = null; } };
         const touchBundle = bid => { if (st.bundles[bid]) Object.keys(st.bundles[bid].items).forEach(id => touched.add(id)); };
 
-        async function apply(meta) {
+        async function apply(given) {
             if (stopped) return;
+            const { sound: meta, bad, broken } = readMeta(given), damaged = new Set(bad);
             if (!meta) {                      // not built yet: old behaviour
                 stats.legacy = true; stats.built = false; isLegacy = true;
                 synced.seq = -1;
@@ -730,7 +791,7 @@ const Bundles = (() => {
             if (stopped) return;
             if (st.seq > meta.seq) { st = { seq: -1, bundles: {} }; all = true; }          // database was reset
             const recent = (meta.recent || []).filter(e => e.b !== "");   // (without the B11 marker)
-            const covered = st.seq >= 0 && (meta.seq === st.seq || st.seq >= sinceOf(meta));
+            const covered = !broken && st.seq >= 0 && (meta.seq === st.seq || st.seq >= sinceOf(meta));
             const want = Object.entries(meta.bundles || {}).filter(([, b]) => visible(b.cat));
             const wanted = new Set(want.map(([bid]) => bid));
             const newer = covered ? recent.filter(e => e.s > st.seq) : [];
@@ -761,6 +822,7 @@ const Bundles = (() => {
             const toRead = [...patchIds].filter(([, bid]) => !download.includes(bid));
             if (toRead.length > PATCH_LIMIT) { patchable.forEach(bid => download.push(bid)); patchable.length = 0; }
             patchable.forEach(bid => { st.bundles[bid].v = meta.bundles[bid].v; });
+            download.push(...bad.filter(bid => !st.bundles[bid]));      // a damaged line, and nothing here yet: the group itself may well be there
             const LOST = {};                  // no answer from the database: not the same as "it doesn't exist"
             let lost = 0;
 
@@ -795,11 +857,11 @@ const Bundles = (() => {
                 if (doc && visible(doc.category) && st.bundles[bid]) { const { id: _, ...data } = doc; st.bundles[bid].items[id] = data; }
             });
             if (stopped) return;
-            Object.keys(st.bundles).forEach(bid => { if (!wanted.has(bid)) { touchBundle(bid); delete st.bundles[bid]; } });
+            Object.keys(st.bundles).forEach(bid => { if (!wanted.has(bid) && !damaged.has(bid)) { touchBundle(bid); delete st.bundles[bid]; } });
             st.seq = meta.seq;
-            complete = want.every(([bid, b]) => st.bundles[bid] && st.bundles[bid].v === b.v);
+            complete = !broken && want.every(([bid, b]) => st.bundles[bid] && st.bundles[bid].v === b.v);
             const have = want.reduce((n, [bid]) => n + (st.bundles[bid] ? Object.keys(st.bundles[bid].items).length : 0), 0), listed = want.reduce((n, [, b]) => n + (b.n || 0), 0);
-            short = !complete ? "part" : have < listed - Math.max(5, listed * 0.02) ? "count" : "";
+            short = broken ? "damaged" : !complete ? "part" : have < listed - Math.max(5, listed * 0.02) ? "count" : "";
             clearTimeout(retryTimer);
             if (lost) retryTimer = setTimeout(() => { if (!stopped && lastMeta) run(lastMeta); }, timing.retry);
             emit(); save();
@@ -855,6 +917,9 @@ const Bundles = (() => {
 
     // ---------------------------------------------------------------- availability month bundles
     const SKEW_MS = 10 * 60 * 1000;     // allow for clocks that are a few minutes off
+    // spec.byChg (bookings, v7.3.4): what is newer is asked for by the database's own time of each save, so only the copy's own mark can be off, and
+    // the rules take a mark at most 11 minutes ahead.
+    const CHG_SKEW_MS = 12 * 60 * 1000;
     const REFRESH_AFTER = 30;           // changed docs since the copy was saved -> save a fresh copy
     const MAX_AGE_MS = 24 * 3600 * 1000;
 
@@ -873,11 +938,11 @@ const Bundles = (() => {
         };
         const saveCopy = rows => {
             if (!spec.canWrite || wrote || stopped) return;
-            const map = Object.fromEntries(rows.map(r => { const { id, ...d } = r; return [id, d]; }));
+            const map = Object.fromEntries(rows.map(r => { const { id, chg, ...d } = r; return [id, d]; }));
             // mark = when the copy was taken. Docs saved since then (less a 10-minute allowance for clocks
             // that are a little off) are read on top of it.
             const now = clock.iso();
-            const data = { ...(spec.extra || {}), rows: map, mark: now, builtAt: now, n: rows.length };
+            const data = { ...(spec.extra || {}), ...(spec.byChg ? { by: "chg" } : {}), rows: map, mark: now, builtAt: now, n: rows.length };
             if (bytes(data) > MAX_BYTES) return;      // too big for one record: keep reading the live list
             wrote = true;
             store.commitPlain([{ op: "set", col: spec.copyCol, id: spec.copyId, data }])
@@ -893,14 +958,15 @@ const Bundles = (() => {
             if (!copy && fromCache === true) return;       // Y1: not held in memory (offline) is not "no copy": wait for the server
             if (stopped || fullMode) return;
             const age = copy && copy.builtAt ? clock.ms() - Date.parse(copy.builtAt) : NaN;      // one dated in the future is not believed (S12)
-            const fresh = copy && copy.rows && age > -SKEW_MS && age < MAX_AGE_MS && !(Date.parse(copy.mark) > clock.ms() + SKEW_MS) && (!spec.validFrom || copy.builtAt >= spec.validFrom);
+            // (byChg: a copy from before that time was kept is made again in full, once)
+            const fresh = copy && copy.rows && (!spec.byChg || copy.by === "chg") && age > -SKEW_MS && age < MAX_AGE_MS && !(Date.parse(copy.mark) > clock.ms() + SKEW_MS) && (!spec.validFrom || copy.builtAt >= spec.validFrom);
             if (!fresh) return full();
             base = copy.rows || {};
-            const since = copy.mark ? new Date(Date.parse(copy.mark) - SKEW_MS).toISOString() : "";
+            const since = copy.mark ? new Date(Date.parse(copy.mark) - (spec.byChg ? CHG_SKEW_MS : SKEW_MS)).toISOString() : "";
             if (since === innerSince && inner) return cb(merged());
             stopInner(); innerSince = since; changed = [];
             let first = true;
-            inner = store.watchCol(spec.liveCol, { where: [...where, ["updatedAt", ">", since]] }, (rows, fromCache) => {
+            inner = store.watchCol(spec.liveCol, { where: [...where, spec.byChg ? ["chg", ">", store.timeOf(Date.parse(since))] : ["updatedAt", ">", since]] }, (rows, fromCache) => {
                 changed = rows;
                 const all = merged();
                 cb(all);
@@ -926,7 +992,7 @@ const Bundles = (() => {
         // (null when nothing was held), so the page can wait for it.
         setInterest(on) { interest = !!on; return resume ? resume() : null; },
         timing,
-        clock, watchKept, chgOf, withChg, KEPT_COLS, setStamp(on) { stampOn = !!on; }, stamping: () => stampOn,
+        clock, watchKept, chgOf, withChg, KEPT_COLS, packLog, readLog, mend, readMeta, setStamp(on, books) { stampOn = !!on; stampBooks = !!books; }, stamping: books => books ? stampBooks : stampOn,
         // Takes everything kept in this browser away (stock, people, lists). The next sign-in downloads it again.
         async wipe(persist, keepStock) { if (!cache) cache = makeCache(persist); await cache.clear(keepStock ? k => String(k).startsWith("inv:") : null); },
         resetCache() { cache = null; }

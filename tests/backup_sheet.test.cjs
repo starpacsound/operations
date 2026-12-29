@@ -423,5 +423,11 @@ check("v7.3: ...a Member never, even with the value stored", snapBy("uMem", { ro
 check("v7.3: someone whose last day of access has passed is refused", /ended/.test(snapBy("uCo", { role: "Co-Admin", accessUntil: "2026-01-01", perm: { admin: { fullBackup: true } } }).error));
 check("v7.3: ...an Admin has no last day", snapBy("uAdmin", { role: "Admin", accessUntil: "2026-01-01" }).ok === true);
 
+// v7.3.4: the app keeps what changed as one text
+ctx.applyItems_(SS, [{ kind: "log", op: "append", data: { at: "2026-12-28T16:30:00Z", action: "Edited", id: "t1", changes: [], changesText: JSON.stringify([{ field: "condition", from: "", to: "Faulty" }, { field: "qty", from: "2", to: "3" }]) } },
+    { kind: "log", op: "append", data: { at: "2026-12-28T16:31:00Z", action: "Edited", id: "t2", changes: [{ field: "qty", from: "1", to: "2" }] } }]);
+const logged = id => sheets["Log"].rows().find(r => r[col("log", "id")] === id)[col("log", "changes")];
+check("v7.3.4: what changed is written in the Log tab, from the new text and from the older list", logged("t1") === "condition: (blank) -> Faulty; qty: 2 -> 3" && logged("t2") === "qty: 1 -> 2");
+
 console.log(`\n${pass}/${pass + fail} backup Sheet checks passed`);
 process.exit(fail ? 1 : 0);

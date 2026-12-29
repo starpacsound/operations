@@ -75,7 +75,7 @@ function session(role, opts = {}) {
         let prevLiveLoanIds = new Set();
         ${KEEP_CLOSED}
         const mergeLoans = () => { const live = new Set(liveLoans.map(l => l.id)); loans = [...liveLoans, ...oldLoans.filter(l => !live.has(l.id))]; dataChanged(); };
-        const netReset = () => {}, gdPeopleReset = () => {}; const maybeAskToast = () => {}; const maybeBookingBanner = () => {}; const memberBlind = () => false; let softAlerts = [], myPrefs = {};
+        const netReset = () => {}, gdPeopleReset = () => {}; const maybeAskToast = () => {}; const maybeBookingBanner = () => {}; var availGridUnsub = null; const syncToday = () => {}; const monthPublished = m => m < "2027-01" || ((settings.app && settings.app.publishedMonths) || []).includes(m); const memberBlind = m => m >= "2027-01" && !((settings.app && settings.app.publishedMonths) || []).includes(m) && !seesHidden(); let softAlerts = [], myPrefs = {};
         const resetLogPages = () => {}, onLiveLogs = () => {}, renderLogs = () => {};
         var auditsLive = []; const keepJustFinished = () => {}, mergeAudits = () => {};
         const syncTicks = () => {}, stopTicks = () => {}, stopToday = () => {}, stopAvailGrid = () => {}, stopMonthJobs = () => {};
@@ -93,7 +93,7 @@ function session(role, opts = {}) {
     `;
     store._people = [];
     vm.runInContext(prelude + LIVE + STOP + `
-        this.startData = startData; this.stopData = stopData;
+        this.startData = startData; this.stopData = stopData; this.publishedChanged = typeof publishedChanged === "function" ? publishedChanged : null;
         this.needLists = typeof needLists === "function" ? needLists : () => {}; this.viewWaiting = typeof viewWaiting === "function" ? viewWaiting : () => false;
         this.viewUses = typeof viewUses === "function" ? viewUses : () => true;
         this.followStock = typeof followStock === "function" ? followStock : () => {};
@@ -186,6 +186,32 @@ const names = s => s.live().map(c => c.kind === "doc" ? `${c.col}/${c.id}` : `${
     check("R2: a late answer of the last session's list does not end the next session's wait", w === true && m.viewWaiting("today") === true);
 }
 
+// ===================================================================== v7.3.4: gear lists of hidden months are never asked for
+{
+    const w = c => JSON.stringify(c.q.where || []), months = c => ((c.q.where || []).find(x => x[0] === "month" && x[1] === "in") || [])[2] || [];
+    const run = (role, opts, app) => { const s = session(role, opts); s.set("settings", { app }); s.open("shows"); return s; };
+    const app = { gearMonths: true, publishedMonths: ["2027-01"] };
+    const m = run("Member", {}, app), mine = m.colQ("shows");
+    check("gear lists: every question of a Member names its months", mine.length >= 2 && mine.every(c => /"month"/.test(w(c))));
+    check("gear lists: ...open ones only, the published month among them", mine.every(c => !months(c).some(x => x > "2027-01")) && mine.some(c => months(c).includes("2027-01") && months(c).includes("2026-12")));
+    m.set("settings", { app: { ...app, publishedMonths: ["2027-01", "2027-02"] } }); m.publishedChanged();
+    const now = m.colQ("shows");
+    check("gear lists: Publish asks again with the new month, and the old questions stop", mine.every(c => c.stopped) && now.some(c => months(c).includes("2027-02")));
+    m.set("settings", { app: { ...app, publishedMonths: [] } }); m.publishedChanged();
+    check("gear lists: ...Hide too, without the hidden months", m.colQ("shows").length >= 2 && !m.colQ("shows").some(c => months(c).some(x => x > "2026-12")));
+    m.stopData(); check("gear lists: all stop with the session", m.colQ("shows").length === 0);
+    const all = run("Member", { ticks: { shows: ["viewAll"] } }, app), aq = [...all.colQ("shows")];
+    check("gear lists: a Member who sees everyone's sign-outs: open months only too", aq.length >= 2 && aq.every(c => /"month"/.test(w(c)) && !months(c).some(x => x > "2027-01")));
+    const bk = run("Member", { ticks: { shows: ["viewAll"], avail: ["book"] } }, app);
+    check("gear lists: someone who books asks as before", bk.colQ("shows").length >= 1 && bk.colQ("shows").every(c => !/"month"/.test(w(c))));
+    const old = run("Member", {}, {}), q0 = old.colQ("shows");
+    check("gear lists: until Prepare gear lists they are asked for as before", q0.length >= 1 && q0.every(c => !/"month"/.test(w(c))));
+    q0.forEach(c => c.err(Object.assign(new Error("no"), { code: "permission-denied" })));
+    check("gear lists: ...and a refusal then is one calm message", old.toasts.length === 1 && /being updated/.test(old.toasts[0]));
+    old.set("settings", { app }); old.publishedChanged();
+    check("gear lists: ...and they come by themselves once it was pressed", old.colQ("shows").length >= 1 && old.colQ("shows").every(c => /"month"/.test(w(c))));
+}
+
 // ===================================================================== R4: own lists are bounded; a missing index falls back once
 const FP = () => Object.assign(new Error("The query requires an index."), { code: "failed-precondition" });
 {
@@ -215,6 +241,7 @@ const FP = () => Object.assign(new Error("The query requires an index."), { code
     for (let k = 0; k < 3; k++) m.live().filter(c => c.col !== "discrepancies").forEach(c => { if (c.kind === "doc") c.cb(null); else c.cb([], false); });
     m.Bundles.inv.cb([], {});
     check("R4: ...and the page is not left on Loading", m.viewWaiting("catalogue") === false);
+    // (v7.3.4 gear lists by month: see further down)
     // Same page session, next person (or a restart after a role change): straight to the old query, no failing attempt first.
     m.stopData(); m.open("catalogue");
     const again = m.calls.filter(c => c.col === "discrepancies");

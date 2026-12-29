@@ -142,7 +142,7 @@ function device(db, who, opts) {
             set: (k, v) => eval(k + " = v"), get: k => eval(k),
             // the member's own live list answers (shell.js hands availMine the rows and remembers them in availMineSeen)
             mineArrives: rows => { availMine = rows; try { availMineSeen = rows; } catch (e) { /* older availability.js: no such flag */ } },
-            saveDay, removeFromJob, deleteJob, addPersonToJob, toggleMyDay, bulkMine, setNoAvail, commitOps, jobsHtml, api_toggleCrewRole: toggleCrewRole,
+            saveDay, removeFromJob, deleteJob, addPersonToJob, setShowStatus, jobEditOp, freshly, sendNotes, toggleMyDay, bulkMine, setNoAvail, commitOps, jobsHtml, api_toggleCrewRole: toggleCrewRole,
             setPicker: fn => { openHoursPicker = fn; }, setConfirm: fn => { uiConfirm = fn; },
             row: (uid) => rosterPeople().find(r => r.uid === uid),
             Bundles, Backup: { fromOps: __origFromOps }, store
@@ -319,7 +319,7 @@ const people = [{ id: "mem", role: "Member", status: "active", displayName: "Mar
         check("...the log and the message say so, and no 'soft booked' notice goes out", !last.includes("Soft booked") && last.filter(a => a === "Booking confirmed").length === 2 && A.w.toasts.some(([t]) => /Confirmed/.test(t)) && A.w.notes.length === 0);
         const C = device(db, BOOKER2); C.load({ ...screen(db, { users: people }), availGrid: [rec("mem", { id: "mem_2026-12", avail: ["10"], soft: ["10"] })] });
         const ok2 = await C.saveDay(C.row("mem"), "10", "", null, []);
-        check("...and a day that was confirmed a moment ago can't be cleared from a screen that doesn't show it", ok2 === false && db.docs["avail/mem_2026-12"].conf.join() === "10" && C.w.toasts.some(([t]) => /was confirmed for that day a moment ago/.test(t)));
+        check("...and a day that was confirmed a moment ago can't be cleared from a screen that doesn't show it", ok2 === false && db.docs["avail/mem_2026-12"].conf.join() === "10" && C.w.toasts.some(([t]) => /changed a moment ago|was confirmed for that day/.test(t)));
     });
     // Taken off a show while someone else puts them on a call the same day
     await section(async () => {
@@ -333,6 +333,79 @@ const people = [{ id: "mem", role: "Member", status: "active", displayName: "Mar
         db.docs["jobs/J2"] = job("New", "10", ["mem"]); db.docs["jobs/J2"].crew[0].st = "C";
         await A2.deleteJob(A2.get("monthJobs")[0]);
         check("a call deleted: the day takes the status of the show the database still has", db.docs["avail/mem_2026-12"].conf.join() === "10" && !db.docs["avail/mem_2026-12"].soft.length && !("jobs/K1" in db.docs));
+    });
+    // ---------- v7.3.4: what an older screen may not do any more ----------
+    const booked = (uid, kind, day) => rec(uid, { avail: [day || "10"], [kind === "C" ? "conf" : "soft"]: [day || "10"] });
+    const st = (db, id) => Object.fromEntries((db.docs["jobs/" + id].crew || []).map(c => [c.uid, c.st || ""]));
+    const withSt = (j, sts) => { j.crew.forEach(c => { c.st = sts[c.uid]; }); return j; };
+    const trio = [...people, { id: "mem3", role: "Member", status: "active", displayName: "Omar", casualId: "C3" }];
+    await section(async () => {       // Confirm all from a screen that shows two of the three
+        const make = () => world({ "avail/mem_2026-12": booked("mem", "S"), "avail/mem2_2026-12": booked("mem2", "S"), "avail/mem3_2026-12": booked("mem3", "S"), "jobs/J1": withSt(job("Gala", "10", ["mem", "mem2"]), { mem: "S", mem2: "S" }) });
+        const add = db => { const j = db.docs["jobs/J1"]; j.crew.push({ uid: "mem3", name: "Omar", casualId: "", role: "ST", st: "S" }); j.crewUids.push("mem3"); j.updatedAt = "later"; };
+        let db = make(), A = device(db, BOOKER), asked = [];
+        A.load(screen(db, { users: trio })); add(db);
+        A.setConfirm(async o => { asked.push(o.message); return false; });
+        await A.setShowStatus(A.get("monthJobs")[0], "C");
+        check("Confirm all: someone added since is shown first, and nothing is saved when the answer is no", asked.length === 1 && /Omar was added/.test(asked[0]) && Object.values(st(db, "J1")).every(x => x === "S") && !db.docs["avail/mem_2026-12"].conf.length && !A.w.toasts.length);
+        A.setConfirm(async () => true);
+        await A.setShowStatus(A.get("monthJobs")[0], "C");
+        check("Confirm all: ...and with yes all three are Confirmed, on the show and on their day, and the message says three", Object.values(st(db, "J1")).join() === "C,C,C" && ["mem", "mem2", "mem3"].every(u => db.docs[`avail/${u}_2026-12`].conf.join() === "10") && A.w.toasts.some(([t]) => /all 3 are Confirmed/.test(t)) && A.w.notes.length === 3);
+        db = make(); A = device(db, BOOKER); A.load(screen(db, { users: trio }));
+        db.docs["avail/mem2_2026-12"] = rec("mem2", { avail: [], withdrawn: ["10"] });
+        await A.setShowStatus(A.get("monthJobs")[0], "C");
+        check("Confirm all: someone who withdrew is left alone and named; the message gives the true count", db.docs["avail/mem2_2026-12"].withdrawn.join() === "10" && st(db, "J1").mem2 === "S" && A.w.toasts.some(([t]) => /1 of 2 is Confirmed/.test(t) && /mem2 withdrew/.test(t)));
+        db = make(); db.docs["avail/mem_2026-12"] = booked("mem", "C"); db.docs["jobs/K1"] = withSt(job("Call", "10", ["mem"], "maint"), { mem: "C" });
+        A = device(db, BOOKER); A.load(screen(db, { users: trio }));
+        await A.setShowStatus(A.get("monthJobs").find(j => j.id === "J1"), "C");
+        check("Confirm all: someone whose day was already Confirmed by a call is told about the show too", A.w.notes.some(n => n.uid === "mem" && n.now === "C"));
+    });
+    await section(async () => {       // Set to not confirmed, with a call confirmed on another device meanwhile
+        const db = world({ "avail/mem_2026-12": booked("mem", "C"), "jobs/J1": withSt(job("Gala", "10", ["mem"]), { mem: "C" }), "jobs/K1": job("Call", "10", [], "maint") });
+        const A = device(db, BOOKER); A.load(screen(db, { users: people }));
+        const k = db.docs["jobs/K1"]; k.crew = [{ uid: "mem", name: "Marcus", role: "ST", st: "C" }]; k.crewUids = ["mem"];
+        await A.setShowStatus(A.get("monthJobs").find(j => j.id === "J1"), "S");
+        check("Set to not confirmed: the day stays Confirmed for the call this screen did not know about", st(db, "J1").mem === "S" && db.docs["avail/mem_2026-12"].conf.join() === "10" && !db.docs["avail/mem_2026-12"].soft.length);
+    });
+    await section(async () => {       // removal from an old screen
+        const db = world({ "avail/mem_2026-12": booked("mem", "C"), "jobs/J1": job("Old", "10", []), "jobs/J2": withSt(job("New", "10", ["mem"]), { mem: "C" }) });
+        const A = device(db, BOOKER); A.load({ ...screen(db, { users: people }), monthJobs: [{ ...job("Old", "10", ["mem"]), id: "J1" }] });
+        const ok = await A.removeFromJob(A.get("monthJobs")[0], "mem", "Marcus"), d = db.docs["avail/mem_2026-12"];
+        check("Remove, from an old screen: a day Confirmed for another show by now stays Confirmed", ok === true && d.conf.join() === "10" && db.docs["jobs/J2"].crewUids.join() === "mem" && A.w.toasts.some(([t]) => /already taken off/.test(t)) && !A.w.notes.length);
+        // the record changes between the look and the save: looked at again
+        const db2 = world({ "avail/mem_2026-12": { ...booked("mem", "S"), updatedAt: "t1" }, "jobs/J1": withSt(job("Gala", "10", ["mem"]), { mem: "S" }), "jobs/K1": job("Call", "10", [], "maint") });
+        const B = device(db2, BOOKER); B.load(screen(db2, { users: people }));
+        const real = B.store.getAll; let n = 0;
+        B.store.getAll = async (...a) => { const r = await real(...a); if (a[0] === "jobs" && !n++) { const k = db2.docs["jobs/K1"]; k.crew = [{ uid: "mem", name: "Marcus", role: "ST", st: "C" }]; k.crewUids = ["mem"]; k.updatedAt = "t2"; Object.assign(db2.docs["avail/mem_2026-12"], { soft: [], conf: ["10"], updatedAt: "t2" }); } return r; };
+        const ok2 = await B.removeFromJob(B.get("monthJobs").find(j => j.id === "J1"), "mem", "Marcus"), d2 = db2.docs["avail/mem_2026-12"];
+        check("Remove: a call confirmed in the same instant keeps the day Confirmed (looked at again)", ok2 === true && n >= 2 && d2.conf.join() === "10" && !d2.soft.length && !db2.docs["jobs/J1"].crewUids.length);
+    });
+    await section(async () => {       // a status change keeps the rest of the crew line
+        const db = world({ "avail/mem_2026-12": booked("mem", "S"), "jobs/J1": withSt(job("Gala", "10", ["mem", "mem2"]), { mem: "S", mem2: "S" }) });
+        const A = device(db, BOOKER); A.load(screen(db, { users: people }));
+        Object.assign(db.docs["jobs/J1"].crew[0], { role: "SE", gear: "x2 HH", ct: [{ from: "03:30", to: "12:00" }], intern: true });
+        const ok = await A.saveDay(A.row("mem"), "10", "C", null, A.get("monthJobs")), e = db.docs["jobs/J1"].crew[0];
+        check("Soft to Confirmed: the role, call times, gear note and Intern tick someone else just saved stay, and so does the order", ok === true && e.uid === "mem" && e.st === "C" && e.role === "SE" && e.gear === "x2 HH" && e.intern === true && e.ct.length === 1 && db.docs["jobs/J1"].crew[1].st === "S");
+        const db2 = world({ "avail/mem_2026-12": booked("mem", "S"), "jobs/J1": withSt(job("Gala", "10", ["mem"]), { mem: "S" }), "jobs/K1": withSt(job("Call", "10", ["mem"], "maint"), { mem: "S" }) });
+        const B = device(db2, BOOKER); B.load(screen(db2, { users: people })); let q = "";
+        B.setConfirm(async o => { q = o.message; return false; });
+        const no = await B.saveDay(B.row("mem"), "10", "C", null, B.get("monthJobs"));
+        check("Soft to Confirmed on a day with a show and a call: asks first and names both; no = nothing saved", no === false && /Gala/.test(q) && /Call/.test(q) && st(db2, "J1").mem === "S" && db2.docs["avail/mem_2026-12"].soft.join() === "10");
+        // the show was swapped on another device
+        const C = device(db2, BOOKER2); C.load(screen(db2, { users: people }));
+        db2.docs["jobs/J3"] = withSt(job("Swapped", "10", ["mem"]), { mem: "C" }); db2.docs["jobs/J1"].crew = []; db2.docs["jobs/J1"].crewUids = [];
+        const no2 = await C.saveDay(C.row("mem"), "10", "", null, C.get("monthJobs"));
+        check("Clear booking from an old screen is refused once their shows changed", no2 === false && db2.docs["avail/mem_2026-12"].soft.join() === "10" && db2.docs["jobs/J3"].crewUids.join() === "mem");
+    });
+    await section(async () => {       // Edit window: Soft, with a call confirmed meanwhile
+        const db = world({ "avail/mem_2026-12": booked("mem", "C"), "jobs/J1": withSt(job("Gala", "10", ["mem"]), { mem: "C" }), "jobs/K1": job("Call", "10", [], "maint") });
+        const A = device(db, BOOKER); A.load(screen(db, { users: people }));
+        const op = A.jobEditOp(A.get("monthJobs").find(j => j.id === "J1"), {}, { mem: { st: "S" } }, []);
+        const k = db.docs["jobs/K1"]; k.crew = [{ uid: "mem", name: "Marcus", role: "ST", st: "C" }]; k.crewUids = ["mem"];
+        await A.freshly(async () => { await op.ready(); await A.commitOps([op]); });
+        check("Edit window, Confirmed to Soft: the day stays Confirmed for a call confirmed meanwhile", st(db, "J1").mem === "S" && db.docs["avail/mem_2026-12"].conf.join() === "10");
+        op.settle({ uid: "mem", f: "st", stored: db.docs["jobs/J1"] }, false);
+        let bad = null; try { await op.ready(); await A.commitOps([op]); } catch (e) { bad = e; }
+        check("Edit window: keeping theirs for the only change does not break the save", bad === null && op.empty());
     });
     // Crew role ticks (Availability > Team): two bookers tick different roles for one person from the same old copy
     await section(async () => {
@@ -376,6 +449,33 @@ const people = [{ id: "mem", role: "Member", status: "active", displayName: "Mar
         const ok = await A.addPersonToJob(A.get("monthJobs")[0], "mem2", "st");
         const d = db.docs["avail/mem2_2026-12"];
         check("booking someone with no month record yet creates it with that day", ok !== false && d && d.soft.join() === "10" && d.avail.join() === "10" && d.uid === "mem2" && d.month === M);
+    });
+
+    // ============================================================ v7.3.4: someone withdrew, or their day changed, while a booker's window was open
+    await section(async () => {
+        const withdrew = async (go, kind = "S") => {
+            const db = world({ "avail/mem_2026-12": booked("mem", kind), "jobs/J1": withSt(job("Gala", "10", ["mem"]), { mem: kind }), "jobs/J2": job("Empty", "10"), "jobs/K1": job("Call", "10", [], "maint") });
+            const A = device(db, BOOKER); A.load(screen(db, { users: people }));
+            Object.assign(db.docs["avail/mem_2026-12"], { soft: [], withdrawn: ["10"], updatedAt: "t9" });
+            const ok = await go(A), d = db.docs["avail/mem_2026-12"];
+            return ok === false && d.withdrawn.join() === "10" && !d.soft.length && !d.conf.length && A.w.notes.length === 0;
+        };
+        const J = (A, id) => A.get("monthJobs").find(j => j.id === id), on = A => A.get("monthJobs").filter(j => j.id === "J1");
+        check("withdrew while the day window was open: Confirmed + Save is refused", await withdrew(A => A.saveDay(A.row("mem"), "10", "C", null, on(A))));
+        check("...adding a call too", await withdrew(A => A.saveDay(A.row("mem"), "10", "S", { job: J(A, "K1"), role: "ST" }, on(A))));
+        check("...and adding a show, when the soft day had none", await withdrew(A => A.saveDay(A.row("mem"), "10", "S", { job: J(A, "J2"), role: "ST" }, [])));
+        // set to Soft elsewhere; the old screen still says Confirmed and adds a Soft call
+        const db = world({ "avail/mem_2026-12": booked("mem", "C"), "jobs/J1": withSt(job("Gala", "10", ["mem"]), { mem: "C" }), "jobs/K1": job("Call", "10", [], "maint") });
+        const A = device(db, BOOKER); A.load(screen(db, { users: people }));
+        db.docs["jobs/J1"].crew[0].st = "S"; db.docs["jobs/J1"].updatedAt = "t9"; Object.assign(db.docs["avail/mem_2026-12"], { conf: [], soft: ["10"], updatedAt: "t9" });
+        const ok = await A.saveDay(A.row("mem"), "10", "S", { job: J(A, "K1"), role: "ST" }, on(A)), d = db.docs["avail/mem_2026-12"];
+        check("set to Soft elsewhere: an old screen that adds a Soft call doesn't make the day Confirmed again", ok === true && d.soft.join() === "10" && !d.conf.length && st(db, "J1").mem === "S" && st(db, "K1").mem === "S");
+        // the call itself was confirmed elsewhere; the old screen adds the same person to it as Soft
+        const db2 = world({ "avail/mem_2026-12": booked("mem", "S"), "jobs/J1": withSt(job("Gala", "10", ["mem"]), { mem: "S" }), "jobs/K1": job("Call", "10", [], "maint") });
+        const B = device(db2, BOOKER); B.load(screen(db2, { users: people }));
+        db2.docs["jobs/K1"] = { ...withSt(job("Call", "10", ["mem"], "maint"), { mem: "C" }), updatedAt: "t9" }; Object.assign(db2.docs["avail/mem_2026-12"], { soft: [], conf: ["10"], updatedAt: "t9" });
+        await B.saveDay(B.row("mem"), "10", "S", { job: J(B, "K1"), role: "ST" }, on(B)); const d2 = db2.docs["avail/mem_2026-12"];
+        check("a call confirmed elsewhere stays Confirmed when an old screen adds the same person to it as Soft", st(db2, "K1").mem === "C" && d2.conf.join() === "10" && !d2.soft.length && db2.docs["jobs/K1"].crew.length === 1);
     });
 
     // ============================================================ K2: notices only after a save went through

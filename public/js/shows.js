@@ -82,7 +82,13 @@ async function loadOlderShows(force, earlier) {
         const cut = all && earlier && showsOldFrom ? showsOldFrom : live, first = firstMonthSeen() && firstMonthSeen() + "-01";
         const from = (d => first > d ? first : d)(all ? addDays(-92, new Date(cut + "T00:00:00Z")) : ""), since = first ? [["showDate", ">=", first]] : [];
         // R4: members load their own older sign-outs and their shows' older shared lists.
-        const fetch = all ? () => store.getAll("shows", { where: [["showDate", ">=", from], ["showDate", "<", cut]] })
+        // v7.3.4: someone who may not see hidden months asks for the older months by name ("" = ordinary sign-outs), as the database wants it
+        const cutM = cut.slice(0, 7), firstM = from ? from.slice(0, 7) : first ? first.slice(0, 7) : "2025-01";
+        const older = []; for (let m = cutM; m >= firstM && older.length < 60; m = addMonths(m, -1)) if (!memberBlind(m)) older.push(m);
+        const byMonth = async w => { const out = []; for (let i = 0; i < older.length; i += 30) out.push(...await store.getAll("shows", { where: [...w, ["month", "in", older.slice(i, i + 30)]] })); return out; };
+        const fetch = limitedLists() && gearMonthsOn() ? async () => (all
+            ? [...await store.getAll("shows", { where: [["month", "==", ""], ["showDate", ">=", from], ["showDate", "<", cut]] }), ...await byMonth([])]
+            : [...await getBounded("shows", { where: [["createdByUid", "==", uid], ["month", "==", ""], ...since, ["showDate", "<", cut]] }, { where: [["createdByUid", "==", uid], ["month", "==", ""]] }), ...await byMonth([["createdByUid", "==", uid]]), ...await byMonth([["crewUids", "array-contains", uid]])]) : all ? () => store.getAll("shows", { where: [["showDate", ">=", from], ["showDate", "<", cut]] })
             : async () => [...await getBounded("shows", { where: [["createdByUid", "==", uid], ...since, ["showDate", "<", cut]] }, { where: [["createdByUid", "==", uid]] }),
                 ...await store.getAll("shows", { where: [["crewUids", "array-contains", uid], ...since, ["showDate", "<", cut]] })];
         const r = await Bundles.cachedList(store, oldKey("shows" + (from ? ":" + from : "")), fetch, force);
@@ -135,7 +141,7 @@ function renderShows() {
             const signing = canSignIn(s), ticking = canTickShow(s), adding = canAddGear(s);
             const ticks = showTickSet(s);
             const crewNames = isJobShow(s) ? showCrewNames(s) : [];
-            body = `<div class="show-body">
+            body = `<div class="show-body">${damagedHtml("shows", s)}
                 <div class="show-items">${(s.items || []).map((it, i) => {
                     if (ticking) return `<label class="show-item ${ticks.has(i) ? "ok" : ""}"><input type="checkbox" data-show="${esc(s.id)}" data-i="${i}" ${ticks.has(i) ? "checked" : ""}>
                         <span>${esc(it.name)}</span><span class="qty">× ${esc(it.qty)}</span></label>`;
@@ -156,7 +162,7 @@ function renderShows() {
         return `<div class="show-card">
             <button type="button" class="show-head" data-show-toggle="${esc(s.id)}" aria-expanded="${!!open}">
                 <span class="chev ${open ? "open" : ""}">▶</span>
-                <span><span class="show-title">${esc(s.title)}</span><br><span class="show-meta">${isJobShow(s) ? `<span class="shared-tag" title="Shared with the show's crew">👥 crew list</span> ` : ""}${fmtDate(s.showDate)}${s.venue ? ` · ${venueTag(s.venue)}` : ""} · ${esc(s.createdByName || s.createdBy)} · ${plural((s.items || []).length, "line")}, ${total} pcs</span></span>
+                <span><span class="show-title">${esc(s.title)}</span><br><span class="show-meta">${isJobShow(s) ? `<span class="shared-tag" title="Shared with the show's crew">👥 crew list</span> ` : ""}${fmtDate(s.showDate)}${s.venue ? ` · ${venueTag(s.venue)}` : ""} · ${esc(s.createdByName || s.createdBy)} · ${plural((s.items || []).length, "line")}, ${total} pcs${damagedLines(s).length ? " (not complete)" : ""}</span></span>
                 <span class="right">${status}</span>
             </button>${body}</div>`;
     }).join("")}</div>` + olderShowsBar();
@@ -165,6 +171,8 @@ function renderShows() {
 $("shows-container").addEventListener("click", async e => {
     const ob = e.target.closest("[data-old-shows]");
     if (ob) return loadOlderShows(ob.dataset.oldShows === "refresh", ob.dataset.oldShows === "earlier");
+    const fix = e.target.closest("[data-fix-lines]");
+    if (fix) return fixDamagedLines("shows", shows.find(s => s.id === fix.dataset.fixLines));
     const t = e.target.closest("[data-show-toggle]");
     if (t) { const id = t.dataset.showToggle; showOpen.has(id) ? showOpen.delete(id) : showOpen.add(id); return renderShows(); }
     const all = e.target.closest("[data-show-all]");
@@ -260,6 +268,7 @@ $("show-mine").addEventListener("change", renderShows);
 
 async function signInShow(s) {
     if (!s || !canSignIn(s)) return;
+    if (damagedLines(s).length) return toast(damagedSay("list", "signed in"), "err", 8000);
     if (forOther(s) && !(await uiConfirm({ title: `Sign in “${s.title}”?`, confirmText: "Continue", message: `You are signing this in for ${s.createdByName || s.createdBy}'s show. Continue? Your name is recorded.` }))) return;
     if (isJobShow(s)) return signInShared(s);
     const ticks = showTickSet(s);
@@ -274,6 +283,7 @@ async function signInShared(s) {
             const fresh = await store.getDoc("shows", s.id);
             if (!fresh) return toast("This sign-out was deleted.", "err");
             if (fresh.status !== "out") return toast(SIGNED_IN_MSG, "err");
+            if (damagedLines(fresh).length) return toast(damagedSay("list", "signed in"), "err", 8000);
             if (await finishSignIn(fresh, (fresh.items || []).map(it => ({ ...it, accounted: !!it.accounted })), true) !== "changed") return;
             toast("The list changed a moment ago. Please check it again.");
         }
@@ -398,7 +408,7 @@ function openNewShow(opts) {
                     const data = {
                         title, titleLower: title.toLowerCase(), showDate: root.querySelector("#sh-date").value || today(), venue,
                         createdByUid: authUser.uid, createdBy: myEmail(), createdByName: myName(), signedOutAt: nowIso(), status: "out",
-                        items, missingCount: 0, history: [{ status: "out", at: nowIso(), by: myEmail() }],
+                        month: job ? job.month : "", items, missingCount: 0, history: [{ status: "out", at: nowIso(), by: myEmail() }],
                         ...(job ? { jobId: job.id, crewUids: (job.crewUids || []).slice() } : {}) };
                     await commitOps([
                         // B7: a show has one list. If someone on the crew started it while this window was open, this gear is added to theirs

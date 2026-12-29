@@ -41,9 +41,10 @@ const CFG = {
 };
 
 // Settings > Release check in the app reads this number.
-const RELEASE = '7.3.2';
+const RELEASE = '7.3.4';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const SKEW_MS = 10 * 60 * 1000;          // clocks a few minutes off: re-check docs saved shortly before a copy
+const CHG_SKEW_MS = 12 * 60 * 1000;      // the same for bookings, whose saves carry the database's own time (chg): only the copy's mark can be off
 
 // ------------------------------------------------------------------ web app (called by the app)
 function doGet() { return json_({ ok: true, service: 'showbase-shows', release: RELEASE }); }
@@ -53,14 +54,18 @@ function doPost(e) {
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     const me = verifyUser_(body.idToken);
-    askedTooOften_(me.uid);
+    const canBook = me.role === 'Admin' || !!(me.perm && me.perm.avail && me.perm.avail.book === true);
+    // someone who can't book only ever changes their own bookings; a Co-Admin may also have changed the colours or a venue, which redraws other months
+    const ownOnly = !canBook && me.role !== 'Co-Admin';
+    askedTooOften_(me.uid, !ownOnly);
     if (body.action === 'summary') return json_(summary_(me, body));
     if (body.action !== 'sync') throw new Error('Unknown action');
-    const months = (Array.isArray(body.months) ? body.months : []).filter(realMonth_).slice(0, 6);   // v7.0: earlier tabs (Oct-Dec 26 and older) are never touched
+    const months = (Array.isArray(body.months) ? body.months : []).filter(realMonth_).filter(function (m, i, all) { return all.indexOf(m) === i; }).slice(0, 6);   // v7.0: earlier tabs (Oct-Dec 26 and older) are never touched
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
     let appSet;
     const failed = [];
+    let own = 0;
     try {
       // v7.1.1: a hidden month (not published in the app) is never drawn, emailed or sent to a phone; if it has a tab already, that is hidden.
       // Read after the wait for the lock, so a month hidden while this was waiting is not drawn any more.
@@ -69,6 +74,13 @@ function doPost(e) {
         // Each month on its own: one that can't be drawn never stops the others, or the emails.
         try {
           if (monthHidden_(m, appSet)) return hideTab_(m, appSet);
+          // v7.3.4: someone who can't book only ever changes their own bookings (a withdrawal): one month at a time, and only a month they are in
+          if (ownOnly) {
+            if (own) return failed.push(m);
+            const mine = monthDoc_(me.uid + '_' + m) || {};
+            if (!list_(mine.soft).length && !list_(mine.conf).length && !list_(mine.withdrawn).length) return;
+            own++;
+          }
           const d = monthData_(m); writeShowsSheet_(m, d.states, d.users, d.docs, appSet);
         } catch (e) { console.error(m + ': ' + ((e && e.stack) || e)); failed.push(m); }
       });
@@ -77,7 +89,6 @@ function doPost(e) {
       lock.releaseLock();
     }
     // Only bookers' changes are emailed (members changing their own days never are).
-    const canBook = me.role === 'Admin' || !!(me.perm && me.perm.avail && me.perm.avail.book === true);
     // A long redraw may have passed a Publish or Hide on the way: what is hidden now is not sent.
     if (canBook && Array.isArray(body.notices) && body.notices.length) appSet = fsGet_('settings/app') || {};
     const notices = (Array.isArray(body.notices) ? body.notices : []).filter(function (x) { return x && !monthHidden_(String(x.month), appSet); }).slice(0, 200);
@@ -99,12 +110,18 @@ function doPost(e) {
 function sayError_(err) { return err && err.name && err.name !== 'Error' ? 'The Shows Sheet script had a problem. It will try again.' : String((err && err.message) || err); }
 function dbFailed_(r) { console.error('Firestore answered ' + r.getResponseCode() + ': ' + r.getContentText()); return new Error('Firestore read failed (' + r.getResponseCode() + ')'); }
 // One person's requests in ten minutes: far above normal use, so nobody can use up the day's reads by asking again and again.
-const ASK_MAX_ = 60;
-function askedTooOften_(uid) {
+const ASK_MAX_ = 60, ASK_MAX_OWN_ = 10, ASK_MAX_OWN_LONG_ = 30;      // the second: Members who can't book; the third: the same, in six hours
+function askedTooOften_(uid, canBook) {
   try {
     const cache = CacheService.getScriptCache(), key = 'ask_' + uid + '_' + Math.floor(Date.now() / 600000), n = (+cache.get(key) || 0) + 1;
     cache.put(key, String(n), 700);
-    if (n > ASK_MAX_) { const e = new Error('Too many requests in a short time. Try again in a few minutes.'); e.tooMany = true; throw e; }
+    let much = n > (canBook ? ASK_MAX_ : ASK_MAX_OWN_);
+    if (!canBook) {
+      const six = 'ask_' + uid + '_h' + Math.floor(Date.now() / 21600000), k = (+cache.get(six) || 0) + 1;
+      cache.put(six, String(k), 21600);
+      much = much || k > ASK_MAX_OWN_LONG_;
+    }
+    if (much) { const e = new Error('Too many requests in a short time. Try again in a few minutes.'); e.tooMany = true; throw e; }
   } catch (e) { if (e && e.tooMany) throw e; /* no cache: nothing is counted */ }
 }
 // Real months only, January 2027 to December 2035. A tab is named by month and two digits of the year, so "2126-10" would be the
@@ -221,13 +238,20 @@ function withBookings_(m, docs) {
     Object.keys(copy.rows).forEach(function (k) { const d = copy.rows[k]; if (d && d.uid) bk[d.uid] = d; });
     let changed;
     // Its index may not be made yet: then the month's bookings are read whole.
-    try { changed = queryWhere_('bookings', [['month', '==', m], ['updatedAt', '>', sinceOf_(copy.mark)]]); }
+    // v7.3.4: a copy that goes by the database's own time is topped up by that time, so a phone with a wrong clock can't hide a booking.
+    try {
+      changed = queryWhere_('bookings', [['month', '==', m], copy.by === 'chg' ? ['chg', '>', { ts: new Date(Date.parse(copy.mark) - CHG_SKEW_MS).toISOString() }]
+        : ['updatedAt', '>', sinceOf_(copy.mark)]]);
+    }
     catch (e) { changed = {}; queryCol_('bookings', 'month', m).forEach(function (d) { if (d.uid) changed[d.uid] = d; }); }
     Object.keys(changed).forEach(function (k) { if (changed[k].uid) bk[changed[k].uid] = changed[k]; });
   } else queryCol_('bookings', 'month', m).forEach(function (d) { if (d.uid) bk[d.uid] = d; });
   Object.keys(bk).forEach(function (uid) { docs[uid] = joinBookings_(docs[uid] || null, bk[uid]); });
   return docs;
 }
+// The month's shows and calls: read once in a run (the Sheet first, then the emails), one read each.
+const jobs_ = {};
+function monthJobs_(m, fresh) { return !fresh && jobs_[m] ? jobs_[m] : (jobs_[m] = queryCol_('jobs', 'month', m)); }
 // One person's month for the emails and phone alerts.
 function monthDoc_(key) {
   const a = fsGet_('avail/' + key);
@@ -275,7 +299,7 @@ function writeShowsSheet_(m, mergedByUid, users, docs, appSet) {
   const book = showsBook_(appSet);
   const y = +m.slice(0, 4), mo = +m.slice(5, 7) - 1, n = daysIn_(m);
   const tab = safeTab_(m);
-  const jobs = queryCol_('jobs', 'month', m).filter(function (j) { return j && /^\d{4}-\d{2}-\d{2}$/.test(j.date || ''); });
+  const jobs = monthJobs_(m, true).filter(function (j) { return j && /^\d{4}-\d{2}-\d{2}$/.test(j.date || ''); });
   // v7.0: colours and hidden months come from the app's Settings (settings/app: sheetColors, publishedMonths), read once in doPost.
   const sc = appSet.sheetColors || {};
   const hexOf = (k, dflt) => /^#[0-9a-fA-F]{6}$/.test(sc[k] || '') ? sc[k] : dflt;
@@ -443,52 +467,107 @@ function reallyChanged_(doc, x, booker) {
   return at >= t - 15 * 60000 && (by === String(booker.email || '').toLowerCase() || at > t);
 }
 
+// ------------------------------------------------------------------ who may be told, and only once (v7.3.4)
+// A message is first claimed (marked "being sent"), then sent, then marked sent. So two requests at the same time, or a run that Google stops
+// half-way, never tell anyone twice. A claim that stays "being sent" longer than a run can last is not sent again: nobody can know whether it
+// went out, so the booker is told to ask that person.
+const RUN_MAX_MS_ = 7 * 60000, KEEP_S_ = 21600;
+function cache_() { try { return CacheService.getScriptCache(); } catch (e) { console.warn('Script cache unavailable: ' + e); return null; } }
+// { mark: 'mine' | 'done' | 'busy' | 'unsure' }
+function claim_(marks) {
+  const out = {}, cache = cache_(), take = {};
+  if (!cache || !marks.length) { marks.forEach(function (k) { out[k] = 'mine'; }); return out; }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const was = cache.getAll(marks) || {};
+    marks.forEach(function (k) {
+      const v = String(was[k] || '');
+      out[k] = !v ? 'mine' : v.charAt(0) !== 's' ? 'done' : Date.now() - (+v.slice(1) || 0) < RUN_MAX_MS_ ? 'busy' : 'unsure';
+      if (out[k] === 'mine') take[k] = 's' + Date.now();
+    });
+    if (Object.keys(take).length) cache.putAll(take, KEEP_S_);
+  } catch (e) { console.warn('Script cache unavailable: ' + e); marks.forEach(function (k) { out[k] = out[k] || 'mine'; }); }
+  finally { lock.releaseLock(); }
+  return out;
+}
+function claimed_(marks, sent) {
+  const cache = cache_(), all = {};
+  if (!cache || !marks.length) return;
+  marks.forEach(function (k) { all[k] = '1'; });
+  try { if (sent) cache.putAll(all, KEEP_S_); else cache.removeAll(marks); } catch (e) { console.warn('Script cache unavailable: ' + e); }
+}
+// Asked again right before each message, because a run can last minutes: is this person still with us?
+function mayTell_(uid) {
+  const u = fsGet_('users/' + uid);
+  if (!u || u.status !== 'active') return null;
+  if (u.accessUntil && u.role !== 'Admin' && new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10) > u.accessUntil) return null;
+  return u;
+}
+// ...and is the notice still what is saved, in a month that is still published?
+const FRESH_MS_ = 20000;
+function stillSo_(uid, notes, docs, readAt) {
+  const app = fsGet_('settings/app') || {};
+  return notes.filter(function (x) {
+    if (monthHidden_(x.month, app)) return false;
+    const key = uid + '_' + x.month;
+    if (Date.now() - readAt[key] > FRESH_MS_) { docs[key] = monthDoc_(key); readAt[key] = Date.now(); }
+    const now = docStates_(docs[key], daysIn_(x.month))[x.day - 1];
+    return now === x.now || (x.now !== 'S' && x.now !== 'C' && now !== 'S' && now !== 'C');
+  });
+}
+
 // ------------------------------------------------------------------ phone notifications (v7.0, Firebase Cloud Messaging, free)
 // Each person opts in once on their phone (the app saves a notification address in prefs/{uid}, 1 write). When a booker changes someone's
 // booking the notice is checked against the saved state like the email is, and ONLY that person gets a short message (about 1 read each).
 // Repeated notices are skipped for 6 hours (script cache) like emails. Nothing is ever written back to the app.
 function pushNotices_(notices, booker) {
-  const byUid = {}, docs = {};
-  let cache = null;
-  try { cache = CacheService.getScriptCache(); } catch (e) { /* no cache: duplicates possible */ }
+  const byUid = {}, docs = {}, readAt = {};
   notices.forEach(function (x) {
     if (!x || !/^[A-Za-z0-9_-]{1,128}$/.test(String(x.uid)) || !/^\d{4}-\d{2}$/.test(String(x.month)) || !(x.day >= 1 && x.day <= 31)) return;
     if (x.uid === booker.uid) return;
     const key = x.uid + '_' + x.month;
-    if (!(key in docs)) docs[key] = monthDoc_(key);
+    if (!(key in docs)) { docs[key] = monthDoc_(key); readAt[key] = Date.now(); }
     const now = docStates_(docs[key], daysIn_(x.month))[x.day - 1];
     if (now !== (x.now === 'S' || x.now === 'C' ? x.now : '-') && !(x.now === '-' && now === 'A')) return;
     if (x.now === '-' && !reallyChanged_(docs[key], x, booker)) return;
     (byUid[x.uid] = byUid[x.uid] || []).push({ month: x.month, day: +x.day, now: now, t: typeof x.t === 'number' ? Math.floor(x.t) : (docs[key] && docs[key].updatedAt) || '' });
   });
-  const out = { sent: 0, noPhone: 0, failed: 0 }, jobsOf = {};
+  const out = { sent: 0, noPhone: 0, failed: 0 };
   Object.keys(byUid).forEach(function (uid) {
-    const prefs = fsGet_('prefs/' + uid);
-    if (!prefs || !prefs.pushToken) { out.noPhone++; return; }
-    const mark = 'pk_' + uid + '|' + byUid[uid].map(function (x) { return [x.month, x.day, x.now, x.t].join(':'); }).join(',');
-    const markKey = mark.length > 240 ? mark.slice(0, 240) : mark;
-    try { if (cache && cache.get(markKey)) return; } catch (e) { /* ignore */ }
-    const m = byUid[uid][0].month, date = m + '-' + ('0' + byUid[uid][0].day).slice(-2);
-    const when = Utilities.formatDate(new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, byUid[uid][0].day), Session.getScriptTimeZone(), 'EEE d MMM');
-    const what = byUid[uid][0].now === 'S' ? 'Soft booked' : byUid[uid][0].now === 'C' ? 'Confirmed' : 'Booking cancelled';
-    const jobs = ['S', 'C'].indexOf(byUid[uid][0].now) < 0 ? [] : (jobsOf[m] = jobsOf[m] || queryCol_('jobs', 'month', m)).filter(function (j) { return j.date === date && (j.crewUids || []).indexOf(uid) >= 0; });
-    const body = what + ': ' + when + (jobs.length ? ' - ' + jobs.map(function (j) { return j.title; }).join(' + ') : '') + (byUid[uid].length > 1 ? ' (+' + (byUid[uid].length - 1) + ' more)' : '');
+    let forget = function () {}, asked = false;
+    // each person on their own: an answer that fails to come for one never stops the others
     try {
+      const prefs = fsGet_('prefs/' + uid);
+      if (!prefs || !prefs.pushToken) { out.noPhone++; return; }
+      const mark = 'pk_' + uid + '|' + byUid[uid].map(function (x) { return [x.month, x.day, x.now, x.t].join(':'); }).join(',');
+      const markKey = mark.length > 240 ? mark.slice(0, 240) : mark;
+      if (claim_([markKey])[markKey] !== 'mine') return;
+      forget = function () { claimed_([markKey], false); };
+      if (!mayTell_(uid)) return forget();
+      byUid[uid] = stillSo_(uid, byUid[uid], docs, readAt);
+      if (!byUid[uid].length) return forget();
+      const m = byUid[uid][0].month, date = m + '-' + ('0' + byUid[uid][0].day).slice(-2);
+      const when = Utilities.formatDate(new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, byUid[uid][0].day), Session.getScriptTimeZone(), 'EEE d MMM');
+      const what = byUid[uid][0].now === 'S' ? 'Soft booked' : byUid[uid][0].now === 'C' ? 'Confirmed' : 'Booking cancelled';
+      const jobs = ['S', 'C'].indexOf(byUid[uid][0].now) < 0 ? [] : monthJobs_(m).filter(function (j) { return j.date === date && (j.crewUids || []).indexOf(uid) >= 0; });
+      const body = what + ': ' + when + (jobs.length ? ' - ' + jobs.map(function (j) { return j.title; }).join(' + ') : '') + (byUid[uid].length > 1 ? ' (+' + (byUid[uid].length - 1) + ' more)' : '');
+      asked = true;
       const r = UrlFetchApp.fetch('https://fcm.googleapis.com/v1/projects/' + CFG.FIREBASE_PROJECT_ID + '/messages:send', {
         method: 'post', contentType: 'application/json', muteHttpExceptions: true,
         headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
         payload: JSON.stringify({ message: { token: prefs.pushToken, data: { title: 'Your bookings were updated', body: body.slice(0, 160), url: CFG.APP_URL ? CFG.APP_URL + '#availability' : '' }, webpush: { headers: { Urgency: 'high', TTL: '3600' } } } })
       });
-      if (r.getResponseCode() >= 200 && r.getResponseCode() < 300) { out.sent++; try { if (cache) cache.put(markKey, '1', 21600); } catch (e) { /* ignore */ } }
-      else { out.failed++; console.warn('Push refused (' + r.getResponseCode() + '): ' + r.getContentText().slice(0, 200)); }
-    } catch (e) { out.failed++; console.warn('Push failed: ' + ((e && e.message) || e)); }
+      if (r.getResponseCode() >= 200 && r.getResponseCode() < 300) { out.sent++; claimed_([markKey], true); }
+      else { out.failed++; forget(); console.warn('Push refused (' + r.getResponseCode() + '): ' + r.getContentText().slice(0, 200)); }
+    } catch (e) { out.failed++; if (!asked) forget(); /* asked but no answer: it may have arrived, so it stays claimed */ console.warn('Push failed: ' + ((e && e.message) || e)); }
   });
   return out;
 }
 
 // ------------------------------------------------------------------ email (only when switched on in the app)
 // notices come from the booker's app; each is checked against the person's saved availability first.
-// Returns { sent, unsent, quotaOut, unsentNames, repeat } (people, one email each; quotaOut = not sent because the
+// Returns { sent, unsent, quotaOut, unsentNames, repeat, busy, unsure } (people, one email each; quotaOut = not sent because the
 // daily limit was already used up; repeat = notices already emailed), or null when emails are switched off.
 // A notice already emailed is not emailed again: the app re-sends its notices when a reply is lost. Each sent
 // notice is remembered for 6 hours in the script cache. The key carries the time the booker's app made the notice
@@ -498,16 +577,14 @@ function pushNotices_(notices, booker) {
 function emailNotices_(notices, booker) {
   const s = fsGet_('settings/availability');
   if (!s || s.emailOnBooking !== true) return null;
-  const res = { sent: 0, unsent: 0, quotaOut: 0, unsentNames: [], repeat: 0 };
-  const missed = u => { res.unsent++; if (res.unsentNames.length < 20) res.unsentNames.push(u.displayName || String(u.email).split('@')[0]); };
-  const byUid = {}, docs = {}, jobsOf = {}, marks = [];
-  let cache = null;
-  try { cache = CacheService.getScriptCache(); } catch (e) { console.warn('Script cache unavailable: ' + e); }
+  const res = { sent: 0, unsent: 0, quotaOut: 0, unsentNames: [], repeat: 0, busy: 0, unsure: 0, unsureNames: [] };
+  const missed = u => { res.unsent++; if (res.unsentNames.length < 20) res.unsentNames.push(nameOf_(u)); };
+  const byUid = {}, docs = {}, readAt = {}, marks = [];
   notices.forEach(function (x) {
     if (!x || !/^[A-Za-z0-9_-]{1,128}$/.test(String(x.uid)) || !/^\d{4}-\d{2}$/.test(String(x.month)) || !(x.day >= 1 && x.day <= 31)) return;
     if (x.uid === booker.uid) return;                                  // your own change
     const key = x.uid + '_' + x.month;
-    if (!(key in docs)) docs[key] = monthDoc_(key);
+    if (!(key in docs)) { docs[key] = monthDoc_(key); readAt[key] = Date.now(); }
     const now = docStates_(docs[key], daysIn_(x.month))[x.day - 1];
     if (now !== (x.now === 'S' || x.now === 'C' ? x.now : '-') && !(x.now === '-' && now === 'A')) return;   // not what's saved: ignore
     if (x.now === '-' && !reallyChanged_(docs[key], x, booker)) return;       // "cancelled" for a booking nobody touched
@@ -517,22 +594,35 @@ function emailNotices_(notices, booker) {
     if (mark) marks.push(mark);
     (byUid[x.uid] = byUid[x.uid] || []).push({ month: x.month, day: +x.day, now: now, mark: mark });
   });
-  let done = {};
-  try { done = cache && marks.length ? cache.getAll(marks) || {} : {}; } catch (e) { console.warn('Script cache unavailable: ' + e); }
+  let off = false;
   Object.keys(byUid).forEach(function (uid) {
-    const keep = byUid[uid].filter(function (x) { return !(x.mark && done[x.mark]); });
-    res.repeat += byUid[uid].length - keep.length;
-    if (keep.length) byUid[uid] = keep; else delete byUid[uid];
-  });
-  Object.keys(byUid).forEach(function (uid) {
-    const u = fsGet_('users/' + uid);
-    if (!u || !u.email || /@/.test(u.email) === false || u.email.toLowerCase().endsWith('@' + CFG.USERNAME_DOMAIN)) return;
-    if (MailApp.getRemainingDailyQuota() < 1) { console.warn('Email quota used up for today'); res.quotaOut++; return missed(u); }
-    const lines = byUid[uid].map(function (x) {
-      if (!jobsOf[x.month]) jobsOf[x.month] = queryCol_('jobs', 'month', x.month);
-      return bookingLine_(uid, x.month, x.day, x.now, jobsOf[x.month]);
-    });
+    // Claimed person by person, just before the email: if Google stops this run, only the person being emailed at that moment is uncertain.
+    let state;
+    try { state = claim_(byUid[uid].map(function (x) { return x.mark; }).filter(Boolean)); }
+    catch (e) { console.warn('Booking email waits: ' + e); res.busy += byUid[uid].length; return; }      // the lock was not free: the app asks again
+    const keep = byUid[uid].filter(function (x) { return !x.mark || state[x.mark] === 'mine'; });
+    if (byUid[uid].some(function (x) { return x.mark && state[x.mark] === 'unsure'; })) {
+      const who = activePeople_()[uid];
+      res.unsure++; if (res.unsureNames.length < 20 && who) res.unsureNames.push(nameOf_(who));
+    }
+    // an earlier request has claimed it and may still be sending: the app keeps the notice and asks again, until it is known what became of it
+    const busy = byUid[uid].filter(function (x) { return x.mark && state[x.mark] === 'busy'; }).length;
+    res.busy += busy;
+    res.repeat += byUid[uid].length - keep.length - busy;
+    if (!keep.length) return;
+    byUid[uid] = keep;
+    const mine = keep.map(function (x) { return x.mark; }).filter(Boolean), forget = function () { claimed_(mine, false); };
+    let u, asked = false;
     try {
+      // Asked again for each person: the switch, the person, and what is saved now.
+      if (!off && (fsGet_('settings/availability') || {}).emailOnBooking !== true) off = true;
+      u = off ? null : mayTell_(uid);
+      if (!u || !u.email || /@/.test(u.email) === false || u.email.toLowerCase().endsWith('@' + CFG.USERNAME_DOMAIN)) return forget();
+      if (MailApp.getRemainingDailyQuota() < 1) { console.warn('Email quota used up for today'); res.quotaOut++; forget(); return missed(u); }
+      byUid[uid] = stillSo_(uid, byUid[uid], docs, readAt);
+      if (!byUid[uid].length) return forget();
+      const lines = byUid[uid].map(function (x) { return bookingLine_(uid, x.month, x.day, x.now, monthJobs_(x.month)); });
+      asked = true;
       MailApp.sendEmail({
         to: u.email,
         subject: 'Your bookings were updated (' + byUid[uid].length + ')',   // a number only: nothing typed by people
@@ -540,16 +630,18 @@ function emailNotices_(notices, booker) {
           (CFG.APP_URL ? '<p><a href="' + html_(CFG.APP_URL) + '#availability">Open your availability</a></p>' : '') +
           '<p style="color:#888">Sent automatically by Showbase.</p>'
       });
-      res.sent++;
-      const sentMarks = {};
-      byUid[uid].forEach(function (x) { if (x.mark) sentMarks[x.mark] = '1'; });
-      try { if (cache && Object.keys(sentMarks).length) cache.putAll(sentMarks, 21600); } catch (e) { console.warn('Script cache unavailable: ' + e); }
     } catch (err) {
-      // e.g. the daily limit ran out mid-batch. Count it and carry on: failing the whole request would make the
-      // app send it again and email the people already emailed.
+      // The database did not answer before the email was even tried: the app keeps the notice and asks again. (A notice without a mark can't be
+      // recognised when it comes again, so that one is only counted.)
+      if (!asked && mine.length === keep.length) { console.warn('Booking email waits: ' + ((err && err.message) || err)); forget(); res.busy += mine.length; return; }
+      // Google refused the email itself, e.g. the daily limit ran out mid-batch. Count it and carry on: failing the whole request
+      // would make the app send it again.
       console.warn('Booking email not sent: ' + ((err && err.message) || err));
-      missed(u);
+      forget();
+      return missed(u || activePeople_()[uid] || {});
     }
+    res.sent++;
+    claimed_(mine, true);
   });
   return res;
 }
@@ -561,20 +653,25 @@ function bookingLine_(uid, m, day, now, jobs) {
   const what = now === 'S' ? 'Soft booked' : now === 'C' ? 'Confirmed' : 'Booking cancelled';
   const date = m + '-' + ('0' + day).slice(-2);
   const mine = (now === 'S' || now === 'C') ? jobs.filter(function (j) { return j.date === date && (j.crewUids || []).indexOf(uid) >= 0; }) : [];
+  const st = function (j) { const c = list_(j.crew).filter(function (x) { return x.uid === uid; })[0] || {}; return c.st === 'S' || c.st === 'C' ? c.st : now; };
+  const each = mine.some(function (j) { return st(j) !== now; });      // v7.3.4: not all the same: say it for each show or call
   const detail = mine.map(function (j) {
     const c = list_(j.crew).filter(function (x) { return x.uid === uid; })[0] || {}, role = c.role || '';
     const own = list_(c.ct).map(function (w) { return (w.label ? w.label + ' ' : '') + hm_(w.from) + '-' + hm_(w.to); }).join(', ');
-    return j.title + ', ' + hm_(j.start) + (j.end ? '-' + hm_(j.end) : '') + (j.venue ? ' @ ' + j.venue : '') + (role ? ' (you: ' + role + (c.intern ? ', intern' : '') + ')' : '') + (own ? ' - your call: ' + own : '') + (c.gear ? ' - gear: ' + c.gear : '');
+    return j.title + ', ' + hm_(j.start) + (j.end ? '-' + hm_(j.end) : '') + (j.venue ? ' @ ' + j.venue : '') + (role ? ' (you: ' + role + (c.intern ? ', intern' : '') + ')' : '') + (own ? ' - your call: ' + own : '') + (c.gear ? ' - gear: ' + c.gear : '') + (each ? ' - ' + (st(j) === 'C' ? 'Confirmed' : 'Soft booked') : '');
   }).join('; ');
-  return '<li><b>' + html_(when) + '</b> - ' + what + (detail ? ': ' + html_(detail) : '') + '</li>';
+  return '<li><b>' + html_(when) + '</b> - ' + (each ? 'Your bookings' : what) + (detail ? ': ' + html_(detail) : '') + '</li>';
 }
 
-// v7.3: "Email each person one summary" at Publish. { action: "summary", idToken, month: "2027-01", run }
+// v7.3: "Email each person one summary" at Publish. { action: "summary", idToken, month: "2027-01", run, retry }
 // One email per booked person with all their days in the month from today on. Asked for only by someone who may publish, and sent only
-// while booking emails are switched on and the month is published. run = which Publish it belongs to: who was emailed is kept in the
-// script's own properties under it, so asking again (a lost reply, or "Send the rest" the next day) never emails anyone twice.
-// Answers { ok, sent, more, left, names }: more = ask again straight away; left / names = not emailed, the daily limit is used up.
-const SUMMARY_AT_ONCE_ = 40;
+// while booking emails are switched on and the month is published. run = which Publish it belongs to. Who was emailed is kept in the script's own
+// properties: "being sent" before the email, "sent" after it. Asking again (a lost reply, or "Send the rest" the next day) reaches only those
+// still waiting; retry also tries the addresses Google refused. Nobody can know about an email that was stopped in the middle, so it is never
+// sent again: the reply names that person.
+// Answers { ok, sent, more, left, names, failed, unsure, hidden }: more = ask again straight away; left / names = not emailed, the daily limit is
+// used up; failed / unsure = names; hidden = the month was hidden on the way, so it stopped.
+const SUMMARY_AT_ONCE_ = 40, SUMMARY_PARTS_ = 8;
 function summary_(me, body) {
   const m = String(body.month || ''), run = Math.floor(+body.run) || 0, av = (me.perm && me.perm.avail) || {};
   if (!(me.role === 'Admin' || (me.role === 'Co-Admin' && av.book === true && av.publish === true))) throw new Error('Not allowed');
@@ -586,47 +683,68 @@ function summary_(me, body) {
   lock.waitLock(30000);                      // two requests at once would email the same people
   try {
     const props = PropertiesService.getScriptProperties(), key = 'summary_' + m;
-    let was = null;
-    try { was = JSON.parse(props.getProperty(key) || 'null'); } catch (e) { /* unreadable: a new list */ }
+    const read = function (k) { try { return JSON.parse(props.getProperty(k) || 'null'); } catch (e) { return null; /* unreadable: a new list */ } };
+    const was = read(key);
     if (was && was.run > run) return { ok: true, sent: 0, left: 0, names: [] };     // a later Publish has taken over
-    const done = was && was.run === run ? was.done : [], short = function (uid) { return uid.slice(0, 8); };
-    const keep = function () { props.setProperty(key, JSON.stringify({ run: run, done: done })); };
+    // The list is kept in parts, because one property holds little. Each part says which run it belongs to. A list begun by the script
+    // before 7.3.4 (done: the first 8 letters of each person) still counts for its own run.
+    const oldDone = was && was.run === run && Array.isArray(was.done) ? was.done : [], parts = [];
+    if (!was || was.run !== run) props.setProperty(key, JSON.stringify({ run: run }));
+    for (let i = 0; i < SUMMARY_PARTS_; i++) { const p = read(key + '_' + i); parts.push(p && p.run === run && p.st ? p.st : {}); }
+    const partOf = function (uid) { let h = 0; for (let i = 0; i < uid.length; i++) h = (h * 31 + uid.charCodeAt(i)) % 100003; return h % SUMMARY_PARTS_; };
+    const stateOf = function (uid) { return parts[partOf(uid)][uid] || (oldDone.indexOf(uid.slice(0, 8)) >= 0 ? '1' : ''); };
+    const mark = function (uid, st) { const i = partOf(uid); if (st) parts[i][uid] = st; else delete parts[i][uid]; props.setProperty(key + '_' + i, JSON.stringify({ run: run, st: parts[i] })); };
     const data = monthData_(m), now = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
-    const due = Object.keys(data.states).map(function (uid) {
+    const names = function (list) { return list.slice(0, 20).map(function (x) { return nameOf_(x.u); }); };
+    const everyone = Object.keys(data.states).map(function (uid) {
       const days = data.states[uid].split('').map(function (st, i) { return { day: i + 1, st: st }; })
         .filter(function (x) { return (x.st === 'S' || x.st === 'C') && m + '-' + ('0' + x.day).slice(-2) >= now; });
       return { uid: uid, u: data.users[uid], days: days };
     }).filter(function (x) {
       const mail = x.u && String(x.u.email || '');
-      return x.days.length && mail && /@/.test(mail) && !mail.toLowerCase().endsWith('@' + CFG.USERNAME_DOMAIN) && x.uid !== me.uid && done.indexOf(short(x.uid)) < 0;
+      return x.days.length && mail && /@/.test(mail) && !mail.toLowerCase().endsWith('@' + CFG.USERNAME_DOMAIN) && x.uid !== me.uid;
     });
-    if (!due.length) return { ok: true, sent: 0, left: 0, names: [] };
-    const jobs = queryCol_('jobs', 'month', m), title = MONTHS[+m.slice(5, 7) - 1] + ' ' + m.slice(0, 4);
-    let sent = 0, stop = false;
-    for (let i = 0; i < due.length && sent < SUMMARY_AT_ONCE_; i++) {
-      if (MailApp.getRemainingDailyQuota() < 1) { stop = true; break; }
+    // Only one run at a time gets here (the lock), so "being sent" now means that an earlier one was stopped in the middle.
+    everyone.forEach(function (x) { if (stateOf(x.uid) === 's') mark(x.uid, 'u'); });
+    const due = everyone.filter(function (x) { const st = stateOf(x.uid); return !st || (st === 'f' && body.retry === true); });
+    const answer = function (o) {
+      const bad = everyone.filter(function (x) { return stateOf(x.uid) === 'f'; }), un = everyone.filter(function (x) { return stateOf(x.uid) === 'u'; });
+      if (bad.length) o.failed = names(bad);
+      if (un.length) o.unsure = names(un);
+      return o;
+    };
+    if (!due.length) return answer({ ok: true, sent: 0, left: 0, names: [] });
+    const jobs = monthJobs_(m, true), title = MONTHS[+m.slice(5, 7) - 1] + ' ' + m.slice(0, 4);
+    let sent = 0, stop = false, hidden = false;
+    for (let i = 0; i < due.length && i < SUMMARY_AT_ONCE_; i++) {
       const x = due[i];
+      // Asked again before every email: still published, still switched on, and the person still with us?
+      if (monthHidden_(m, fsGet_('settings/app') || {})) { hidden = true; break; }
+      if ((fsGet_('settings/availability') || {}).emailOnBooking !== true) return answer({ ok: true, off: true, sent: sent, left: 0, names: [] });
+      const u = mayTell_(x.uid);
+      if (!u || !/@/.test(String(u.email || ''))) { x.gone = true; continue; }
+      if (MailApp.getRemainingDailyQuota() < 1) { stop = true; break; }
+      mark(x.uid, 's');
       try {
         MailApp.sendEmail({
-          to: x.u.email,
+          to: u.email,
           subject: 'Your bookings for ' + title + ' (' + x.days.length + ')',
-          htmlBody: '<p>Hi ' + html_(x.u.displayName || '') + ',</p><p>' + title + ' is published. Your bookings:</p><ul>' +
+          htmlBody: '<p>Hi ' + html_(u.displayName || '') + ',</p><p>' + title + ' is published. Your bookings:</p><ul>' +
             x.days.map(function (d) { return bookingLine_(x.uid, m, d.day, d.st, jobs); }).join('') + '</ul>' +
             (CFG.APP_URL ? '<p><a href="' + html_(CFG.APP_URL) + '#availability">Open your availability</a></p>' : '') +
             '<p style="color:#888">Sent automatically by Showbase.</p>'
         });
-        sent++; x.sent = true; done.push(short(x.uid));
-        if (sent % 5 === 0) keep();
       } catch (err) {
         console.warn('Summary email not sent: ' + ((err && err.message) || err));
-        if (MailApp.getRemainingDailyQuota() < 1) { stop = true; break; }
-        x.sent = true; done.push(short(x.uid));      // an address Google refuses is not tried for ever
+        if (MailApp.getRemainingDailyQuota() < 1) { mark(x.uid, ''); stop = true; break; }
+        x.sent = true; mark(x.uid, 'f');                 // an address Google refuses: named in the reply, tried again only when asked
+        continue;
       }
+      sent++; x.sent = true; mark(x.uid, '1');
     }
-    keep();
-    const rest = due.filter(function (x) { return !x.sent; });
-    return { ok: true, sent: sent, more: !stop && rest.length > 0, left: stop ? rest.length : 0,
-      names: stop ? rest.slice(0, 20).map(function (x) { return x.u.displayName || String(x.u.email).split('@')[0]; }) : [] };
+    const rest = due.filter(function (x) { return !x.sent && !x.gone; });
+    return answer({ ok: true, sent: sent, more: !stop && !hidden && rest.length > 0, left: stop || hidden ? rest.length : 0,
+      names: stop || hidden ? names(rest) : [], hidden: hidden || undefined });
   } finally {
     lock.releaseLock();
   }
@@ -669,7 +787,7 @@ function listUsers_() {
 
 function queryWhere_(col, filters) {
   const OPS = { '==': 'EQUAL', '>': 'GREATER_THAN' };
-  const ff = filters.map(function (f) { return { fieldFilter: { field: { fieldPath: f[0] }, op: OPS[f[1]], value: { stringValue: f[2] } } }; });
+  const ff = filters.map(function (f) { return { fieldFilter: { field: { fieldPath: f[0] }, op: OPS[f[1]], value: f[2] && f[2].ts ? { timestampValue: f[2].ts } : { stringValue: f[2] } } }; });
   const r = UrlFetchApp.fetch(FS_BASE() + ':runQuery', {
     method: 'post', contentType: 'application/json', headers: auth_(), muteHttpExceptions: true,
     payload: JSON.stringify({ structuredQuery: { from: [{ collectionId: col }],

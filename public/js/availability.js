@@ -52,6 +52,8 @@ const monthsAhead = () => (window.APP_CONFIG && window.APP_CONFIG.availMonthsAhe
 // because Google's daily email limit was already used up; others failed for a reason it can't be sure of.
 // An older script's reply has no "emails" field, so nothing is shown.
 function bookingMailNotice(e) {
+    const un = e && Number(e.unsure), who0 = un > 0 && Array.isArray(e.unsureNames) ? e.unsureNames.filter(x => typeof x === "string" && x).slice(0, 5).join(", ") : "";
+    if (un > 0) toast(`${plural(un, "booking email")} may or may not have gone out${who0 ? ` (${who0})` : ""}: Google stopped in the middle. It is not sent again, so please ask them yourself.`, "err", Infinity);
     const n = e && Number(e.unsent);
     if (!(n > 0)) return;
     const names = (Array.isArray(e.unsentNames) ? e.unsentNames : []).filter(x => typeof x === "string" && x).slice(0, 5);
@@ -212,11 +214,19 @@ const Roster = (() => {
             bookingMailNotice(out.emails);
             // v7.3.2: months the script could not draw this time (the others, and the emails, are done) are asked for again
             const undone = (Array.isArray(out.failed) ? out.failed : []).filter(m => batch.months.includes(m) || hid.includes(m));
+            // v7.3.4: an earlier request with the same notices has not finished, or the database did not answer for someone: the notices stay here
+            // until it is known what became of them (those already emailed are recognised)
+            const busy = !!(out.emails && out.emails.busy > 0);
+            if (busy) {
+                notices = merge(batch.notices, notices);
+                batch.notices.forEach(n => { if (!hides.has(n.month)) pending.add(n.month); });
+            }
             if (undone.length) {
                 undone.forEach(m => { if (hid.includes(m)) { if (!pending.has(m)) hides.add(m); } else if (!hides.has(m)) pending.add(m); });
                 remember();
                 return failedTry(new Error(`Not drawn: ${undone.join(", ")}`));
             }
+            if (busy) { remember(); return failedTry(new Error("Some booking emails still have to be sent")); }
             tries = 0; stopped = false; showsSheetBar(null);
             remember();                 // sent: forget it (or keep only what was pushed meanwhile)
             if ((pending.size || hides.size) && !timer) schedule(0);   // more than 6 months were waiting
@@ -342,6 +352,11 @@ const Hidden = (() => {
             return made.flatMap(w => w.col === "avail" ? writes(o.place && !w.place ? { ...w, place: o.place } : w, own.get(w.id), draft.get(w.id)) : [w]);
         } };
     }
+    // One person's month as it is stored now, in the shape a booking save sees it (2 reads from January 2027 on, 1 before).
+    async function record(id) {
+        const m = idParts(id).month, a = await store.getDoc("avail", id);
+        return m >= PUBLISH_FROM && await check() ? join(a, await store.getDoc(COL, id), id) : a;
+    }
     async function split(ops) {
         const away = o => o.book && o.book >= PUBLISH_FROM;
         return ops.some(away) && await check() ? ops.map(o => away(o) ? wrap(o) : o) : ops;
@@ -399,7 +414,7 @@ const Hidden = (() => {
         }
         return { month: m, before, after: count(await both()), filled: todo.length, twice };
     }
-    return { COL, check, isOn: () => ready, join, split, move, save, prepare, reset() { on = null; ready = false; } };
+    return { COL, check, isOn: () => ready, join, record, split, move, save, prepare, reset() { on = null; ready = false; } };
 })();
 
 // Everyone's records of one month, for bookers: one saved copy of the whole month + only the docs changed since
@@ -419,7 +434,7 @@ function watchBookMonth(m, cb, onErr) {
         if (stopped) return;
         const got = rows => { apart = rows; send(); };
         if (!on) return got([]);
-        offApart = Bundles.watchCopy(store, { copyCol: "bookingMonths", copyId: m, liveCol: Hidden.COL, where: [["month", "==", m]], canWrite: opts.canWrite, extra: { month: m } }, got, err => {
+        offApart = Bundles.watchCopy(store, { copyCol: "bookingMonths", copyId: m, liveCol: Hidden.COL, where: [["month", "==", m]], canWrite: opts.canWrite, extra: { month: m }, byChg: Release.booksStamped() }, got, err => {
             if (!err || err.code !== "failed-precondition" || stopped) return failed(err);
             // its index is not there yet: the plain question, which needs none
             const old = offApart; if (old) old();
@@ -643,7 +658,7 @@ function publishBarHtml(m) {
 const mayPublish = () => can("avail", "publish") && can("shows", "viewAll");
 // v7.3: "Email each person one summary", a tick beside Publish: off every time, and only with booking emails switched on. The Shows script
 // writes one email per booked person with all their days in the month. Google limits how many a day; who is left over is kept on this device
-// with a button to send the rest (the script remembers who already got theirs, so nobody gets it twice).
+// with a button to send the rest (the script remembers who already got theirs).
 const Summary = (() => {
     const KEY = "sb_summary_left", mailsOn = () => !!(settings.availability && settings.availability.emailOnBooking);
     let want = false, busy = false;
@@ -655,16 +670,16 @@ const Summary = (() => {
     const tickHtml = () => `<label class="check-inline av-summary"><input type="checkbox" id="av-summary" ${want && mailsOn() ? "checked" : ""} ${mailsOn() ? "" : "disabled"}> Email each person one summary${mailsOn() ? "" : ` <span class="muted small">(booking emails are off)</span>`}</label>`;
     const leftHtml = (m, pub) => {
         const l = saved()[m];
-        return !l || !pub ? "" : `<div class="small">✉ ${!l.n ? "The summary emails for this month did not finish." : `${plural(l.n, "person")} did not get the summary email yet${l.names.length ? `: ${esc(l.names.join(", "))}${l.n > l.names.length ? " and others" : ""}` : ""}. Google's daily limit starts again tomorrow.`} <button type="button" class="btn btn-sm" data-av-summary="${esc(m)}" ${busy ? "disabled" : ""}>${busy ? "Sending…" : "Send the rest"}</button> <button type="button" class="link-btn" data-av-summary-drop="${esc(m)}">Don't send</button></div>`;
+        return !l || !pub ? "" : `<div class="small">✉ ${!l.n ? "The summary emails for this month did not finish." : `${plural(l.n, "person")} did not get the summary email yet${l.names.length ? `: ${esc(l.names.join(", "))}${l.n > l.names.length ? " and others" : ""}` : ""}. ${l.bad ? "Google refused the address: check it first." : "Google's daily limit starts again tomorrow."}`} <button type="button" class="btn btn-sm" data-av-summary="${esc(m)}" ${busy ? "disabled" : ""}>${busy ? "Sending…" : "Send the rest"}</button> <button type="button" class="link-btn" data-av-summary-drop="${esc(m)}">Don't send</button></div>`;
     };
     // run = which Publish this belongs to; the script starts a new list of "already emailed" for a new one
-    async function send(m, run) {
+    async function send(m, run, retry) {
         if (busy) return;
         busy = true; renderAvailability();
         let sent = 0, out = null;
         try {
             for (let i = 0; i < 20; i++) {          // up to 40 people a request, so the script never runs out of time
-                out = await post({ action: "summary", month: m, run });
+                out = await post({ action: "summary", month: m, run, ...(retry && !i ? { retry: true } : {}) });
                 if (!out || !out.ok) throw new Error((out && out.error) || "The Shows script did not answer.");
                 if (out.demo) { toast("Demo: no emails are sent. In the real app each booked person gets one email."); keep(m, null); break; }
                 sent += out.sent || 0;
@@ -672,16 +687,21 @@ const Summary = (() => {
             }
             if (out && !out.demo) {
                 if (out.off) toast("Booking emails are switched off, so no summary was sent.", "err");
+                else if (out.hidden) { keep(m, null); toast(`${plural(sent, "summary email")} sent, then the month was hidden, so the others were stopped.`, "err", 10000); }
                 else if (out.left) { keep(m, { run, n: out.left, names: (out.names || []).slice(0, 12) }); toast(`${plural(sent, "summary email")} sent. ${plural(out.left, "person")} not emailed: Google's daily limit is used up. Send the rest tomorrow.`, "err", 10000); }
-                else { keep(m, null); toast(`${plural(sent, "summary email")} sent`); }
+                else {
+                    const bad = Array.isArray(out.failed) ? out.failed : [], unsure = Array.isArray(out.unsure) ? out.unsure : [];
+                    keep(m, bad.length ? { run, n: bad.length, names: bad.slice(0, 12), bad: true } : null);
+                    toast(`${plural(sent, "summary email")} sent${bad.length ? `. Google refused ${plural(bad.length, "address")}: ${bad.join(", ")}` : ""}${unsure.length ? `. Not sure about ${unsure.join(", ")}: Google stopped in the middle, so it is not sent again. Please ask them` : ""}`, bad.length || unsure.length ? "err" : undefined, bad.length || unsure.length ? 15000 : undefined);
+                }
             }
         } catch (er) {
             keep(m, { run, n: 0, names: [] });
-            toast(`The summary emails stopped: ${friendlyError(er)} Press “Send the rest” to go on. Nobody gets it twice.`, "err", 10000);
+            toast(`The summary emails stopped: ${friendlyError(er)} Press “Send the rest” to go on. Whoever already got it is left out.`, "err", 10000);
         }
         busy = false; renderAvailability();
     }
-    return { tickHtml, leftHtml, send, tick: on => { want = on; }, take: () => { const w = want && mailsOn(); want = false; return w; }, rest: m => { const l = saved()[m]; if (l) return send(m, l.run); }, drop: m => { keep(m, null); renderAvailability(); } };
+    return { tickHtml, leftHtml, send, tick: on => { want = on; }, take: () => { const w = want && mailsOn(); want = false; return w; }, rest: m => { const l = saved()[m]; if (l) return send(m, l.run, true); }, drop: m => { keep(m, null); renderAvailability(); } };
 })();
 // Are this month's bookings all in their own records, which a member can read only while the month is published?
 function lockAwayHtml(m, pub) {

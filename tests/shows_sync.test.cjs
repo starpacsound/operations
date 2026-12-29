@@ -41,7 +41,7 @@ const showSheets = [];
 const SHOWS = { getSheets: () => showSheets, getSheetByName: n => showSheets.find(s => s.name === n) || null, insertSheet: n => { const s = new Sheet(n); showSheets.push(s); return s; } };
 // ---------- mock Firestore over UrlFetchApp ----------
 const db = { users: {}, avail: {}, settings: {}, jobs: {}, peopleCopy: {}, availMonths: {} };
-const enc = v => v === null || v === undefined ? { nullValue: null } : Array.isArray(v) ? { arrayValue: { values: v.map(enc) } } : typeof v === "boolean" ? { booleanValue: v }
+const enc = v => v === null || v === undefined ? { nullValue: null } : v instanceof Date ? { timestampValue: v.toISOString() } : Array.isArray(v) ? { arrayValue: { values: v.map(enc) } } : typeof v === "boolean" ? { booleanValue: v }
   : typeof v === "number" ? { integerValue: String(v) } : typeof v === "object" ? { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)])) } } : { stringValue: String(v) };
 const resp = (code, body) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
 const docOut = (col, id, d) => ({ name: `projects/p/databases/(default)/documents/${col}/${id}`, fields: Object.fromEntries(Object.entries(d).map(([k, v]) => [k, enc(v)])) });
@@ -54,8 +54,9 @@ const UrlFetchApp = { fetch(url, opt = {}) {
   const path = url.split("/documents")[1] || "";
   if (path.startsWith(":runQuery")) { const q = JSON.parse(opt.payload).structuredQuery; const col = q.from[0].collectionId;
     const fl = q.where.compositeFilter ? q.where.compositeFilter.filters : [q.where];
+    const val = f => "timestampValue" in f.value ? new Date(f.value.timestampValue) : f.value.stringValue;
     const hit = d => fl.every(({ fieldFilter: f }) => f.op === "EQUAL" ? d[f.field.fieldPath] === f.value.stringValue
-      : d[f.field.fieldPath] !== undefined && d[f.field.fieldPath] > f.value.stringValue);
+      : d[f.field.fieldPath] !== undefined && (d[f.field.fieldPath] instanceof Date) === (val(f) instanceof Date) && d[f.field.fieldPath] > val(f));
     const out = Object.entries(db[col] || {}).filter(([, d]) => hit(d)); reads += Math.max(out.length, 1);
     return resp(200, out.length ? out.map(([id, d]) => ({ document: docOut(col, id, d) })) : [{ readTime: "x" }]); }
   const [p] = path.slice(1).split("?"); const [col, id] = p.split("/");
@@ -70,10 +71,11 @@ const ctx = { SpreadsheetApp: { openById: () => SHOWS, getActiveSpreadsheet: () 
   MailApp: { getRemainingDailyQuota: () => mailsLeft, sendEmail: m => { if (/^bad@/.test(m.to)) throw new Error("Invalid email"); mails.push(m); } },
   PropertiesService: { getScriptProperties: () => ({ getProperty: k => k in props ? props[k] : null, setProperty: (k, v) => { props[k] = v; } }) },
   CacheService: { getScriptCache: () => ({ get: k => scriptCache.has(k) ? scriptCache.get(k) : null, put: (k, v) => { scriptCache.set(k, v); }, getAll: ks => Object.fromEntries(ks.filter(k => scriptCache.has(k)).map(k => [k, scriptCache.get(k)])),
-    putAll: o => { Object.entries(o).forEach(([k, v]) => { if (k.length > 250) throw new Error("Key too long"); scriptCache.set(k, v); }); } }) },
+    removeAll: ks => ks.forEach(k => scriptCache.delete(k)), putAll: o => { Object.entries(o).forEach(([k, v]) => { if (k.length > 250) throw new Error("Key too long"); scriptCache.set(k, v); }); } }) },
   ContentService: { createTextOutput: t => ({ setMimeType: () => JSON.parse(t) }), MimeType: {} }, console };
 const load = () => new Function(...Object.keys(ctx), src + "\nreturn { doPost };")(...Object.values(ctx));
-const post = (token, months, notices) => load().doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: token, months, notices }) } });
+// (these checks ask far more often than a person may in ten minutes: the count starts again each time)
+const post = (token, months, notices) => [...scriptCache.keys()].filter(k => k.startsWith("ask_")).forEach(k => scriptCache.delete(k)) || load().doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: token, months, notices }) } });
 let pass = 0, fail = 0; const ok = (n, c) => { console.log((c ? "PASS " : "FAIL ") + n); c ? pass++ : fail++; };
 
 // ---------- data ----------
@@ -175,12 +177,12 @@ ok("cancelling a booking emails 'Booking cancelled'", mails.length === 2 && /Boo
 // ---------- reads: uses the app's saved copies ----------
 for (let i = 0; i < 300; i++) db.users["p" + i] = { email: `p${i}@x.com`, displayName: "P" + i, casualId: "SC" + (2000 + i), role: "Member", status: "active", perm: editPerm, updatedAt: "2026-10-01T00:00:00Z" };
 for (let i = 0; i < 300; i++) av("p" + i, "P" + i, "SC" + (2000 + i), ["01"], [], []);
-reads = 0; post("tMember", [M]);
+reads = 0; post("tBoss", [M]);
 const noCopy = reads;
 const active = Object.fromEntries(Object.entries(db.users).filter(([, u]) => u.status === "active"));
 db.peopleCopy.active = { rows: active, mark: "2026-10-20T00:00:00Z", builtAt: "2026-10-20T00:00:00Z", n: Object.keys(active).length };
 db.availMonths[M] = { month: M, rows: Object.fromEntries(Object.entries(db.avail).filter(([, d]) => d.month === M)), mark: "2026-10-20T00:00:00Z", builtAt: "2026-10-20T00:00:00Z", n: 1 };
-reads = 0; post("tMember", [M]);
+reads = 0; post("tBoss", [M]);
 console.log(`  (reads per update: ${noCopy} without the app's saved copies, ${reads} with them; ${Object.keys(db.jobs).length} of those are the month's shows)`);
 ok("with the app's saved copies an update costs a handful of reads + the month's shows", reads <= 8 + Object.keys(db.jobs).length && noCopy > 600);
 db.avail[`p7_${M}`] = { ...db.avail[`p7_${M}`], conf: ["06"], avail: ["01", "06"], updatedAt: "2026-10-21T00:00:00Z" };
@@ -330,7 +332,7 @@ db.avail[`m1_${M}`] = avail0;
   delete db.jobs.s1; delete db.jobs.s2; db.settings.app = { publishedMonths: [M, "2026-10", "2026-12"] }; db.avail[`m1_${M}`] = JSON.parse(keep);
   // the real script only writes from APP_START_MONTH (2027-01): Oct-Dec 26 and older tabs are never touched
   const before = showSheets.length;
-  const realPost = (months) => new Function(...Object.keys(ctx), srcReal + "\nreturn { doPost };")(...Object.values(ctx)).doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: "tMember", months }) } });
+  const realPost = (months) => new Function(...Object.keys(ctx), srcReal + "\nreturn { doPost };")(...Object.values(ctx)).doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: "tBoss", months }) } });
   realPost([M, "2026-12"]);
   ok("v7.0: the app never writes a tab for a month before Jan 27", showSheets.length === before);
   db.settings.app = { publishedMonths: [] }; realPost(["2027-01"]);
@@ -458,6 +460,88 @@ db.avail[`m1_${M}`] = avail0;
   ok("a Co-Admin whose last day of access has passed is refused by the script", r.ok === false && /ended/.test(r.error)); scriptCache.clear();
   db.users.co.accessUntil = "2199-01-01"; ok("...and not before that day", say("tBoss", { run: 4 }).ok === true); scriptCache.clear();
   db.users = users0;
+}
+
+// ---------- v7.3.4 ----------
+{
+  const m = "2027-05", users0 = db.users, who = (email, name) => ({ email, displayName: name, role: "Member", status: "active", perm: editPerm });
+  const run = (body, c, who = "tBoss") => new Function(...Object.keys(ctx), srcReal + "\nreturn { doPost };")(...Object.values({ ...ctx, ...(c || {}) })).doPost({ postData: { contents: JSON.stringify({ action: "sync", idToken: who, months: [], ...body }) } });
+  const start = () => { db.users = { co: { email: "co@x.com", displayName: "Co", role: "Co-Admin", status: "active", perm: { avail: { book: true, publish: true, viewAll: true } } }, m1: who("one@x.com", "One"), m2: who("two@x.com", "Two"), m3: who("three@x.com", "Three") };
+    db.peopleCopy = {}; db.availMonths = {}; db.bookingMonths = {}; db.avail = {}; db.bookings = {}; for (const u of ["m1", "m2", "m3"]) db.bookings[u + "_" + m] = { uid: u, month: m, name: u, soft: [], conf: ["07"], withdrawn: [], shows: {}, updatedAt: "2026-12-01T00:00:00Z", updatedBy: "co@x.com" };
+    db.jobs = { s1: { kind: "show", date: m + "-07", month: m, title: "Gala", start: "14:00", end: "23:00", venue: "Hall A", crew: ["m1", "m2", "m3"].map(uid => ({ uid, role: "SE", st: "C" })), crewUids: ["m1", "m2", "m3"] } };
+    db.settings.app = { publishedMonths: [m, "2027-06"] }; db.settings.availability = { emailOnBooking: true }; mails.length = 0; scriptCache.clear(); Object.keys(props).forEach(k => delete props[k]); };
+  const note = (uid, t = 1) => ({ uid, month: m, day: 7, now: "C", t }), all = [note("m1"), note("m2"), note("m3")];
+  const mail = f => ({ MailApp: { getRemainingDailyQuota: () => 100, sendEmail: x => { mails.push(x); f && f(x); } } });
+
+  start(); let inner = null, r = run({ notices: all }, mail(x => { if (!inner) { inner = {}; inner = run({ notices: all }); } }));
+  ok("the same notices asked for twice at the same moment: one email each", new Set(mails.map(x => x.to)).size === 3 && mails.length === 3 && r.emails.sent + inner.emails.sent === 3 && inner.emails.busy === 1 && r.emails.unsure + inner.emails.unsure === 0);
+  start(); { const F1 = ctx.UrlFetchApp.fetch; let once = 0; const hick = { UrlFetchApp: { fetch: (u, o) => u.endsWith("/users/m2") && !once++ ? { getResponseCode: () => 503, getContentText: () => "" } : F1(u, o) } };
+    const a = run({ notices: all }, hick), n1 = mails.length, b = run({ notices: all });
+    ok("the database doesn't answer for one person: the others are emailed, the app is told to ask again, and then that one gets theirs once", n1 === 2 && a.emails.sent === 2 && a.emails.busy === 1 && a.emails.unsent === 0 && b.emails.sent === 1 && b.emails.repeat === 2 && mails.length === 3); }
+  // one of two notices no longer holds, and then the list of shows can't be read: the other one waits, it is not given up
+  start(); { db.bookings["m1_" + m].conf = ["07", "08"]; const F1 = ctx.UrlFetchApp.fetch, RD = Date; let late = 0, armed = false, n = 0;
+    ctx.Date = class extends RD { static now() { return RD.now() + late; } constructor(...a) { a.length ? super(...a) : super(RD.now() + late); } };
+    const a = run({ notices: [note("m1"), { ...note("m1"), day: 8 }] }, { UrlFetchApp: { fetch: (u, o) => { if (u.includes("/users/m1")) { late = 30000; db.bookings["m1_" + m].conf = ["07"]; armed = true; }
+      return armed && u.includes(":runQuery") && /"jobs"/.test(o.payload) && !n++ ? { getResponseCode: () => 503, getContentText: () => "" } : F1(u, o); } } });
+    delete ctx.Date;
+    ok("one notice no longer holds and the shows can't be read: the app is told to ask again", n > 0 && mails.length === 0 && a.emails.busy === 2 && a.emails.unsent === 0); }
+  // who only changes their own bookings
+  start(); db.users.m1.perm = { avail: { edit: true } }; db.users.co2 = { email: "c2@x.com", displayName: "Co2", role: "Co-Admin", status: "active", perm: { avail: {} } };
+  { const M7 = "2027-06", f = (tok, months) => run({ months }, null, tok);
+    const a = f("tMember", [M7, m]); ok("a Member's own month is drawn, also when they asked for one they are not in first", a.ok && !(a.failed || []).length);
+    db.bookings["m1_" + M7] = { ...db.bookings["m1_" + m], month: M7 }; const b = f("tMember", [m, M7]); ok("...one of theirs at a time, the other is asked for again", b.failed.join() === M7);
+    scriptCache.clear(); let no = 0; for (let i = 0; i < 40; i++) { [...scriptCache.keys()].filter(k => /^ask_.*_\d+$/.test(k)).forEach(k => scriptCache.delete(k)); if (!f("tMember", [m]).ok) no++; } ok("a Member who asks all day long is stopped after 30 times in six hours", no === 10); }
+  start(); { const mark = ["bk_m1", m, 7, "C", "t1"].join("|"); scriptCache.set(mark, "s" + (Date.now() - 60000)); const a = run({ notices: [note("m1")] }); scriptCache.set(mark, "s" + (Date.now() - 8 * 60000)); const b = run({ notices: [note("m1")] });
+    ok("v7.3.4: asked again after a lost reply: first 'still being sent', so the app keeps the notice, later 'not sure', never forgotten", mails.length === 0 && a.emails.busy === 1 && a.emails.unsure === 0 && b.emails.busy === 0 && b.emails.unsure === 1); }
+  start(); scriptCache.set(["bk_m1", m, 7, "C", "t1"].join("|"), "s" + (Date.now() - 20 * 60000)); r = run({ notices: all });
+  ok("a run stopped in the middle of an email: not sent again, and the reply names the person", mails.map(x => x.to).join() === "two@x.com,three@x.com" && r.emails.unsure === 1 && r.emails.unsureNames.join() === "One");
+  start(); r = run({ notices: all }, mail(() => { db.users.m2.status = "disabled"; db.users.m3.accessUntil = "2026-01-01"; }));
+  ok("switched off or access ended while the emails go out: no email", mails.length === 1 && r.emails.sent === 1);
+  start(); r = run({ notices: all }, mail(() => { db.settings.app = { publishedMonths: [] }; }));
+  ok("hidden while the emails go out: the rest stop", mails.length === 1);
+  start(); r = run({ notices: all }, mail(() => { db.settings.availability = { emailOnBooking: false }; }));
+  ok("emails switched off while they go out: the rest stop", mails.length === 1);
+  start(); r = run({ notices: all }, mail(x => { if (x.to === "two@x.com") { mails.pop(); throw new Error("Invalid email"); } }));
+  ok("an email that was refused is named and can be asked for again", r.emails.sent === 2 && r.emails.unsentNames.join() === "Two" && run({ notices: all }).emails.sent === 1);
+  start(); db.jobs.c1 = { kind: "maint", date: m + "-07", month: m, title: "PM", start: "09:00", end: "10:00", venue: "", crew: [{ uid: "m1", role: "ST", st: "S" }], crewUids: ["m1"] }; run({ notices: [note("m1")] });
+  ok("a day with a confirmed show and a soft call: the email says which is which", /Gala[^;<]*Confirmed; PM[^;<]*Soft booked/.test(mails[0].htmlBody) && !/<\/b> - Confirmed:/.test(mails[0].htmlBody));
+  start(); let asked = 0; const F0 = ctx.UrlFetchApp.fetch; r = run({ months: [m], notices: all }, { UrlFetchApp: { fetch: (u, o) => { if (u.endsWith(":runQuery") && /"jobs"/.test(o.payload)) asked++; return F0(u, o); } } });
+  ok("the month's shows are read once, for the Sheet and the emails together", r.ok && r.emails.sent === 3 && asked === 1);
+
+  // bookings by the database's own time
+  const cellsIn = () => Object.values((SHOWS.getSheetByName("May 27") || { v: {} }).v);
+  start(); db.bookingMonths[m] = { by: "chg", mark: "2026-12-28T10:00:00.000Z", rows: { x: { uid: "m1", month: m, soft: [], conf: [], withdrawn: [], shows: {}, updatedAt: "2026-12-01T00:00:00Z" } } };
+  db.bookings["m1_" + m].chg = new Date("2026-12-28T10:05:00Z"); run({ months: [m] });
+  ok("a booking saved from a phone whose clock is weeks behind still reaches the Sheet", cellsIn().includes("One SE"));
+  db.bookings["m1_" + m].chg = new Date("2026-12-28T09:00:00Z"); run({ months: [m] });
+  ok("...and only what is newer than the copy is asked for", !cellsIn().includes("One SE"));
+
+  // people who can't book
+  start(); db.bookings["m1_" + m].withdrawn = ["08"]; const sheets0 = showSheets.length; r = run({ months: [m, "2027-06"] }, null, "tMember");
+  ok("a member's withdrawal redraws one month; another waits for the next request", r.ok && r.months.join() === m && r.failed.join() === "2027-06");
+  delete db.bookings["m1_" + m]; const touched = SHOWS.getSheetByName("May 27"); touched.v = { "1,1": "as it was" }; r = run({ months: [m] }, null, "tMember");
+  ok("...a month they have no booking in is not redrawn", r.ok && touched.v["1,1"] === "as it was");
+  scriptCache.clear(); let last; for (let i = 0; i < 11; i++) last = run({ months: [m] }, null, "tMember");
+  ok("...and they can ask ten times in ten minutes", last.ok === false && /Too many/.test(last.error)); scriptCache.clear();
+
+  // the summary at Publish
+  const sum = (o, c) => run({ action: "summary", month: m, run: 5, ...o }, c);
+  start(); r = sum({}, mail(() => { db.settings.app = { publishedMonths: [] }; }));
+  ok("summary: Hide on the way stops it, and says who is left", r.ok && r.hidden === true && r.sent === 1 && r.left === 2 && r.more === false && mails.length === 1);
+  db.settings.app = { publishedMonths: [m] }; r = sum(); ok("summary: ...going on later reaches only the others", r.sent === 2 && mails.length === 3 && new Set(mails.map(x => x.to)).size === 3);
+  start(); r = sum({}, mail(x => { if (x.to === "one@x.com") { mails.pop(); throw new Error("Invalid email"); } }));
+  ok("summary: a refused address is named", r.sent === 2 && r.failed.join() === "One");
+  r = sum(); ok("summary: ...not tried again by itself", r.sent === 0 && r.failed.join() === "One"); r = sum({ retry: true }); ok("summary: ...but it is when asked", r.sent === 1 && !r.failed && mails.length === 3);
+  start(); const setProperty0 = {}; let died = false;
+  try { sum({}, { MailApp: { getRemainingDailyQuota: () => { if (mails.length === 1 && !died) { died = true; } return 100; }, sendEmail: x => { mails.push(x); if (mails.length === 2) { const e = new Error("killed"); ctx.PropertiesService.dead = true; throw e; } } },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: k => k in props ? props[k] : null, setProperty: (k, v) => { if (ctx.PropertiesService.dead) throw new Error("run stopped"); props[k] = v; } }) } }); } catch (e) { /* stopped */ }
+  delete ctx.PropertiesService.dead; const n0 = mails.length; r = sum();
+  ok("summary: a run stopped in the middle of an email: that person is named, never emailed twice; the rest get theirs", n0 === 2 && r.sent === 1 && r.unsure.length === 1 && mails.length === 3 && new Set(mails.map(x => x.to)).size === 3);
+  start(); props["summary_" + m] = JSON.stringify({ run: 5, done: ["m1"] }); r = sum(); ok("summary: a list begun by the script before still counts", r.sent === 2 && !mails.some(x => x.to === "one@x.com"));
+  start(); for (let i = 0; i < 300; i++) { const id = "person" + String(i).padStart(22, "0"); db.users[id] = who(`p${i}@x.com`, "P" + i); db.bookings[id + "_" + m] = { uid: id, month: m, soft: [], conf: ["07"], withdrawn: [], shows: {}, updatedAt: "2026-12-01T00:00:00Z" }; }
+  let times = 0; do { r = sum({}, mail()); times++; scriptCache.clear(); } while (r.more && times < 20);
+  ok("summary: 300 people with long names of record: one each, and no part of the list too big to keep", mails.length === 303 && new Set(mails.map(x => x.to)).size === 303 && Object.values(props).every(v => v.length < 8000));
+  db.users = users0; scriptCache.clear();
 }
 
 console.log(`\n${pass}/${pass + fail} shows Sheet checks passed`); process.exit(fail ? 1 : 0);

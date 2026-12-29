@@ -37,7 +37,7 @@ const CFG = {
 };
 
 // Settings > Release check in the app reads this number.
-const RELEASE = '7.3.2';
+const RELEASE = '7.3.4';
 
 // Calls made with YOUR Google login. X-Goog-User-Project bills them to the Firebase project; without it
 // Google uses the script's hidden default project, where the Identity Toolkit / Firestore APIs are off.
@@ -593,7 +593,7 @@ function saveTable_(t) {
 
 function toRow_(def, data) {
   return def.cols.map(function (c) {
-    if (c === 'changes') return cell_(formatChanges_(data.changes));
+    if (c === 'changes') return cell_(capText_(formatChanges_(changesOf_(data))));
     if (c === 'items' || c === 'assigned') return cell_(formatList_(data[c]));
     if (c === 'current' || c === 'proposed') return cell_(formatMap_(data[c]));
     if (c === 'returnDate' && data.returnTbc && !data.returnDate) return 'TBC';   // loan with no return date yet (v5.3)
@@ -631,6 +631,13 @@ function formatMap_(m) {
   if (!m || typeof m !== 'object') return m || '';
   return Object.keys(m).map(function (k) { return k + ': ' + m[k]; }).join('; ');
 }
+
+// v7.3.4: the app keeps what changed as one text (changesText); lines from before have a list
+function changesOf_(data) {
+  if (typeof data.changesText !== 'string') return data.changes;
+  try { return JSON.parse(data.changesText); } catch (e) { return data.changesText; }
+}
+const capText_ = s => String(s).length > 49000 ? String(s).slice(0, 49000) + ' ...' : s;
 
 function formatChanges_(changes) {
   if (!Array.isArray(changes)) return changes || '';

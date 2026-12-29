@@ -162,12 +162,14 @@ function accessPaneHtml() {
     const mods = PERM_MODULES.map(m => `<fieldset class="acc-mod" data-acc-mod="${m.key}">
         <legend><label class="acc-all"><input type="checkbox" data-acc-mall="${m.key}"> <b>${esc(m.label)}</b></label><span class="u-sub" data-acc-count="${m.key}"></span></legend>
         ${m.features.map(f => {
-            const locked = isLocked(d.role, m.key, f.key);
+            // only Admins newly give these three. A Co-Admin who may set ticks can leave them on, or take them away.
+            const big = BIG_TICKS.includes(m.key + "." + f.key) && !isAdmin() && !(u && ((u.perm || {})[m.key] || {})[f.key] === true);
+            const locked = big || isLocked(d.role, m.key, f.key);
             const need = permNeeds(m.key, f.key);
             return `<label class="acc-feat ${locked ? "locked" : ""} ${f.part ? "acc-part" : ""}" ${need ? `data-acc-need="${need}"` : ""} data-acc-text="${esc(lc(m.label + " " + f.label))}">
                 <input type="checkbox" data-acc-f="${m.key}.${f.key}" ${d.perm[m.key][f.key] ? "checked" : ""} ${locked ? "disabled" : ""}>
                 <span><span>${esc(f.label)}${f.srv ? ` <span class="srv" title="Enforced by the server">●</span>` : ""}</span>
-                ${locked ? `<span class="u-sub">Not allowed for ${esc(d.role)}s</span>` : f.hint ? `<span class="u-sub">${esc(f.hint)}</span>` : ""}</span></label>`;
+                ${big ? `<span class="u-sub">Only an Admin can give this</span>` : locked ? `<span class="u-sub">Not allowed for ${esc(d.role)}s</span>` : f.hint ? `<span class="u-sub">${esc(f.hint)}</span>` : ""}</span></label>`;
         }).join("")}</fieldset>`).join("");
 
     const has = (list, k) => (d[list] || []).includes(k);
@@ -292,6 +294,7 @@ async function saveAccess() {
     const btn = $("acc-save");
     if (btn) { btn.disabled = true; btn.textContent = "Saving…"; }
     let ok;
+    if (!isAdmin() && src.user) BIG_TICKS.forEach(t => { const [m, f] = t.split("."); if (((src.user.perm || {})[m] || {})[f] !== true && d.perm[m]) d.perm[m][f] = false; });
     const set = { perm: applyLocks(d.role, copy(d.perm)), permV: PERM_V, viewCols: d.viewCols, editCols: d.editCols, viewCats: d.viewCats, editCats: d.editCats };
     if (src.own) ok = await saveOwnTemplate(src.own.id, { ...set, name: src.own.name, role: src.role }, "Own template changed", src.own.name, note);
     else if (src.tpl) ok = await saveTemplate(src.role, set, note);
@@ -497,6 +500,7 @@ function editCasualId(u) {
 }
 
 // The database refuses these too: an Admin account can only be made, changed or reset by the primary Admin.
+const BIG_TICKS = ["avail.book", "catalogue.delete", "logs.view"];
 const ADMIN_ONLY_PRIMARY = "Only the primary Admin can make, change or reset an Admin account.";
 // The people list on screen may come from a saved copy. Before a password, a role or access is changed, the account itself is read
 // (1 read) and must be who the screen says it is.
@@ -1124,7 +1128,7 @@ async function buildBundles() {
             // written beside the ones in use, so nobody ever sees half a rebuild, and the last good copy stays if this stops part-way.
             const prev = await store.getDoc("invMeta", "changes");
             all = await store.getAll("inventory");
-            const known = prev ? Object.values(prev.bundles || {}).reduce((n, b) => n + (b.n || 0), 0) : inventory.length;
+            const known = prev ? Math.max(Object.values(prev.bundles || {}).reduce((n, b) => n + ((b && +b.n) || 0), 0), Bundles.readMeta(prev).broken ? inventory.length : 0) : inventory.length;
             if (all.length < known * 0.9 && known - all.length > 5 && !(await uiConfirm({ title: "Far fewer assets than expected", danger: true, confirmText: "Rebuild anyway",
                 message: `The database answered with ${all.length.toLocaleString()} assets, but the list in use has ${known.toLocaleString()}. Rebuilding would show everyone the shorter list. Only go on if you know those assets were deleted.` }))) return;
             const tag = !prev ? "" : Object.keys(prev.bundles || {}).some(b => /-b-\d+$/.test(b)) ? "a" : "b", next = Bundles.build(all, prev ? prev.seq : 0, tag);

@@ -367,6 +367,19 @@ async function saveDay(row, day, state, draft, currentJobs) {
     const ops = [], logs = [];
     let jobsAfter = currentJobs.slice();
     const crewEntry = role => ({ uid: row.uid, name: row.name, casualId: row.casualId || "", role, ...(state === "S" || state === "C" ? { st: state } : {}) });
+    // v7.3.4: changing or clearing a booking goes by what is stored now, not by this screen: someone may have put them on another show since.
+    let now = null;
+    try { now = await dayNow({ month: m, date }, [row.uid]); } catch (err) { toast(friendlyError(err), "err"); return false; }
+    // adding: whatever they are on by now counts, with the status it has by now
+    const isNow = x => { const e = ((x && x.crew) || []).find(c => c.uid === row.uid), k = dayState(now.rows.get(row.uid), day); return !e || !["S", "C"].includes(k) ? "" : ["S", "C"].includes(e.st) ? e.st : k; };
+    if (draft) { currentJobs = now.others; jobsAfter = currentJobs.filter(x => !(draft.job && draft.job.id === x.id)); }
+    else {
+        const said = list => list.filter(x => (x.crewUids || []).includes(row.uid)).map(x => x.id + ":" + (((x.crew || []).find(c => c.uid === row.uid) || {}).st || "")).sort().join();
+        if (said(now.others) !== said(currentJobs)) { toast(`${row.name}'s bookings that day were changed a moment ago, so nothing was saved. Close this and check the grid.`, "err", 8000); return false; }
+        const both = !["S", "C"].includes(state) ? [] : currentJobs.filter(x => ["S", "C"].includes(crewStatus(x, row.uid)) && crewStatus(x, row.uid) !== state);
+        if (both.length > 1 && !(await uiConfirm({ title: `Change ${plural(both.length, "booking")}?`, confirmText: state === "C" ? "Confirm them all" : "Set them all to Soft",
+            message: `${row.name} becomes ${CREW_STATUS[state]} for:\n${both.map(x => "• " + x.title).join("\n")}\n\nTo change only one of them, use “Edit details” of that show or call.` }))) return false;
+    }
     if (draft && draft.fresh) {
         const id = formId("jobs");
         const j = { ...draft.fresh, date, month: m, crew: [crewEntry(draft.role)], crewUids: [row.uid], createdBy: myEmail(), createdAt: nowIso(), updatedBy: myEmail(), updatedAt: nowIso() };
@@ -384,12 +397,13 @@ async function saveDay(row, day, state, draft, currentJobs) {
     // v7.0: the day-level Soft / Confirmed set here also becomes the status of each other show they are already on that day.
     // Booking rule: a confirmed show stays confirmed whatever else is added that day. A show they withdrew from is let go.
     let dayKind = state;
+    if (draft && draft.job && isNow(currentJobs.find(x => x.id === draft.job.id)) === "C") dayKind = "C";       // ...also when it is the very show they are added to again
     if (state === "S" || state === "C") currentJobs.filter(x => !(draft && draft.job && draft.job.id === x.id)).forEach(x => {
-        const e = (x.crew || []).find(c => c.uid === row.uid), now = crewStatus(x, row.uid);
+        const e = (x.crew || []).find(c => c.uid === row.uid), is = draft ? isNow(x) : crewStatus(x, row.uid);
         if (!e) return;
-        if (!["S", "C"].includes(now)) { if (draft) ops.push(jobCrewOp(x.id, row.uid, null)); return; }
-        if (draft) { if (now === "C") dayKind = "C"; if (e.st !== now) ops.push(jobCrewOp(x.id, row.uid, { ...e, st: now }, true)); }
-        else if (now !== state) ops.push(jobCrewOp(x.id, row.uid, { ...e, st: state }));
+        if (!["S", "C"].includes(is)) { if (draft) ops.push(jobCrewOp(x.id, row.uid, null)); return; }
+        if (draft) { if (is === "C") dayKind = "C"; if (e.st !== is) ops.push(jobStOp(x, row.uid, row.name, is, true)); }
+        else if (is !== state || e.st !== state) ops.push(jobStOp(x, row.uid, row.name, state));
     });
     if (!mayConfirm() && (dayState(d, day) === "C") !== (dayKind === "C")) { toast(CONFIRM_OFF, "err", 8000); return false; }
     if (!state) {
@@ -432,7 +446,7 @@ async function saveDay(row, day, state, draft, currentJobs) {
         return makeLog(to === "C" ? "Booking confirmed" : to === "S" ? "Soft booked" : "Booking cleared", { label: `${row.name} · ${fmtDay(m, day)}` },
             [{ field: "booking", from: AV_STATE[from], to: AV_STATE[to] }], what);
     };
-    try { ops.push(dayStateOp(row, day, dayKind, m, !!(state && onShow), place, { adding: !!draft, log: logDay })); }
+    try { ops.push(dayStateOp(row, day, dayKind, m, !!(state && onShow), place, { adding: !!draft, log: logDay, now, moved: ops.some(o => o.moved) })); }
     catch (err) { toast(friendlyError(err), "err"); return false; }
     try {
         await Hidden.save([...ops, ...logs]);
@@ -448,14 +462,25 @@ async function saveDay(row, day, state, draft, currentJobs) {
 // sign-out list gets the same crew (the rules check it matches the job).
 // K2: a show deleted meanwhile refuses the whole save when someone is being added to it (taking someone off stays silent).
 const SHOW_GONE = "That show was deleted a moment ago, so nothing was saved. Close this and check the list.";
-// keep: their entry only gets a status if the stored one has none yet (saved before v7.0); otherwise it is left as it is.
-function jobCrewOp(jobId, uid, entry, keep) {
+// Someone who is on it already keeps what is stored for them (call times, intern, gear note); only what entry says is changed.
+function jobCrewOp(jobId, uid, entry) {
     return { op: "read", reads: [["jobs", jobId]], build: ([d]) => {
         if (!d) { if (entry) throw new Error(SHOW_GONE); return []; }
-        if (keep && ((d.crew || []).find(c => c.uid === uid) || { st: "-" }).st) return [];
-        const crew = (d.crew || []).filter(c => c.uid !== uid).concat(entry ? [entry] : []);
+        const had = (d.crew || []).find(c => c.uid === uid);
+        const crew = had && entry ? d.crew.map(c => c === had ? { ...had, ...entry, ...(had.st === "C" ? { st: "C" } : {}) } : c) : (d.crew || []).filter(c => c.uid !== uid).concat(entry ? [entry] : []);
         const crewUids = entry ? uniq([...(d.crewUids || []), uid]) : (d.crewUids || []).filter(u => u !== uid);
         return [{ op: "update", col: "jobs", id: jobId, data: { crew, crewUids, updatedBy: myEmail(), updatedAt: nowIso() } }, ...jobShowCrewOps(jobId, crewUids)];
+    } };
+}
+
+// v7.3.4: only someone's Soft / Confirmed on a show or call. The rest of their entry stays as it is stored (before, this screen's older copy
+// of it went back in). onlyIfNone = an entry saved before v7.0 gets the status it already follows; one that has its own is left alone.
+function jobStOp(j, uid, name, st, onlyIfNone) {
+    return { op: "read", moved: !onlyIfNone, reads: [["jobs", j.id]], build: ([d]) => {
+        const e = d && (d.crew || []).find(c => c.uid === uid);
+        if (!e) { if (onlyIfNone) return []; throw new Error(d ? `${name} was taken off ${j.title} a moment ago, so nothing was saved. Close this and check the grid.` : SHOW_GONE); }
+        if (onlyIfNone ? ["S", "C"].includes(e.st) : e.st === st) return [];
+        return [{ op: "update", col: "jobs", id: j.id, data: { crew: d.crew.map(c => c === e ? { ...e, st } : c), updatedBy: myEmail(), updatedAt: nowIso() } }];
     } };
 }
 
@@ -464,7 +489,9 @@ function jobCrewOp(jobId, uid, entry, keep) {
 // else saved meanwhile stays. B8: when it isn't loaded here, the record is read inside the save (1 read).
 // K5: mustBeFree = the save is refused if the stored record has the day booked by a save this device has not seen (read inside the save, 1 read).
 // place (v7.3.2) = what happens to the day's one show, see availability.js › Hidden.
-// edit = { adding, log } (saveDay): the day is decided on the stored record. A confirmed day stays confirmed when something is added to it
+// edit = { adding, log, now, moved } (saveDay): now = what was stored when they pressed Save (dayNow), moved = the status of a show changed, so they
+// are told even if the day as a whole stays what it was.
+//  the day is decided on the stored record. A confirmed day stays confirmed when something is added to it
 // (adding), and is not changed by someone whose screen doesn't show it as confirmed yet. log(from, to) makes the log line.
 function dayStateOp(row, day, kind, m, mustBeFree, place, edit) {
     m = m || availMonth;
@@ -479,17 +506,20 @@ function dayStateOp(row, day, kind, m, mustBeFree, place, edit) {
     const notes = [];
     const note = was => { if (was !== kind && (["S", "C"].includes(was) || kind)) notes.push({ uid: row.uid, month: m, day: +day, now: kind || "-" }); };
     if (d && !mustBeFree && !edit) { note(dayState(d, day)); return { op: "update", col: "avail", id, data: change, notes, book: m, place }; }
-    return { op: "read", book: m, place, reads: [["avail", id]], notes, build: ([cur]) => {
+    return { op: "read", book: m, place, reads: [["avail", id], ...(edit && edit.now ? edit.now.reads : [])], notes, build: ([cur, ...docs]) => {
         notes.length = 0;               // a transaction that is tried again builds again
+        const gone = x => ((x && x.withdrawn) || []).includes(day);
+        if (kind && gone(cur) && !gone(d)) throw new Error(`${row.name} withdrew from that day a moment ago, so nothing was saved. Close this and check the grid.`);
         if (mustBeFree && ["S", "C"].includes(dayState(cur, day)) && (!["S", "C"].includes(dayState(d, day)) || cur.updatedAt !== d.updatedAt))
             throw new Error(`${row.name} was booked on that day a moment ago. Check the grid.`);
         if (edit) {
+            if (edit.now) edit.now.check(row.uid, cur, docs);
             const was = dayState(cur, day), sure = was === "C" && kind !== "C";
             if (sure && !edit.adding && dayState(d, day) !== "C") throw new Error(`${row.name} was confirmed for that day a moment ago, so nothing was changed. Check the grid.`);
             const to = sure && edit.adding ? "C" : kind, said = [edit.log(was, to)];
             if (to !== kind) return [{ op: "update", col: "avail", id, data: { withdrawn: Fv.remove(day), avail: Fv.union(day), ...stamp } }, ...said];
             if (!cur && !kind) return said;
-            note(was);
+            if (was === kind && kind && edit.moved) notes.push({ uid: row.uid, month: m, day: +day, now: kind }); else note(was);
             if (cur) return [{ op: "update", col: "avail", id, data: change }, ...said];
             return [{ op: "set", col: "avail", id, data: first }, ...said];
         }
@@ -499,21 +529,41 @@ function dayStateOp(row, day, kind, m, mustBeFree, place, edit) {
         return [{ op: "set", col: "avail", id, data: first }];
     } };
 }
-// Someone comes off a show or call: their day takes the status of what is left (kind), or is given back ("").
-// Worked out on the stored record; a day that is not booked there any more is left alone.
-function leaveDayOp(uid, j, kind) {
+// v7.3.4: some people's day as the database has it now, for a save that takes someone off, clears or softens them. Going by the lists on this
+// screen, an old one could clear a day that is Confirmed for another show by now. check() is for inside the save: if the person's record or
+// one of that day's shows was changed after this was read, the save stops (dayMoved) and freshly() starts again from the new state.
+async function dayNow(j, uids) {
+    const rows = new Map(await Promise.all(uids.map(async u => [u, await Hidden.record(`${u}_${j.month}`)])));
+    const jobs = await store.getAll("jobs", { where: [["date", "==", j.date]] });      // after the records: a booking in between then shows as a changed record
+    const others = jobs.filter(x => x.id !== j.id && uids.some(u => (x.crewUids || []).includes(u)));
+    return { rows, job: jobs.find(x => x.id === j.id) || null, others, reads: others.map(x => ["jobs", x.id]),
+        check(uid, cur, docs) {
+            if (stampOf(cur) !== stampOf(rows.get(uid)) || others.some((x, i) => !docs[i] || docs[i].updatedAt !== x.updatedAt))
+                throw Object.assign(new Error("Someone else changed that day a moment ago, so nothing was saved. Check it and try again."), { dayMoved: true });
+            return docs.filter(x => (x.crewUids || []).includes(uid));
+        } };
+}
+const stampOf = d => (d && d.updatedAt) || "";
+async function freshly(fn) {
+    for (let left = 2; ; left--) { try { return await fn(); } catch (err) { if (!left || !err || !err.dayMoved) throw err; } }
+}
+// What a day is from the shows and calls a person is on (as stored). An entry without its own status, saved before v7.0, follows the day.
+const dayKindOf = (jobs, uid, was) => { const st = jobs.map(x => { const e = (x.crew || []).find(c => c.uid === uid); return e && ["S", "C"].includes(e.st) ? e.st : e ? was : ""; }); return st.includes("C") ? "C" : st.includes("S") ? "S" : ""; };
+// Someone comes off a show or call: their day takes the status of what is left, or is given back.
+// Worked out on the stored records (now = dayNow); a day that is not booked any more, or that is another show's by now, is left alone.
+function leaveDayOp(uid, j, now) {
     const day = jobDay(j), m = j.month, id = `${uid}_${m}`, notes = [], stamp = { updatedAt: nowIso(), updatedBy: myEmail() };
-    return { op: "read", book: m, place: { day, free: j.id }, reads: [["avail", id]], notes, build: ([cur]) => {
+    return { op: "read", book: m, place: { day, free: j.id }, reads: [["avail", id], ...now.reads], notes, build: ([cur, ...docs]) => {
         notes.length = 0;
-        const was = dayState(cur, day), held = !!cur && (cur.shows || {})[day] === j.id;
+        const left = now.check(uid, cur, docs), was = dayState(cur, day), holds = ((cur && cur.shows) || {})[day], held = !!cur && holds === j.id;
+        if (cur && j.kind === "show" && holds && !held && !left.some(x => x.id === holds)) return [];
+        const kind = ["S", "C"].includes(was) ? dayKindOf(left, uid, was) : "";
         if (!cur || ((!["S", "C"].includes(was) || was === kind) && !held)) return [];
         if (!["S", "C"].includes(was) || was === kind) return [{ op: "update", col: "avail", id, data: stamp }];      // only the show's place is given back
         notes.push({ uid, month: m, day: +day, now: kind || "-" });
         return [{ op: "update", col: "avail", id, data: { soft: kind === "S" ? Fv.union(day) : Fv.remove(day), conf: kind === "C" ? Fv.union(day) : Fv.remove(day), withdrawn: Fv.remove(day), ...stamp } }];
     } };
 }
-// What a person is still booked on that day besides j, from the database itself: the lists on this screen may be a moment old.
-const dayKindOf = (jobs, uid) => { const st = jobs.map(x => { const e = (x.crew || []).find(c => c.uid === uid); return e && ["S", "C"].includes(e.st) ? e.st : crewStatus(x, uid); }).filter(s => s === "S" || s === "C"); return st.includes("C") ? "C" : st.length ? "S" : ""; };
 // K2: booking notices of a save, handed to Roster once it has gone through.
 const sendNotes = ops => ops.forEach(o => (o.notes || []).forEach(n => Roster.note(n)));
 
@@ -524,12 +574,16 @@ async function removeFromJob(j, uid, name) {
     if (!mayConfirm() && crewStatus(j, uid) === "C") { toast(CONFIRM_OFF, "err", 8000); return false; }
     if (!(await uiConfirm({ title: `Take ${name} off ${j.title}?`, confirmText: "Remove", danger: true,
         message: others.length ? `They stay booked for ${others.map(x => x.title).join(", ")} that day.` : `${fmtDay(m, day)} goes back to "available" for them.` }))) return false;
-    const ops = [jobCrewOp(j.id, uid, null)];
     try {
-        // Asked again now (1 read per show left that day): someone may have booked them on something else while the question was open.
-        const left = (await store.getAll("jobs", { where: [["crewUids", "array-contains", uid], ["date", "==", j.date]] })).filter(x => x.id !== j.id);
-        ops.push(leaveDayOp(uid, j, dayKindOf(left, uid)));
-        await commitOps([...ops, makeLog("Removed from show", { label: `${name} · ${j.title}` }, [], fmtDay(m, day))]);
+        const ops = await freshly(async () => {
+            // Asked again now (that day's shows and their own record): someone may have booked them on something else while the question was open.
+            const now = await dayNow(j, [uid]);
+            if (!now.job || !(now.job.crewUids || []).includes(uid)) return null;
+            const all = [jobCrewOp(j.id, uid, null), leaveDayOp(uid, j, now)];
+            await commitOps([...all, makeLog("Removed from show", { label: `${name} · ${j.title}` }, [], fmtDay(m, day))]);
+            return all;
+        });
+        if (!ops) { toast(`${name} was already taken off ${j.title}`); return true; }
         sendNotes(ops);
         Roster.push(m);
         toast(`${name} removed from ${j.title}`);
@@ -593,18 +647,21 @@ function jobChangedFields(j, data, showSt0) {
 }
 const CREW_FIELDS = { role: { label: "role" }, st: { label: "status", show: v => v ? CREW_STATUS[v] : "" }, ct: { label: "call times", show: fmtCallTimes }, intern: { label: "Intern", show: v => v ? "Ticked" : "Not ticked" }, gear: { label: "gear note" } };
 const crewFieldText = (f, v) => CREW_FIELDS[f].show ? CREW_FIELDS[f].show(v) : String(v || "");
-// People's own Soft / Confirmed on a show, saved with the show in one go. sts = { uid: "S" | "C" }. rows = the stored month
-// records, read inside the save: someone who withdrew (or was taken off) a moment ago is left alone. Returns the uids left out.
-function crewStatusWrites(j, sts, rows, notes) {
-    const day = jobDay(j), writes = [], out = [];
+// People's own Soft / Confirmed on a show, saved with the show in one go. sts = { uid: "S" | "C" }. d = the show and rows = the month
+// records as stored, read inside the save: someone who withdrew (or was taken off) a moment ago is left alone, and so is someone whose
+// day belongs to another show. now (dayNow) + docs are needed when anyone goes to Soft: another booking that is confirmed keeps the day.
+// Returns the uids left out.
+function crewStatusWrites(d, sts, rows, notes, now, docs) {
+    const day = d.date.slice(8, 10), writes = [], out = [];
     Object.keys(sts).forEach(uid => {
-        const cur = rows[uid], was = dayState(cur, day);
-        if (!["S", "C"].includes(was)) { out.push(uid); return; }
+        const cur = rows[uid], was = dayState(cur, day), holds = ((cur && cur.shows) || {})[day];
+        if (!["S", "C"].includes(was) || (d.kind === "show" && holds && holds !== d.id)) { out.push(uid); return; }
         // a person's day is Confirmed when any of their shows that day is, otherwise Soft
-        const kind = sts[uid] === "C" || jobsOfPerson(uid, j.date).some(x => x.id !== j.id && crewStatus(x, uid) === "C") ? "C" : "S";
+        const kind = sts[uid] === "C" || dayKindOf(now.check(uid, cur, docs), uid, was) === "C" ? "C" : "S";
+        const e = (d.crew || []).find(c => c.uid === uid) || {}, own = ["S", "C"].includes(e.st) ? e.st : was;
+        if (was !== kind || own !== sts[uid]) notes.push({ uid, month: d.month, day: +day, now: kind });      // told also when only this show's status changed
         if (was === kind) return;
-        notes.push({ uid, month: j.month, day: +day, now: kind });
-        writes.push({ op: "update", col: "avail", id: cur.id, ...(j.kind === "show" ? { place: { day, fill: j.id } } : {}), data: { soft: kind === "S" ? Fv.union(day) : Fv.remove(day), conf: kind === "C" ? Fv.union(day) : Fv.remove(day),
+        writes.push({ op: "update", col: "avail", id: cur.id, ...(d.kind === "show" ? { place: { day, fill: d.id } } : {}), data: { soft: kind === "S" ? Fv.union(day) : Fv.remove(day), conf: kind === "C" ? Fv.union(day) : Fv.remove(day),
             withdrawn: Fv.remove(day), avail: Fv.union(day), updatedAt: nowIso(), updatedBy: myEmail() } });
     });
     return { writes, out };
@@ -617,7 +674,11 @@ function jobEditOp(j, mine, patch, people) {
     const base = JSON.parse(JSON.stringify(j)), notes = [];
     mine = { ...mine }; patch = Object.fromEntries(Object.entries(patch).map(([u, p]) => [u, { ...p }]));
     const stUids = Object.keys(patch).filter(u => patch[u].st), entry = (d, uid) => (d.crew || []).find(c => c.uid === uid);
-    const op = { op: "read", book: j.month, notes, leftOut: [], reads: [["jobs", j.id], ...stUids.map(u => ["avail", `${u}_${j.month}`])],
+    const reads = [["jobs", j.id], ...stUids.map(u => ["avail", `${u}_${j.month}`])];
+    let now = null;
+    const op = { op: "read", book: j.month, notes, leftOut: [], reads,
+        // before each try: what else the people who go to Soft are booked on that day
+        async ready() { const soft = stUids.filter(u => (patch[u] || {}).st === "S"); now = soft.length ? await dayNow(j, soft) : null; op.reads = [...reads, ...(now ? now.reads : [])]; },
         build: ([d, ...av]) => {
             notes.length = 0; op.leftOut = [];
             if (!d) throw new Error(SHOW_GONE);
@@ -636,8 +697,8 @@ function jobEditOp(j, mine, patch, people) {
             });
             if (clash.length) throw Object.assign(new Error("Someone else changed this show too."), { jobConflicts: clash });
             const rows = Object.fromEntries(stUids.map((u, i) => [u, av[i]]));
-            const sts = Object.fromEntries(stUids.filter(u => patch[u].st && entry(d, u)).map(u => [u, patch[u].st]));
-            const { writes, out } = crewStatusWrites(j, sts, rows, notes);
+            const sts = Object.fromEntries(stUids.filter(u => (patch[u] || {}).st && entry(d, u)).map(u => [u, patch[u].st]));
+            const { writes, out } = crewStatusWrites({ ...d, id: j.id }, sts, rows, notes, now, av.slice(stUids.length));
             const nameOf = uid => (people.find(c => c.uid === uid) || {}).name || "Someone";
             op.leftOut = [...out, ...stUids.filter(u => !entry(d, u))].map(nameOf);
             const touched = Object.keys(patch).some(u => entry(d, u));
@@ -796,7 +857,7 @@ function openJobEditor(j, preset) {
                 if (isNew && await alreadySaved("jobs")) { closeDynModal(); return toast(`${title} created`); }
                 const ops = [];
                 let editOp = null;
-                if (isNew) ops.push({ op: "set", col: "jobs", id: formId("jobs"), data: { ...data, kind, date, month: date.slice(0, 7), crew: [], crewUids: [], createdBy: myEmail(), createdAt: nowIso() } });
+                if (isNew) ops.push({ op: "set", col: "jobs", sched: true, id: formId("jobs"), data: { ...data, kind, date, month: date.slice(0, 7), crew: [], crewUids: [], createdBy: myEmail(), createdAt: nowIso() } });
                 else {
                     const changes = [];
                     ["title", "start", "end", "venue", "notes", "sheetNote"].forEach(k => { if ((j[k] || "") !== data[k]) changes.push({ field: k, from: j[k] || "", to: data[k] }); });
@@ -822,7 +883,7 @@ function openJobEditor(j, preset) {
                 try {
                     // Someone else changed the same box while this window was open: show both and let the person choose, then save again.
                     for (;;) {
-                        try { await commitOps(ops); break; }
+                        try { await freshly(async () => { if (editOp) await editOp.ready(); await commitOps(ops); }); break; }
                         catch (er) {
                             if (!er || !er.jobConflicts || !editOp) throw er;
                             for (const c of er.jobConflicts) editOp.settle(c, await uiConfirm({ title: `Someone else changed “${c.label}”`, confirmText: "Keep mine", cancelText: "Keep theirs",
@@ -923,7 +984,7 @@ function openRepeatJob(j) {
                 const todo = ds.filter(d => !clash.has(d));
                 if (!todo.length) return err(`Every one of those dates already has ${j.title}.`);
                 const base = { kind: j.kind, title: j.title, start: j.start, end: j.end, venue: j.venue || "", venues: jobVenueList(j), notes: j.notes || "", breakH: +j.breakH || 0, gearPlan: (j.gearPlan || []).slice(), manpower: (j.manpower || []).map(x => ({ role: x.role, qty: x.qty })) };
-                const ops = todo.map(d => ({ op: "set", col: "jobs", id: store.newId("jobs"), data: { ...base, date: d, month: d.slice(0, 7), crew: [], crewUids: [],
+                const ops = todo.map(d => ({ op: "set", col: "jobs", sched: true, id: store.newId("jobs"), data: { ...base, date: d, month: d.slice(0, 7), crew: [], crewUids: [],
                     createdBy: myEmail(), createdAt: nowIso(), updatedBy: myEmail(), updatedAt: nowIso() } }));
                 ops.push(makeLog(j.kind === "show" ? "Show repeated" : "Maintenance call repeated", { label: j.title }, [], `${plural(todo.length, "copy")}: ${todo.join(", ")}`));
                 try {
@@ -952,16 +1013,19 @@ async function deleteJob(j) {
     }
     if (list && list.status === "out") { toast(`The gear for ${j.title} is still signed out. Sign it in first, then delete the show.`, "err", 8000); return false; }
     const crewKey = x => uniq((x.crew || []).map(c => c.uid)).sort().join();
-    const ops = [{ op: "read", reads: [["jobs", j.id]], build: ([d]) => {
+    const gone = { op: "read", sched: true, reads: [["jobs", j.id]], build: ([d]) => {
         if (!d) throw new Error(`${j.title} was already deleted by someone else.`);
         if (crewKey(d) !== crewKey(j)) throw new Error(`Someone changed who is booked on ${j.title} a moment ago. Close this, open it again and delete it then.`);
         return [{ op: "delete", col: "jobs", id: j.id }];
-    } }];
+    } };
     try {
+        const uids = uniq((j.crew || []).map(c => c.uid));
         // still on another show or call that day: the day takes the status of what is left, as the database has it now
-        const others = (j.crew || []).length ? (await store.getAll("jobs", { where: [["date", "==", j.date]] })).filter(x => x.id !== j.id) : [];
-        (j.crew || []).forEach(c => ops.push(leaveDayOp(c.uid, j, dayKindOf(others.filter(x => (x.crewUids || []).includes(c.uid)), c.uid))));
-        await commitOps([...ops, makeLog(j.kind === "show" ? "Show deleted" : "Maintenance call deleted", { label: `${j.title} · ${fmtDay(j.month, jobDay(j))}` }, [], `${plural((j.crew || []).length, "person")} taken off`)]);
+        const ops = await freshly(async () => {
+            const now = uids.length ? await dayNow(j, uids) : null, all = [gone, ...uids.map(u => leaveDayOp(u, j, now))];
+            await commitOps([...all, makeLog(j.kind === "show" ? "Show deleted" : "Maintenance call deleted", { label: `${j.title} · ${fmtDay(j.month, jobDay(j))}` }, [], `${plural(uids.length, "person")} taken off`)]);
+            return all;
+        });
         sendNotes(ops);
         Roster.push(j.month);
         toast(`${j.title} deleted`);
@@ -983,23 +1047,51 @@ async function addPersonToJob(j, uid, role) {
 }
 
 // v7.1: one tap on the show: every booked person becomes Confirmed ("C") or Soft ("S"), and the show remembers it, so people added later
-// get the same status. The job is rewritten once (read inside the save) and each person's day follows, like the Edit window does.
+// get the same status. The show and everyone's month record are read inside the save. v7.3.4: if the crew is not the one on this screen any
+// more, nobody is changed until the person has seen who is on it now, and the message says how many were really changed.
 async function setShowStatus(j, st) {
     if (!mayConfirm()) return toast(CONFIRM_OFF, "err", 8000);
-    const live = (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid)));
-    const notes = [];
-    // v7.1.1: everyone's month record is read inside the save too, so someone who withdraws at that very moment is not booked again
-    const ops = [{ op: "read", book: j.month, notes, reads: [["jobs", j.id], ...live.map(c => ["avail", `${c.uid}_${j.month}`])], build: ([d, ...av]) => {
-        notes.length = 0;
-        if (!d) throw new Error(SHOW_GONE);
-        const sts = {}, rows = {};
-        live.forEach((c, i) => { if ((d.crew || []).some(x => x.uid === c.uid)) { sts[c.uid] = st; rows[c.uid] = av[i]; } });
-        const { writes, out } = crewStatusWrites(j, sts, rows, notes);
-        return [{ op: "update", col: "jobs", id: j.id, data: { showSt: st, crew: (d.crew || []).map(c => sts[c.uid] && !out.includes(c.uid) ? { ...c, st } : c), updatedBy: myEmail(), updatedAt: nowIso() } }, ...writes];
-    } }];
-    ops.push(makeLog(st === "C" ? "Show confirmed" : "Show set to not confirmed", { label: `${j.title} · ${fmtDay(j.month, jobDay(j))}` }, [{ field: "status", from: showConfirmed(j) ? "Confirmed" : "Not confirmed", to: st === "C" ? "Confirmed" : "Not confirmed" }], `${plural(live.length, "person")} now ${st === "C" ? "Confirmed" : "Soft"}`));
-    try { await commitOps(ops); sendNotes(ops); Roster.push(j.month); toast(st === "C" ? `${j.title}: everyone is Confirmed` : `${j.title}: everyone is Soft`); }
-    catch (er) { toast(friendlyError(er), "err"); }
+    const word = st === "C" ? "Confirmed" : "Soft", ownSt = (x, uid) => ((x.crew || []).find(c => c.uid === uid) || {}).st || "";
+    let base = j;
+    const once = async () => {
+        const uids = uniq((base.crew || []).map(c => c.uid)), notes = [], said = { n: 0, left: [] };
+        const now = st === "S" && uids.length ? await dayNow(base, uids) : null;
+        const ops = [{ op: "read", book: j.month, notes, reads: [["jobs", j.id], ...uids.map(u => ["avail", `${u}_${j.month}`]), ...(now ? now.reads : [])], build: ([d, ...av]) => {
+            notes.length = 0;
+            if (!d) throw new Error(SHOW_GONE);
+            const uidsNow = uniq((d.crew || []).map(c => c.uid));
+            if (uidsNow.slice().sort().join() !== uids.slice().sort().join() || uids.some(u => ownSt(d, u) !== ownSt(base, u) && ownSt(d, u) !== st))
+                throw Object.assign(new Error("Someone else changed who is on this show a moment ago, so nothing was saved."), { crewMoved: { ...d, id: j.id } });
+            const rows = Object.fromEntries(uids.map((u, i) => [u, av[i]])), day = jobDay(j), live = uids.filter(u => ["S", "C"].includes(dayState(rows[u], day)));
+            const { writes, out } = crewStatusWrites({ ...d, id: j.id }, Object.fromEntries(live.map(u => [u, st])), rows, notes, now, av.slice(uids.length));
+            const done = live.filter(u => !out.includes(u)), nameOf = u => ((d.crew || []).find(c => c.uid === u) || {}).name || "Someone";
+            said.n = done.length;
+            said.left = uids.filter(u => !done.includes(u)).map(u => `${nameOf(u)} ${out.includes(u) ? "is on another show that day" : ((rows[u] || {}).withdrawn || []).includes(day) ? "withdrew" : "is not booked that day any more"}`);
+            return [{ op: "update", col: "jobs", id: j.id, data: { showSt: st, crew: (d.crew || []).map(c => done.includes(c.uid) ? { ...c, st } : c), updatedBy: myEmail(), updatedAt: nowIso() } }, ...writes,
+                makeLog(st === "C" ? "Show confirmed" : "Show set to not confirmed", { label: `${j.title} · ${fmtDay(j.month, day)}` }, [{ field: "status", from: showConfirmed(base) ? "Confirmed" : "Not confirmed", to: st === "C" ? "Confirmed" : "Not confirmed" }], `${plural(said.n, "person")} now ${word}`)];
+        } }];
+        await commitOps(ops);
+        return { ops, said };
+    };
+    try {
+        for (;;) {
+            let res;
+            try { res = await freshly(once); }
+            catch (er) {
+                if (!er || !er.crewMoved) throw er;
+                const d = er.crewMoved, was = uniq((base.crew || []).map(c => c.uid)), is = uniq((d.crew || []).map(c => c.uid)), name = (x, u) => ((x.crew || []).find(c => c.uid === u) || {}).name || "Someone";
+                const lines = [...is.filter(u => !was.includes(u)).map(u => `${name(d, u)} was added`), ...was.filter(u => !is.includes(u)).map(u => `${name(base, u)} was taken off`),
+                    ...is.filter(u => was.includes(u) && ownSt(d, u) !== ownSt(base, u)).map(u => `${name(d, u)} was set to ${CREW_STATUS[ownSt(d, u)] || "no status"}`)];
+                if (!(await uiConfirm({ title: `${j.title} changed a moment ago`, confirmText: st === "C" ? "Confirm everyone" : "Set everyone to Soft",
+                    message: `${lines.join("\n")}\n\nOn it now: ${(d.crew || []).map(c => c.name).join(", ") || "nobody"}.\nNothing is saved yet.` }))) return;
+                base = d; continue;
+            }
+            sendNotes(res.ops); Roster.push(j.month);
+            const { n, left } = res.said, all = n + left.length;
+            return !left.length ? toast(!n ? `${j.title} is marked ${st === "C" ? "confirmed" : "not confirmed"}` : n === 1 ? `${j.title}: 1 person is ${word}` : `${j.title}: all ${n} are ${word}`)
+                : toast(`${j.title}: ${n} of ${all} ${n === 1 ? "is" : "are"} ${word}. Not changed: ${left.join("; ")}.`, "err", 10000);
+        }
+    } catch (er) { toast(friendlyError(er), "err"); }
 }
 const bookedOn = j => (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid))).length;   // people who withdrew are not counted
 const showStatusOf = j => (j.crew || []).some(c => ["S", "C"].includes(crewStatus(j, c.uid))) ? (showConfirmed(j) ? "C" : "S") : (j.showSt === "C" ? "C" : "S");

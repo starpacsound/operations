@@ -60,10 +60,15 @@ service cloud.firestore {
     }
     // v7.3.2: `chg` is the database's own time of the last save (tickets, loans, shows, reports, reminders), so a phone that kept a copy can
     // ask only for what is newer. Nobody can write another time into it.
+    // v7.3.4: no empty lines in a list of gear. (A record that already holds one may still be saved: the app shows such a line as damaged.)
+    function noGaps(k) { return !request.resource.data.get(k, []).hasAny([null, '']) || (resource != null && resource.data.get(k, []).hasAny([null, ''])); }
     function okChg() {
       let d = request.resource.data;
       return !('chg' in d) || d.chg == request.time || (resource != null && d.chg == resource.data.get('chg', null));
     }
+    // v7.3.4: "Pause booking" (Settings > Release check) holds for everybody, Admins too, whatever app they use: no show, call, booking, Publish or
+    // Hide until an Admin unticks it. Free days, withdrawing and gear lists go on.
+    function notPaused() { return !exists(/databases/$(db)/documents/settings/app) || get(/databases/$(db)/documents/settings/app).data.get('bookingPaused', false) != true; }
     // An ISO time written by the app ("2027-01-05T09:30:00.000Z") as a time of the database, and: is it now? (10 minutes for a clock that is off)
     function isoTime(s) { return timestamp.date(int(s[0:4]), int(s[5:7]), int(s[8:10])) + duration.time(int(s[11:13]), int(s[14:16]), int(s[17:19]), 0); }
     function notAhead(s) { return s is string && s.size() >= 20 && isoTime(s) < request.time + duration.value(11, 'm'); }
@@ -193,9 +198,10 @@ service cloud.firestore {
     }
     match /settings/app {
       allow read: if active();                   // Sheet and script addresses, published months: approved people only
-      allow write: if isAdmin() && (isPrimary() || (request.resource != null
+      function monthsKept() { return resource == null || request.resource == null || resource.data.get('bookingPaused', false) != true || request.resource.data.get('publishedMonths', []) == resource.data.get('publishedMonths', []); }
+      allow write: if isAdmin() && monthsKept() && (isPrimary() || (request.resource != null
         && request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys().hasAny(['guidesUrl', 'sheetImportUrl', 'showsSheetId']) == false));
-      allow update: if active() && me().role == 'Co-Admin' && ownFields(ticks('admin'), ticks('avail')) && okApp(request.resource.data);
+      allow update: if active() && me().role == 'Co-Admin' && ownFields(ticks('admin'), ticks('avail')) && monthsKept() && okApp(request.resource.data);
       function okApp(d) {
         return d.get('appName', '') is string && d.get('appName', '').size() <= 200 && d.get('logo', '') is string && d.get('logo', '').size() <= 400000
           && d.get('sheetImportGeneral', '') is string && d.get('sheetImportGeneral', '').size() <= 300 && d.get('sheetImportDetailed', '') is string && d.get('sheetImportDetailed', '').size() <= 300
@@ -248,12 +254,12 @@ service cloud.firestore {
       allow write: if isAdmin()
         // a Co-Admin with "Manage venues" may also remove them and change colours
         || (coTool('venues') && request.resource != null && request.resource.data.keys().hasOnly(['list', 'colors'])
-            && request.resource.data.list is list && request.resource.data.list.size() <= 500 && request.resource.data.list.join('').size() <= 30000
+            && request.resource.data.list is list && request.resource.data.list.size() <= 500 && !request.resource.data.list.hasAny([null, '']) && request.resource.data.list.join('').size() <= 30000
             && request.resource.data.get('colors', {}) is map && request.resource.data.get('colors', {}).size() <= 600)
         || (active() && (ticks('avail').get('book', false) == true || (ticks('shows').get('signOut', false) == true && ticks('shows').get('venue', true) == true))
             && request.resource.data.keys().hasOnly(['list', 'colors'])
             && request.resource.data.list is list
-            && request.resource.data.list.size() <= 500
+            && request.resource.data.list.size() <= 500 && !request.resource.data.list.hasAny([null, ''])
             && request.resource.data.list.hasAll(resource == null ? [] : resource.data.get('list', []))
             // colours: may only add a colour for a venue that has none; existing colours are admin-only
             && request.resource.data.get('colors', {}) is map
@@ -293,7 +299,10 @@ service cloud.firestore {
         && request.resource.data.isPrimary == false
         && request.resource.data.get('perm', {}).size() == 0
         && request.resource.data.editCols.size() == 0
-        && request.resource.data.viewCols.size() == 0;
+        && request.resource.data.viewCols.size() == 0
+        && request.resource.data.get('viewCats', []).size() == 0 && request.resource.data.get('editCats', []).size() == 0
+        && request.resource.data.get('createdAt', '') is string && request.resource.data.get('createdAt', '').size() <= 40
+        && request.resource.data.get('updatedAt', '') is string && request.resource.data.get('updatedAt', '').size() <= 40;
 
       // v7.3: four jobs an Admin can hand to a Co-Admin. Only ever on somebody else who is a Member and stays a Member; the role, the
       // primary mark, the password marks and the email can't be touched, so none of them leads to an Admin or Co-Admin account.
@@ -312,7 +321,7 @@ service cloud.firestore {
                  && ((was.status == 'active' && d.status == 'disabled') || (was.status == 'disabled' && d.status == 'active')))
             || (tick('admin', 'ticks', false) && was.status == 'active' && changed().hasOnly(['perm', 'permV', 'viewCols', 'editCols', 'viewCats', 'editCats', 'updatedAt'])
                  && d.perm is map && d.perm.size() <= 40 && d.viewCols is list && d.editCols is list && d.viewCats is list && d.editCats is list && d.viewCats.size() <= 60 && d.editCats.size() <= 60
-                 && noAdminTools(d)));
+                 && noAdminTools(d) && noNewBigTicks(d.perm, was.get('perm', {}))));
       }
       // exactly the ticks the Admin saved as the Member template
       function asTemplate(d, t) { return t.permV == 2 && d.permV == 2 && d.perm == t.perm && d.viewCols == t.viewCols && d.editCols == t.editCols && d.viewCats == t.viewCats && d.editCats == t.editCats; }
@@ -322,17 +331,29 @@ service cloud.firestore {
             'colours': false, 'crewRoles': false, 'idle': false, 'importSource': false, 'fullBackup': false, 'reads': false}).changedKeys().size() == 0
           && d.perm.get('avail', {}).get('publish', false) == false;
       }
+      // v7.3.4: only an Admin newly gives "Book people" (shows hidden months), "Delete assets" and the Activity Log. Who has one already keeps it.
+      function noNewBigTicks(p, old) {
+        return (p.get('avail', {}).get('book', false) == false || old.get('avail', {}).get('book', false) == true)
+          && (p.get('catalogue', {}).get('delete', false) == false || old.get('catalogue', {}).get('delete', false) == true)
+          && (p.get('logs', {}).get('view', false) == false || old.get('logs', {}).get('view', false) == true);
+      }
       // Users may only change their last-seen time (updatedAt is stamped on every save, see people.js). A new name goes through an Admin (S11).
       // Admins manage everyone else. Nobody can edit the primary admin except themselves,
       // and "primary" can't be granted or removed from the app.
       allow update: if
-        (signedIn() && uid() == userId && changed().hasOnly(['lastSeen', 'updatedAt'])
-            && request.resource.data.get('lastSeen', '') is string && request.resource.data.get('lastSeen', '').size() <= 40)
+        (active() && uid() == userId && changed().hasOnly(['lastSeen', 'updatedAt']) && selfTimes())
         // ...record that their email is verified (only true, and only when it really is)
-        || (verified() && uid() == userId && changed().hasOnly(['emailVerified', 'emailVerifiedAt', 'updatedAt']) && request.resource.data.emailVerified == true)
+        || (verified() && uid() == userId && changed().hasOnly(['emailVerified', 'emailVerifiedAt', 'updatedAt']) && request.resource.data.emailVerified == true
+            && resource.data.get('emailVerified', false) != true && resource.data.status in ['active', 'pending'] && selfTimes())
         // v7.3.2: nobody clears their own "must change password" mark. The backup script does, after Google confirms the new password.
         // v5.4: a Co-Admin with "Reset passwords" may flag an active non-Admin (the backup script then sets the password).
         || (active() && (me().role == 'Admin' ? adminJob(userId) : (resetFlag(userId) || memberJob(userId))));
+      // v7.3.4: the times people write about themselves are times, not a place to keep things
+      function selfTimes() {
+        let d = request.resource.data;
+        return d.get('lastSeen', '') is string && d.get('lastSeen', '').size() <= 40 && d.get('updatedAt', '') is string && d.get('updatedAt', '').size() <= 40
+          && d.get('emailVerifiedAt', '') is string && d.get('emailVerifiedAt', '').size() <= 40;
+      }
       function resetFlag(userId) {
         return me().role == 'Co-Admin' && tick('admin', 'resetPw', false) && uid() != userId
             && resource.data.status == 'active' && resource.data.role != 'Admin' && resource.data.get('isPrimary', false) == false
@@ -405,9 +426,9 @@ service cloud.firestore {
       }
       allow read: if isAdmin() || (active() && canSeeCat(resource.data.cat));
       allow create: if isAdmin()
-        || (active() && nb().keys().hasOnly(['cat', 'v', 'items', 'last']) && nb().items.keys().hasOnly(nb().last) && entriesOk());
+        || (active() && nb().cat is string && nb().cat.size() <= 200 && nb().keys().hasOnly(['cat', 'v', 'items', 'last']) && nb().items.keys().hasOnly(nb().last) && entriesOk());
       allow update: if isAdmin()
-        || (active() && changed().hasOnly(['items', 'v', 'last'])
+        || (active() && changed().hasOnly(['items', 'v', 'last']) && nb().v is int && nb().items != resource.data.items
             && nb().items.diff(resource.data.items).affectedKeys().hasOnly(nb().last)
             && entriesOk());
       allow delete: if isAdmin();
@@ -418,13 +439,32 @@ service cloud.firestore {
       allow read: if active();
       allow create: if isAdmin();
       allow update: if isAdmin()
-        || (active() && request.resource.data.keys().hasOnly(['seq', 'bundles', 'recent', 'updatedAt'])
+        // v7.3.4: a save names the 1 to 5 groups it changed (touched). Each of them must really have been changed in this same save, and its line here
+        // and the new lines of the list must be complete, so nobody can blank the stock for everyone or make every phone download it again.
+        || (active() && request.resource.data.keys().hasOnly(['seq', 'bundles', 'recent', 'updatedAt', 'touched'])
             && request.resource.data.seq == resource.data.seq + 1
-            && request.resource.data.recent is list && request.resource.data.recent.size() <= 300
-            && request.resource.data.bundles is map
-            // S12: a save moves on the bundles it touched; it can't drop one or scramble the rest
+            && request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 40
+            && request.resource.data.recent is list && request.resource.data.recent.size() <= 300 && recentOk()
+            && request.resource.data.bundles is map && request.resource.data.touched is list
+            && request.resource.data.touched.size() >= 1 && request.resource.data.touched.size() <= 5
             && request.resource.data.bundles.diff(resource.data.bundles).removedKeys().size() == 0
-            && request.resource.data.bundles.diff(resource.data.bundles).affectedKeys().size() <= 25);
+            && request.resource.data.bundles.diff(resource.data.bundles).affectedKeys() == request.resource.data.touched.toSet()
+            && groupOk(0) && groupOk(1) && groupOk(2) && groupOk(3) && groupOk(4));
+      function groupOk(i) {
+        let d = request.resource.data; let t = d.touched;
+        return t.size() <= i || lineOk(d.bundles[t[i]], resource.data.bundles.get(t[i], {}).get('n', 0), d.seq, getAfter(/databases/$(db)/documents/invBundles/$(t[i])).data);
+      }
+      function lineOk(g, was, seq, after) {     // was = how many assets it had: a save moves only a few
+        return g.keys().hasOnly(['cat', 'v', 'n', 'sz']) && g.v == seq && g.n is int && g.n >= 0 && g.n - was <= 10 && was - g.n <= 10 && g.sz is number && after.v == seq && after.cat == g.cat;
+      }
+      // the list of recent changes: old lines only go when it is full; a new line is about a group of this save (at most 2 for each of 5 assets)
+      function recentOk() {
+        let d = request.resource.data; let old = resource.data.recent; let l = d.recent.removeAll(old); let n = l.size(); let full = old.size() >= 285 || old.size() == 0 || old[0].b != '';
+        return n >= 1 && n <= 11 && (full || old.removeAll(d.recent).size() == 0)
+          && rOk(l[0], d, full) && (n < 2 || rOk(l[1], d, full)) && (n < 3 || rOk(l[2], d, full)) && (n < 4 || rOk(l[3], d, full)) && (n < 5 || rOk(l[4], d, full)) && (n < 6 || rOk(l[5], d, full))
+          && (n < 7 || rOk(l[6], d, full)) && (n < 8 || rOk(l[7], d, full)) && (n < 9 || rOk(l[8], d, full)) && (n < 10 || rOk(l[9], d, full)) && (n < 11 || rOk(l[10], d, full));
+      }
+      function rOk(e, d, full) { return e.keys().hasOnly(['s', 'b', 'id']) && e.s is int && e.id is string && e.id.size() <= 200 && (e.b == '' ? full && e.s <= d.seq : e.s == d.seq && e.b in d.touched); }
       allow delete: if isAdmin();
     }
 
@@ -458,7 +498,7 @@ service cloud.firestore {
 
     // ---------- equipment loans ----------
     match /loans/{id} {
-      function okLoan() { let d = request.resource.data; return okChg() && d.status in ['requested', 'approved', 'rejected', 'cancelled', 'collected', 'returnRequested', 'returned'] && d.get('items', []) is list && d.get('items', []).size() <= 100 && d.get('assigned', []) is list && d.get('assigned', []).size() <= 500; }
+      function okLoan() { let d = request.resource.data; return okChg() && d.status in ['requested', 'approved', 'rejected', 'cancelled', 'collected', 'returnRequested', 'returned'] && d.get('items', []) is list && d.get('items', []).size() <= 100 && d.get('assigned', []) is list && d.get('assigned', []).size() <= 500 && noGaps('items') && noGaps('assigned'); }
       function seesLoans(p) { return p.get('manage', false) == true || p.get('viewAll', false) == true; }
       allow read: if active() && (resource.data.requestedByUid == uid() || me().role == 'Admin' || seesLoans(ticks('loans')));
       // A request from the Loans tab, or a loan created straight from the catalogue ("On Loan").
@@ -520,7 +560,7 @@ service cloud.firestore {
       }
       // p = the person's My Availability ticks, everywhere below
       // v7.3: without "Confirm bookings" a booker leaves the confirmed days as they are
-      function books(p) { return (me().role == 'Admin' || p.get('book', false) == true) && confOk(p); }
+      function books(p) { return (me().role == 'Admin' || p.get('book', false) == true) && confOk(p) && notPaused(); }
       function confOk(p) { return me().role == 'Admin' || p.get('confirm', true) == true || request.resource.data.get('conf', []).toSet() == (resource == null ? [] : resource.data.get('conf', [])).toSet(); }
       allow read: if active() && (mine() || me().role == 'Admin' || ticks('avail').get('viewAll', false) == true || ticks('avail').get('book', false) == true);
       // v7.3: "is there a record of mine for this month yet?" may be asked too, so a first save can add to one a booker just made.
@@ -557,7 +597,7 @@ service cloud.firestore {
         && (ownMonth(ticks('avail'))
           // Booker: bookings (and adding the booked day to avail).
           || (changed().hasOnly(['avail', 'soft', 'conf', 'withdrawn', 'updatedAt', 'updatedBy']) && books(ticks('avail'))));
-      allow delete: if isAdmin();
+      allow delete: if isAdmin() && notPaused();
     }
     // bookings/{uid}_{month}, from January 2027: { uid, month, name, casualId, soft[], conf[], withdrawn[], shows{day: jobId}, updatedAt, updatedBy }.
     // The person reads theirs only while the month is published. Publish and Hide change one setting; no booking is moved.
@@ -565,7 +605,10 @@ service cloud.firestore {
     match /bookings/{docId} {
       function bk() { return request.resource.data; }
       function okBk() {
-        return bk().keys().hasOnly(['uid', 'month', 'name', 'casualId', 'soft', 'conf', 'withdrawn', 'shows', 'updatedAt', 'updatedBy'])
+        return bk().keys().hasOnly(['uid', 'month', 'name', 'casualId', 'soft', 'conf', 'withdrawn', 'shows', 'updatedAt', 'updatedBy', 'chg'])
+          // v7.3.4: the database's own time of this save. The shared copies and the Shows Sheet ask for what is newer by it, so a phone with a wrong
+          // clock (or somebody writing an old time) can't make a booking go unnoticed.
+          && bk().chg == request.time && bk().updatedAt is string && bk().updatedAt.size() <= 40
           && bk().month is string && bk().month.matches('^20(2[7-9]|3[0-5])-(0[1-9]|1[0-2])$')
           && docId == bk().uid + '_' + bk().month
           && bk().soft is list && bk().soft.size() <= 31 && bk().conf is list && bk().conf.size() <= 31 && bk().withdrawn is list && bk().withdrawn.size() <= 31
@@ -586,18 +629,21 @@ service cloud.firestore {
       // The person may only withdraw from a soft booking, and only while they can see the month.
       function withdraws(p) {
         return resource != null && resource.data.uid == uid() && p.get('edit', false) == true && p.get('withdraw', true) == true && monthOpen(resource.data.month)
-            && changed().hasOnly(['soft', 'withdrawn', 'shows', 'updatedAt', 'updatedBy'])
-            && resource.data.soft.hasAll(bk().soft) && nearNow(bk().updatedAt) && bk().withdrawn.hasAll(resource.data.withdrawn)
+            && changed().hasOnly(['soft', 'withdrawn', 'shows', 'updatedAt', 'updatedBy', 'chg'])
+            && resource.data.soft.hasAll(bk().soft) && bk().withdrawn.hasAll(resource.data.withdrawn)
+            // the days they withdraw from were soft, and only those days lose their show: a confirmed day keeps its place
+            && resource.data.soft.removeAll(bk().soft).hasAll(bk().withdrawn.removeAll(resource.data.withdrawn))
+            && bk().shows.diff(resource.data.shows).affectedKeys().hasOnly(resource.data.soft.removeAll(bk().soft))
             && bk().shows.diff(resource.data.shows).addedKeys().size() == 0;
       }
-      allow create, update: if active() && okBk() && daysKept() && (mayBook(ticks('avail')) || withdraws(ticks('avail')));
-      allow delete: if isAdmin();
+      allow create, update: if active() && okBk() && daysKept() && ((mayBook(ticks('avail')) && notPaused()) || withdraws(ticks('avail')));
+      allow delete: if isAdmin() && notPaused();
     }
     // Saved copy of everyone's bookings of one month, for the team grid: { month, rows, mark, builtAt, n }.
     match /bookingMonths/{month} {
       allow read: if seesHidden() || (teamSide() && monthOpen(month));
       allow create, update: if (seesHidden() || (teamSide() && monthOpen(month)))
-        && request.resource.data.keys().hasOnly(['month', 'rows', 'mark', 'builtAt', 'n'])
+        && request.resource.data.keys().hasOnly(['month', 'rows', 'mark', 'builtAt', 'n', 'by']) && request.resource.data.get('by', 'chg') == 'chg'
         && request.resource.data.month == month && okCopy(1500);
       allow delete: if isAdmin();
     }
@@ -648,7 +694,7 @@ service cloud.firestore {
         || ((((uid() in resource.data.crewUids || ticks('events').get('viewAll', false) == true || ticks('avail').get('viewAll', false) == true) && monthOpen(resource.data.month))
              || seesHidden())
             && (farOk(resource.data.month) || farOk(resource.data.date))));
-      allow delete: if part('avail', 'book', 'jobsDelete');
+      allow delete: if part('avail', 'book', 'jobsDelete') && notPaused();
       // v7.3.2: nobody is on two shows on one day. From January 2027 a save may add one person at a time to a show, and only when that
       // person's booking record gives the day to this very show (bookings/{uid}_{month}.shows; it can hold one show per day).
       function onePlace() {
@@ -660,8 +706,17 @@ service cloud.firestore {
       }
       // A show stays on its date, or its crew's days would not belong to it any more.
       function sameDay() { return resource == null || resource.data.get('month', '') < '2027-01' && request.resource.data.get('month', '') < '2027-01' || !changed().hasAny(['date', 'month', 'kind']); }
+      // v7.3.4: the date is a real day of 2020 to 2035 and the month is that date's own month, so no show can be filed under another month
+      // (a hidden month's show under one that everybody sees). Asked when a show is made or its date changes; older records stay as they are.
+      function realDay(d) {
+        return d.date is string && d.month is string && d.date.matches('^20[23][0-9]-[0-9]{2}-[0-9]{2}$') && d.date[0:7] == d.month
+          && d.date >= '2020-01-01' && d.date < '2036-01-01'
+          && int(d.date[5:7]) >= 1 && int(d.date[5:7]) <= 12 && int(d.date[8:10]) >= 1
+          && int(d.date[8:10]) <= (int(d.date[5:7]) in [4, 6, 9, 11] ? 30 : int(d.date[5:7]) != 2 ? 31 : int(d.date[0:4]) % 4 == 0 ? 29 : 28);
+      }
+      function dayOk() { return (resource != null && !changed().hasAny(['date', 'month'])) || realDay(request.resource.data); }
       // v7.3: without "Create and edit shows" a booker only puts people on a show and takes them off
-      allow create, update: if active() && (me().role == 'Admin' || ticks('avail').get('book', false) == true) && (me().role == 'Admin' || ticks('avail').get('jobs', true) == true || (resource != null && changed().hasOnly(['crew', 'crewUids', 'showSt', 'updatedBy', 'updatedAt']))) && onePlace() && sameDay() && request.resource.data.kind in ['show', 'maint'] && request.resource.data.crew is list && request.resource.data.crewUids is list && request.resource.data.title is string && request.resource.data.title.size() <= 200;
+      allow create, update: if active() && (me().role == 'Admin' || ticks('avail').get('book', false) == true) && (me().role == 'Admin' || ticks('avail').get('jobs', true) == true || (resource != null && changed().hasOnly(['crew', 'crewUids', 'showSt', 'updatedBy', 'updatedAt']))) && notPaused() && dayOk() && onePlace() && sameDay() && request.resource.data.kind in ['show', 'maint'] && request.resource.data.crew is list && !request.resource.data.crew.hasAny([null]) && request.resource.data.crewUids is list && request.resource.data.title is string && request.resource.data.title.size() <= 200;
     }
     // Remembered show names / roles / times for type-and-select.
     match /settings/rosterLists {
@@ -727,21 +782,26 @@ service cloud.firestore {
     function onShowCrew()    { return uid() in resource.data.get('crewUids', []); }
     function isJobShow()     { return resource.data.get('jobId', '') is string && resource.data.get('jobId', '') != ''; }
     match /shows/{id} {
-      function okShow() { let d = request.resource.data; return okChg() && d.items is list && d.items.size() <= 500 && d.get('missingCount', 0) is int && d.get('missingCount', 0) >= 0 && d.get('missingCount', 0) <= 99999; }
+      function okShow() { let d = request.resource.data; return okChg() && d.items is list && d.items.size() <= 500 && noGaps('items') && d.get('missingCount', 0) is int && d.get('missingCount', 0) >= 0 && d.get('missingCount', 0) <= 99999; }
       // Members only ever see their own sign-outs (locked for the Member role, whatever the ticks say) and their jobs' ones.
       // "Has this show's list been started yet?" gets an answer when it hasn't.
       allow get: if active() && resource == null;
-      allow read: if active() && (me().role == 'Admin' || ((resource.data.createdByUid == uid() || onShowCrew() || (ticks('shows').get('viewAll', false) == true && opened()))
+      // v7.3.4: every list says which month it belongs to ("" = an ordinary sign-out, no show of the calendar). A list of a hidden month is only read by
+      // people who may see hidden months, alone or in a search: Members ask for the months they may see. A list without a month is not shown to them.
+      function listOpen() { return monthOpen(resource.data.month); }
+      function seesLists() { return ticks('shows').get('viewAll', false) == true && opened() && (me().role != 'Member' || ticks('avail').get('book', false) == true || listOpen()); }
+      allow read: if active() && (me().role == 'Admin' || ((((resource.data.createdByUid == uid() || onShowCrew()) && (listOpen() || seesHidden())) || seesLists())
         // gear still out stays visible, however old the show is
-        && (resource.data.status == 'out' || farOk(resource.data.showDate))));
+        && (resource.data.status == 'out' || farOk(resource.data.showDate) || (resource.data.month != '' && farOk(resource.data.month)))));
       allow create: if active() && okShow()
         && request.resource.data.createdByUid == uid()
         && request.resource.data.status == 'out'
         && request.resource.data.venue is string
         && request.resource.data.venue.size() > 0
-        && (((me().role == 'Admin' || ticks('shows').get('signOut', false) == true) && !('jobId' in request.resource.data) && !('crewUids' in request.resource.data))
+        && (((me().role == 'Admin' || ticks('shows').get('signOut', false) == true) && !('jobId' in request.resource.data) && !('crewUids' in request.resource.data) && request.resource.data.month == '')
             || (request.resource.data.jobId is string
                 && id == 'job_' + request.resource.data.jobId
+                && request.resource.data.month == jobAfter(request.resource.data.jobId).month
                 && request.resource.data.crewUids == jobAfter(request.resource.data.jobId).crewUids
                 // no gear list may be started for a show in a hidden month
                 && monthOpen(jobAfter(request.resource.data.jobId).month)
@@ -767,7 +827,11 @@ service cloud.firestore {
           ? (now > was ? adds : now == was && (adds || signs)) && changed().hasOnly(['items', 'history', 'updatedAt', 'updatedBy', 'chg'])
           : signs && signsIn());
       }
-      allow update: if active() && okShow() && (me().role == 'Admin' || showStep(ticks('shows')));
+      // the month is written once: by whoever starts the list, or (older lists, and nobody else may) by an Admin's "Prepare gear lists"
+      function monthOk() { let d = request.resource.data; return !changed().hasAny(['month', 'jobId']) || (!changed().hasAny(['jobId']) && (d.get('jobId', '') != '' ? d.month.matches('^20[0-9]{2}-[0-9]{2}$') : d.month == '')); }
+      // a list of a hidden month: only its crew is kept in step by people who can't open it
+      allow update: if active() && okShow() && monthOk() && (me().role == 'Admin'
+        || (showStep(ticks('shows')) && (changed().hasOnly(['crewUids', 'updatedAt', 'updatedBy', 'chg']) || listOpen() || seesHidden())));
       allow delete: if isPrimary();
     }
 
@@ -875,13 +939,21 @@ service cloud.firestore {
         && me().get('viewCats', []).size() == 0 && resource.data.assetId > '' && request.query.limit <= 100;
       allow create: if active() && request.resource.data.byUid == uid() && request.resource.data.by is string && request.resource.data.by.lower() == request.auth.token.email.lower()
         && request.resource.data.byName is string && request.resource.data.byName.size() <= 80
-        && request.resource.data.note is string && request.resource.data.note.size() <= 4000 && request.resource.data.changes is list && request.resource.data.changes.size() <= 60;
+        && request.resource.data.note is string && request.resource.data.note.size() <= 4000 && logSize(request.resource.data);
+      // v7.3.4: only the boxes a log line has, each with a limit. What changed is kept as one text, because a list can't be measured here.
+      function logSize(d) {
+        return d.keys().hasOnly(['at', 'by', 'byName', 'byUid', 'action', 'assetId', 'assetLabel', 'category', 'changes', 'changesText', 'note', 'ticketId'])
+          && d.action is string && d.action.size() <= 120 && d.assetLabel is string && d.assetLabel.size() <= 1000 && d.category is string && d.category.size() <= 200
+          && d.assetId is string && d.assetId.size() <= 200 && d.ticketId is string && d.ticketId.size() <= 200 && d.at is string && d.at.size() <= 40
+          && d.get('changesText', '') is string && d.get('changesText', '').size() <= 20000
+          && d.changes is list && d.changes.size() <= (me().role == 'Member' ? 0 : 60);
+      }
       allow update: if false;
       allow delete: if isPrimary();
     }
 
     // The app asks for this one record to learn which rules are published (Settings > Release check). Nothing is stored in it.
-    match /release/{which} { allow get: if active() && which in ['rules-7-3-1', 'rules-7-3-2']; }
+    match /release/{which} { allow get: if active() && which in ['rules-7-3-4']; }
 
     // Everything else is closed.
     match /{path=**} {

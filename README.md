@@ -1,4 +1,4 @@
-# Showbase / STAR Inventory - Gear, Shows & Crew (v7.3.3)
+# Showbase / STAR Inventory - Gear, Shows & Crew (v7.3.4)
 
 A live inventory app for a production / AV team. **Firebase Auth + Firestore** hold the data and logins,
 every change is also pushed **one-way to Google Sheets** as a backup, and the site is a static page hosted on **GitHub Pages**.
@@ -13,6 +13,17 @@ Browser (GitHub Pages)  ──read/write──▶  Firestore  (source of truth, 
 Try it with no setup: open `public/index.html?demo` (offline sample data, quick sign-in buttons, nothing is saved).
 
 ---
+
+## What's new in v7.3.4 - bookings, database rules and emails made safe
+- **Bookings go by what is saved now, not by an old screen.** Confirm all, Remove, Edit, Clear and adding someone look at the day again inside the save: a confirmed show stays confirmed, and a withdrawal that arrived while a window was open is never undone.
+- **Pause booking stops everyone, Admins too**, enforced by the database. Withdrawals and free days keep working; an Admin can untick it.
+- **Gear lists of hidden months are locked in the database.** Every list now carries its month; an Admin presses **Prepare gear lists** once (Settings › Release check).
+- **Nobody can blank or damage the shared stock list**, and a damaged line in a list is shown and can be put right instead of breaking the page.
+- **Only an Admin newly gives** Book people, Delete assets and the Activity Log. People who have them keep them.
+- **Booking emails:** each is claimed before it is sent and the booking is checked once more just before, so nobody is told twice or told something old. If Google stops half-way, the booker is told who to ask.
+- **A wrong phone clock no longer hides a booking or a withdrawal** from other screens and the Shows Sheet.
+- **Set-up, in this order:** tick Pause booking; upload the app files; publish `firestore.rules` and the 3 new indexes in `firestore.indexes.json` right after; paste `apps-script/shows/Code.gs` and `apps-script/Code.gs` (keep your own settings at the top) as a **new version**; press **Prepare gear lists**; check that Release check is green; untick Pause booking. Everyone closes and reopens the app.
+- **To undo:** never go back to an older version once months are prepared. Tick Pause booking and repair forward.
 
 ## What's new in v7.3 - hidden months are locked in the database, no double-booking
 - **Hidden months are really hidden.** Until now the app hid an unpublished month, but the shows and bookings still reached the member's browser. Now the database refuses: a member's shows in a month that is not published can't be read by them, and bookings of a hidden month are kept in a separate place (`availDraft`) only bookers can read. Publish moves the month's bookings to where members, the Shows Sheet and the emails read them; Hide again moves them back. Members still mark their own free days in a hidden month. **Works once `firestore.rules` is published**; until then the app behaves as in v7.1.1.

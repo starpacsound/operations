@@ -38,7 +38,7 @@ def desktop(browser):
     login(page, "admin", "availability")
     page.evaluate("async () => { const m = addMonths(thisMonth(), 1); await store.commitPlain([{ op: 'merge', col: 'settings', id: 'app', data: { publishedMonths: [thisMonth(), m] } },"
                   "{ op: 'set', col: 'jobs', id: 'find1', data: { kind: 'show', title: 'Finder Gig', month: m, date: m + '-20', start: '19:00', end: '01:00', venue: 'LT1', crew: [], crewUids: [], manpower: [{ role: 'SE', qty: 1 }], showSt: 'S' } },"
-                  "{ op: 'set', col: 'avail', id: 'u-member_' + m, data: { uid: 'u-member', month: m, avail: ['20'], times: { '20': '18:00-23:59' }, soft: [], conf: [], name: 'Marcus', updatedAt: new Date(Date.now() + 1000).toISOString() } },"
+                  "{ op: 'set', col: 'avail', id: 'u-member_' + m, data: { ...((await store.getDoc('avail', 'u-member_' + m)) || {}), uid: 'u-member', month: m, avail: ['20'], times: { '20': '18:00-23:59' }, name: 'Marcus', updatedAt: new Date(Date.now() + 1000).toISOString() } },"
                   "{ op: 'set', col: 'avail', id: 'u-crew_' + m, data: { uid: 'u-crew', month: m, avail: ['20'], times: { '20': '08:00-12:00' }, soft: [], conf: [], name: 'Priya', updatedAt: new Date(Date.now() + 2000).toISOString() } }]); availMonth = m; availTab = 'shows'; renderAvailability(); }")
     page.wait_for_timeout(600)
     r = page.evaluate("(() => { const j = monthJobs.find(x => x.id === 'find1'), f = crewFor(j, 'SE', rosterPeople()); return { all: [...f.whole, ...f.part, ...f.other].map(p => p.uid + ':' + p.cover), notThen: f.notThen }; })()")
@@ -89,7 +89,7 @@ def desktop(browser):
     check("pack-down: an own list keeps its ticks on the device", "2 lines left" in page.inner_text("#pd-count"))
     page.evaluate("Pack.close()")
     # a shared crew list, with the signal gone in the middle of a tick
-    page.evaluate("async () => { await store.commitPlain([{ op: 'set', col: 'shows', id: 'job_p1', data: { title: 'Crew list', status: 'out', showDate: today(), venue: 'LT1', jobId: 'p1', crewUids: ['u-member'], createdByUid: 'u-admin', items: [{ name: 'SM58', qty: 4 }, { name: 'XLR 10m', qty: 2 }] } }]); }"); page.wait_for_timeout(400)
+    page.evaluate("async () => { await store.commitPlain([{ op: 'set', col: 'shows', id: 'job_p1', data: { title: 'Crew list', status: 'out', showDate: today(), venue: 'LT1', jobId: 'p1', month: thisMonth(), crewUids: ['u-member'], createdByUid: 'u-admin', items: [{ name: 'SM58', qty: 4 }, { name: 'XLR 10m', qty: 2 }] } }]); }"); page.wait_for_timeout(400)
     page.evaluate("Pack.open('job_p1')"); page.evaluate("window._ct = store.commit; window._cp = store.commitPlain; window._rt = store.runTicks; let rej; window._gate = new Promise((r, j) => { rej = j; }); _gate.catch(() => {}); window._cut = () => rej(new Error('offline')); ['commit', 'commitPlain'].forEach(k => { store[k] = () => _gate; }); 0")
     page.click("#packdown .pd-row >> nth=0"); page.wait_for_timeout(400)
     t = page.inner_text("#packdown"); check("pack-down: until a shared tick is saved it says so and doesn't count", "Not saved yet" in t and "2 lines left" in t)
@@ -158,7 +158,9 @@ def desktop(browser):
     check("venue card: only an https map link is saved", bad and "card saved" in toasts(page))
     page.evaluate("VenueCards.clear()"); db(page); page.evaluate("openVenueCards(['LT1', 'The Arc'])"); page.wait_for_timeout(400); t = page.inner_text("#vn-cards"); n = db(page); page.evaluate("openVenueCards(['LT1', 'The Arc'])"); page.wait_for_timeout(200)
     check("venue card: one read per venue, then none that day; several venues each have theirs", "Gate B" in t and "Nothing filled in yet" in t and n == 2 and db(page) == 0)
-    page.evaluate("closeDynModal()"); go(page, "events"); page.locator("[data-ev-open]").first.click(); page.wait_for_timeout(200); page.click("[data-venue-card]"); page.wait_for_timeout(200)
+    page.evaluate("closeDynModal()"); go(page, "events")
+    if not page.locator("[data-ev-open]").count(): page.click("[data-ev-month='1']"); page.wait_for_timeout(300)      # at the end of a month the demo's shows are all in the next one
+    page.locator("[data-ev-open]").first.click(); page.wait_for_timeout(200); page.click("[data-venue-card]"); page.wait_for_timeout(200)
     check("venue card: opens from the show in the calendar", page.locator("#vn-cards").count() == 1); page.evaluate("closeDynModal()")
     r = page.evaluate("async () => { const f = store.getDoc; store.getDoc = () => Promise.reject(Object.assign(new Error('x'), { code: 'permission-denied' })); Kits.forget(); let m = ''; try { await Kits.load(); } catch (e) { m = e.message; } store.getDoc = f; return m; }")
     check("kits: before the new rules are published it says so", "Not switched on yet" in r)

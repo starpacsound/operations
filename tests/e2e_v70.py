@@ -201,7 +201,7 @@ with sync_playwright() as p:
     page.evaluate("Roster.useTransport(null)")
 
     # fix 4: shared gear list
-    page.evaluate("""() => store.commitPlain([{ op: 'set', col: 'shows', id: 'job_two', data: { title: 'Show two', titleLower: 'show two', showDate: today(), venue: 'LT1', createdByUid: 'u-member', createdBy: 'member@showbase.com', createdByName: 'Marcus',
+    page.evaluate("""() => store.commitPlain([{ op: 'set', col: 'shows', id: 'job_two', data: { title: 'Show two', month: thisMonth(), titleLower: 'show two', showDate: today(), venue: 'LT1', createdByUid: 'u-member', createdBy: 'member@showbase.com', createdByName: 'Marcus',
         signedOutAt: new Date().toISOString(), status: 'out', items: ['A', 'B', 'C'].map(n => ({ name: 'Item ' + n, qty: 1, accounted: false })), missingCount: 0, history: [], jobId: 'two', crewUids: ['u-member', 'u-admin'] } }])""")
     page.click(".nav-item[data-view=shows]"); page.wait_for_timeout(200)
     if not page.locator("[data-signin='job_two']").count(): page.click("[data-show-toggle='job_two']")

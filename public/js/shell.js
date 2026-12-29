@@ -668,11 +668,64 @@ function startData() {
     const seesAllShows = can("shows", "viewAll");
     const back = (d => { const f = firstMonthSeen(); return f && f + "-01" > d ? f + "-01" : d; })(addDays(-SHOWS_LIVE_DAYS));      // 60 days, or less where Settings says so
     mergeShows = () => { const m = new Map(); [...showsOld, ...showsOwn, ...showsOut, ...showsCrew].forEach(s => m.set(s.id, s)); shows = [...m.values()]; dataChanged("shows"); if (seesAllShows) dataChanged("showsOut"); };
-    if (seesAllShows) lazy("showsOut", () => {
+    // every gear list says its month ("" = an ordinary sign-out), and the database shows the list of a hidden month to nobody who may not
+    // see hidden months. So they ask for the months they may see; a Publish or Hide asks again (publishedChanged). Bookers, and staff who see
+    // everyone's lists, ask as before.
+    const limited = limitedLists(), monthsFrom = from => Array.from({ length: 26 }, (_, i) => addMonths(from, i)).filter(m => m <= addMonths(thisMonth(), 13) && !memberBlind(m));
+    const monthly = (name, make) => {
+        const done = listPart(name);
+        let subs = [], key = null, told = false;
+        const start = () => {
+            const now = `${gearMonthsOn()}|${((settings.app && settings.app.publishedMonths) || []).slice().sort().join()}`;
+            if (now === key) return;
+            key = now; subs.forEach(u => { try { u(); } catch (e) { /* ended */ } }); subs = [];
+            const parts = make(gearMonthsOn()), left = new Set(parts.keys());
+            const answered = i => { left.delete(i); if (!left.size && !told) { told = true; done(); } };
+            if (!parts.length) answered(-1);
+            // p.then: a second question that waits for the answer to the first (not needed when the first had to ask for everything, p.old)
+            const ask = (p, i) => {
+                let whole = false, went = false;
+                const next = () => { if (p.then && !whole && !went) { went = true; ask(p.then, -1); } };
+                subs.push(watchBounded("shows", p.q, p.old || null, (rows, fromCache) => { if (key !== now) return; heard(fromCache); p.set(rows); mergeShows(); if (!fromCache || rows.length) { answered(i); next(); } }, err => {
+                    if (key !== now) return;
+                    if (gearMonthsOn() || !err || err.code !== "permission-denied") onErr("gear lists")(err);
+                    else gearMonthsNote();
+                    answered(i);
+                }, () => { whole = true; }));
+            };
+            parts.forEach(ask);
+        };
+        dataUnsubs.push(() => { key = "off"; subs.forEach(u => { try { u(); } catch (e) { /* ended */ } }); subs = []; });
+        listRestarts.push(start); start();
+    };
+    const crewLists = ["array-contains", uid], own = ["createdByUid", "==", uid];
+    if (limited && seesAllShows) {
+        lazy("showsOut", () => monthly("showsOut", on => { const ms = monthsFrom(addMonths(thisMonth(), -12)), soon = ms.filter(m => m >= thisMonth()); return !on
+            ? [{ q: { where: [["status", "==", "out"]] }, set: rows => { showsOut = rows; } }]
+            : [{ q: { where: [["status", "==", "out"], ["month", "in", ["", ...ms]]] }, set: rows => { showsOut = rows; } },
+                ...(soon.length ? [{ q: { where: [["crewUids", ...crewLists], ["month", "in", soon]] }, set: rows => { showsCrew = rows; } }] : [])]; }));
+        lazy("shows", () => { let plain = [], jobs = []; const got = () => { showsOwn = [...plain, ...jobs]; };
+            monthly("shows", on => { const ms = monthsFrom(back.slice(0, 7)); return !on ? [{ q: { where: [["showDate", ">=", back]] }, set: rows => { showsOwn = rows; } }]
+                : [{ q: { where: [["month", "==", ""], ["showDate", ">=", back]] }, set: rows => { plain = rows; got(); } }, ...(ms.length ? [{ q: { where: [["month", "in", ms]] }, set: rows => { jobs = rows; got(); } }] : [])]; }); });
+    } else if (limited) lazy("shows", () => { let crewOld = [], crewNew = []; const got = () => { showsCrew = [...crewOld, ...crewNew]; };
+        monthly("shows", on => {
+            const ms = monthsFrom(back.slice(0, 7)), before = monthsFrom(addMonths(back.slice(0, 7), -12)).filter(m => m < back.slice(0, 7)), older = firstMonthSeen() ? before : [];
+            crewOld = []; crewNew = []; showsCrew = [];
+            // their own sign-outs, and shared lists they started (also after they were taken off the show: they can still sign those in)
+            const mine = on ? [["month", "in", ["", ...ms, ...older]]] : [], stillOut = on ? [["month", "in", ["", ...ms, ...before]]] : [];      // (at most 30 values: 16 months, the 12 before, and none)
+            return [...(!tabOn("shows") ? [] : [
+                { q: { where: [own, ...mine, ["showDate", ">=", back]] }, old: { where: [own, ...mine] }, set: rows => { showsOwn = rows; },
+                    then: { q: { where: [own, ...stillOut, ["status", "==", "out"]] }, set: rows => { showsOut = rows; } } }]),
+            ...(!on ? [{ q: { where: [["crewUids", ...crewLists], ["showDate", ">=", back]] }, set: rows => { crewNew = rows; got(); } }]
+                : [...(ms.length ? [{ q: { where: [["crewUids", ...crewLists], ["month", "in", ms]] }, set: rows => { crewNew = rows; got(); } }] : []),
+                    // a shorter look back: shared lists that are still out stay visible
+                    ...(older.length ? [{ q: { where: [["crewUids", ...crewLists], ["status", "==", "out"], ["month", "in", older]] }, set: rows => { crewOld = rows; got(); } }] : [])])];
+        }); });
+    if (!limited && seesAllShows) lazy("showsOut", () => {
         kept("showsOut", "shows", { where: [["status", "==", "out"]] }, s => s.status === "out", rows => { showsOut = rows; mergeShows(); }, "shows signed out");
         live("showsOut", "shows", { where: [["crewUids", "array-contains", uid], ["showDate", ">=", today()]] }, rows => { showsCrew = rows; mergeShows(); }, "your shows' gear lists");
     });
-    lazy("shows", () => {
+    if (!limited) lazy("shows", () => {
         if (seesAllShows) {
             const from = back;
             kept("shows", "shows", { where: [["showDate", ">=", from]] }, s => s.showDate >= from, rows => { showsOwn = rows; mergeShows(); }, "shows");
@@ -734,6 +787,13 @@ function startData() {
     needLists("app");
     needLists("nav");
 }
+
+// may this person only see the gear lists of months that are not hidden from them? (the same question as seesLists and listOpen in firestore.rules)
+const limitedLists = () => !seesHidden() && !(can("shows", "viewAll") && profile.role !== "Member");
+// Have the older gear lists got their month yet (Settings > Release check > Prepare gear lists, once)? Until then they are asked for as before.
+const gearMonthsOn = () => store.mode !== "cloud" || !!(settings.app && settings.app.gearMonths);
+let gearNoteShown = false, listRestarts = [];
+function gearMonthsNote() { if (gearNoteShown) return; gearNoteShown = true; toast("The app is being updated. Gear lists are back in a few minutes."); }
 
 // ---------- v7.2: my own shows and month records, from last month on ----------
 // Older months are read when someone goes back to them in the Show Calendar (loadMyOldMonth), kept until sign-out.
@@ -798,6 +858,7 @@ function stopMyJobs() {
 let publishedKey = "";
 function publishedChanged() {
     const key = ((settings.app && settings.app.publishedMonths) || []).slice().sort().join();
+    if (appRunning) listRestarts.forEach(f => f());        // gear lists: also when they have just got their months
     if (key === publishedKey) return;
     publishedKey = key;
     if (!appRunning) return;
@@ -917,7 +978,7 @@ document.addEventListener("focusin", e => {
     needStock().then(() => { if (document.activeElement === t && t.value.trim()) t.dispatchEvent(new Event("input", { bubbles: true })); });
 });
 const viewWaiting = view => viewLists(view).some(n => listOn.has(n) && listWaiting[n] > 0);
-function resetLists() { listStart = {}; listOn.clear(); listWaiting = {}; listGen++; }
+function resetLists() { listStart = {}; listRestarts = []; gearNoteShown = false; listOn.clear(); listWaiting = {}; listGen++; }
 // A page waiting for its lists shows a short "Loading…" and hides its content, rather than drawing as if they were empty
 // (which also keeps the last person's page out of sight right after a sign-in on a shared device).
 function showListsWait(view, on) {

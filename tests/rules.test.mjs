@@ -2,9 +2,22 @@
 //   npm run test:rules
 import { readFileSync } from "node:fs";
 import { initializeTestEnvironment, assertSucceeds, assertFails } from "@firebase/rules-unit-testing";
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, getDocs, query, where, orderBy, limit, writeBatch } from "firebase/firestore";
+import { doc, getDoc, setDoc as setRaw, updateDoc as updateRaw, deleteDoc, collection, getDocs, query, where, orderBy, limit, writeBatch as batchRaw, serverTimestamp } from "firebase/firestore";
 import firebase from "firebase/compat/app";
 import "firebase/compat/firestore";
+
+// v7.3.4: the app puts the database's own time on every booking and a month on every gear list. So do the saves of these checks, unless a check
+// says otherwise itself (chg / month in the data; undefined = leave it out).
+const dress = (ref, d, whole) => {
+    const col = ref.path.split("/")[0], out = { ...d };
+    if (col === "bookings" && !("chg" in d)) out.chg = serverTimestamp();
+    if (col === "shows" && whole && !("month" in d)) out.month = d.jobId ? String(d.showDate || "2026-11-10").slice(0, 7) : "";
+    Object.keys(out).forEach(k => { if (out[k] === undefined) delete out[k]; });
+    return out;
+};
+const setDoc = (ref, d, o) => o ? setRaw(ref, dress(ref, d, false), o) : setRaw(ref, dress(ref, d, true));
+const updateDoc = (ref, d, ...more) => typeof d === "string" ? updateRaw(ref, d, ...more) : updateRaw(ref, dress(ref, d, false));
+const writeBatch = db => { const b = batchRaw(db), me = { set: (r, d, o) => (o ? b.set(r, dress(r, d, false), o) : b.set(r, dress(r, d, true)), me), update: (r, d, ...m) => (typeof d === "string" ? b.update(r, d, ...m) : b.update(r, dress(r, d, false)), me), delete: r => (b.delete(r), me), commit: () => b.commit() }; return me; };
 
 const env = await initializeTestEnvironment({
     projectId: "demo-showbase",
@@ -119,6 +132,7 @@ const pendingProfile = email => ({ email, displayName: "N", casualId: "C12345", 
     perm: {}, viewCols: [], editCols: [], viewCats: [], editCats: [], createdAt: "now", updatedAt: "now" });
 await t("self sign-up as pending Member", assertSucceeds(setDoc(doc(as("newbie", "newbie@x.com"), "users/newbie"), pendingProfile("newbie@x.com"))));
 await t("full-time staff sign up with no Casual ID", assertSucceeds(setDoc(doc(as("ft", "ft@x.com"), "users/ft"), { ...pendingProfile("ft@x.com"), casualId: "" })));
+for (const [k, v] of [["createdAt", "x".repeat(700000)], ["updatedAt", "x".repeat(41)], ["viewCats", ["x".repeat(700000)]], ["editCats", ["a"]]]) await t(`v7.3.4: a sign-up can't carry anything big or extra (${k})`, assertFails(setDoc(doc(as("evil", "evil@x.com"), "users/evil"), { ...pendingProfile("evil@x.com"), [k]: v })));
 await t("self sign-up can't grant itself features", assertFails(setDoc(doc(as("evil", "evil@x.com"), "users/evil"), { ...pendingProfile("evil@x.com"), perm: { loans: { manage: true } } })));
 await t("can't sign up on the reserved username domain", assertFails(setDoc(doc(as("fake", "fake@showbase.local"), "users/fake"), pendingProfile("fake@showbase.local"))));
 await t("sign-up rejects a malformed Casual ID", assertFails(setDoc(doc(as("bad", "bad@x.com"), "users/bad"), { ...pendingProfile("bad@x.com"), casualId: "c 1<script>" })));
@@ -261,7 +275,7 @@ await t("unit fault report: a verifier confirms 1 of the 2 units", assertSucceed
     await t("control 6: ...not a Co-Admin", assertFails(U("co_disable", "coPlain", { status: "disabled" })));
     await t("control 6: ...not an Admin", assertFails(U("co_disable", "admin2", { status: "disabled" })));
     await t("control 6: ...and a waiting sign-up isn't let in this way", assertFails(U("co_disable", "pend3", { status: "active" })));
-    const newPerm = { perm: { ...TPL.perm, avail: { view: true, edit: true, book: true } }, permV: 2 };
+    const newPerm = { perm: { ...TPL.perm, avail: { view: true, edit: true, viewAll: true } }, permV: 2 };
     await t("control 7: ticks, without the tick", assertFails(U("coPlain", "m2", newPerm)));
     await t("control 7: with it a Member's", assertSucceeds(U("co_ticks", "m2", newPerm)));
     await t("control 7: ...not their own", assertFails(U("co_ticks", "co_ticks", newPerm)));
@@ -370,7 +384,7 @@ await t("unit fault report: a verifier confirms 1 of the 2 units", assertSucceed
     });
     const J = (who, n) => getDoc(doc(as(who), "jobs/bk" + n)), H2 = (who, n) => getDoc(doc(as(who), "shows/bk" + n));
     const jq = (who, ms) => getDocs(query(collection(as(who), "jobs"), where("crewUids", "array-contains", "m1"), where("month", "in", ms)));
-    const sq = (who, from) => getDocs(query(collection(as(who), "shows"), where("createdByUid", "==", "m1"), where("showDate", ">=", from)));
+    const sq = (who, from) => getDocs(query(collection(as(who), "shows"), where("createdByUid", "==", "m1"), where("month", "in", ["", mth(-1), mth(0)]), where("showDate", ">=", from)));
     await t("how far back: no limit, an old show opens", assertSucceeds(J("m1", -3))); await t("...and an old gear list", assertSucceeds(H2("m1", -3)));
     await limit(1, 2);
     await t("Members 1 month back: last month opens", assertSucceeds(J("m1", -1))); await t("...two months back doesn't", assertFails(J("m1", -2)));
@@ -378,7 +392,7 @@ await t("unit fault report: a verifier confirms 1 of the 2 units", assertSucceed
     await t("...gear still out opens however old", assertSucceeds(getDoc(doc(as("m1"), "shows/bkOut"))));
     await t("...their list of shows for the open months", assertSucceeds(jq("m1", [mth(-1), mth(0)]))); await t("...not with an older month in it", assertFails(jq("m1", [mth(-2), mth(0)])));
     await t("...their gear lists from the first open month", assertSucceeds(sq("m1", mth(-1) + "-01"))); await t("...not from before it", assertFails(sq("m1", mth(-2) + "-01")));
-    await t("...what is still out, whatever the date", assertSucceeds(getDocs(query(collection(as("m1"), "shows"), where("createdByUid", "==", "m1"), where("status", "==", "out")))));
+    await t("...what is still out, whatever the date", assertSucceeds(getDocs(query(collection(as("m1"), "shows"), where("createdByUid", "==", "m1"), where("month", "==", ""), where("status", "==", "out")))));
     await t("Co-Admins 2 months back: that month opens", assertSucceeds(J("coPlain", -2))); await t("...the one before doesn't", assertFails(J("coPlain", -3)));
     await t("...the days ahead, asked by date (Today page)", assertSucceeds(getDocs(query(collection(as("coPlain"), "jobs"), where("date", ">=", day(0)), where("date", "<=", day(6))))));
     await t("...one month, asked by month", assertSucceeds(getDocs(query(collection(as("coPlain"), "jobs"), where("month", "==", mth(-1))))));
@@ -437,7 +451,7 @@ await t("manager closes a loan", assertSucceeds(updateDoc(doc(co, "loans/L2"), {
 await t("member signs out a show", assertSucceeds(setDoc(doc(mem, "shows/S9"), { status: "out", createdByUid: "mem", venue: "LT1", items: [] })));
 await t("show needs a venue", assertFails(setDoc(doc(mem, "shows/S8"), { status: "out", createdByUid: "mem", items: [] })));
 await t("show venue can't be blank", assertFails(setDoc(doc(mem, "shows/S7"), { status: "out", createdByUid: "mem", venue: "", items: [] })));
-await t("member lists own shows", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem")))));
+await t("member lists own shows", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("month", "==", "")))));
 await t("member with viewAll ticked still can't list all (Member lock)", assertFails(getDocs(collection(as("memAll"), "shows"))));
 await t("member can't read another member's show", assertFails(getDoc(doc(mem2, "shows/S1"))));
 await t("co-admin lists all shows", assertSucceeds(getDocs(collection(co, "shows"))));
@@ -711,7 +725,7 @@ await t("job show: crew list must match the job", assertFails(setDoc(doc(mem, "s
 await t("job show: a plain sign-out can't carry a crew list", assertFails(setDoc(doc(mem, "shows/S5"), { status: "out", createdByUid: "mem", venue: "LT1", items: [], crewUids: ["mem", "mem2"] })));
 await t("job show: second press can't overwrite the first", assertFails(setDoc(doc(as("co"), "shows/job_J1"), newJobShow("J1", ["mem", "co"], "co"))));
 await t("job show: teammate (not the creator) reads it", assertSucceeds(getDoc(doc(mem2, "shows/job_J4"))));
-await t("job show: crew lists their shared lists", assertSucceeds(getDocs(query(collection(mem2, "shows"), where("crewUids", "array-contains", "mem2"), where("showDate", ">=", "2026-10-01")))));
+await t("job show: crew lists their shared lists", assertSucceeds(getDocs(query(collection(mem2, "shows"), where("crewUids", "array-contains", "mem2"), where("month", "in", ["2026-10", "2026-11", "2026-12"])))));
 await t("job show: can't list someone else's shared lists", assertFails(getDocs(query(collection(mem2, "shows"), where("crewUids", "array-contains", "mem")))));
 await t("job show: not on the crew, can't read it", assertFails(getDoc(doc(as("memAll"), "shows/job_J4"))));
 await t("job show: teammate adds gear", assertSucceeds(updateDoc(doc(mem2, "shows/job_J4"), { items: [...J4items, { name: "DI box", qty: 2, accounted: false }], updatedAt: "t", updatedBy: "mem2@x.com" })));
@@ -915,7 +929,7 @@ await t("v6.5: a member can't change someone else's month with a list change", a
     const report = who => ids.flatMap((id, i) => [
         { op: "set", col: "maintenance", id: "frt" + i, data: { stage: "request", assetId: id, requestedByUid: who } },
         { op: "update", col: "inventory", id, data: { condition: "Faulty", faultStatus: "pending", condBefore: "Available", wfCol: "maintenance", wfRef: "frt" + i, wfStep: "request:1", updatedAt: "t", updatedBy: "mem@x.com" } },
-        { op: "set", col: "logs", id: "frl" + i, data: { action: "Maintenance request", assetId: id, byUid: who, by: "mem@x.com", byName: "M", note: "", changes: [] } }]);
+        { op: "set", col: "logs", id: "frl" + i, data: { at: nowT(), ticketId: "frt" + i, assetLabel: "UPQ", category: "Speakers", action: "Maintenance request", assetId: id, byUid: who, by: "mem@x.com", byName: "M", note: "", changes: [] } }]);
     await t("v6.8 B6: a member's 12-asset fault report is saved in parts that each pass the rules", (async () => {
         await assertSucceeds(save(mem, report("mem")));
         for (const id of ids) if ((await raw("inventory/" + id)).condition !== "Faulty") throw new Error(id + " not saved");
@@ -942,10 +956,14 @@ await t("v6.8 R4: member can't load everyone's finished loans", assertFails(getD
 await t("v6.8 R4: member reads one own loan that just closed", assertSucceeds(getDoc(doc(mem, "loans/L1"))));
 await t("v6.8 R4: member lists own reports of the last 90 days", assertSucceeds(getDocs(query(collection(mem, "discrepancies"), where("byUid", "==", "mem"), where("at", ">=", "2026-09-16")))));
 await t("v6.8 R4: member can't list someone else's reports", assertFails(getDocs(query(collection(mem, "discrepancies"), where("byUid", "==", "mem2"), where("at", ">=", "2026-09-16")))));
-await t("v6.8 R4: member lists own recent sign-outs", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("showDate", ">=", "2026-10-16")))));
-await t("v6.8 R4: member lists own sign-outs still out", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("status", "==", "out")))));
-await t("v6.8 R4: member loads own older sign-outs", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("showDate", "<", "2026-10-16")))));
-await t("v6.8 R4: member loads their shows' older crew lists", assertSucceeds(getDocs(query(collection(mem, "shows"), where("crewUids", "array-contains", "mem"), where("showDate", "<", "2026-10-16")))));
+await t("v6.8 R4: member lists own recent sign-outs", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("month", "==", ""), where("showDate", ">=", "2026-10-16")))));
+await t("v6.8 R4: member lists own sign-outs still out", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("month", "==", ""), where("status", "==", "out")))));
+await t("v7.3.4: ...and with them the shared lists they started, of the open months", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("month", "in", ["", "2026-10", "2026-11", "2026-12"]), where("showDate", ">=", "2026-10-16")))));
+await t("v7.3.4: ...the same for what is still out, and for older ones", Promise.all([assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("month", "in", ["", "2026-10", "2026-11"]), where("status", "==", "out")))),
+    assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("month", "in", ["2026-08", "2026-09", "2026-10"]))))]));
+await t("v7.3.4: ...never with a hidden month in the question", assertFails(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("month", "in", ["", "2026-12", "2027-09"]), where("showDate", ">=", "2026-10-16")))));
+await t("v6.8 R4: member loads own older sign-outs", assertSucceeds(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem"), where("month", "==", ""), where("showDate", "<", "2026-10-16")))));
+await t("v6.8 R4: member loads their shows' older crew lists", assertSucceeds(getDocs(query(collection(mem, "shows"), where("crewUids", "array-contains", "mem"), where("month", "in", ["2026-08", "2026-09", "2026-10"])))));
 await t("v6.8 R4: member can't load someone else's older sign-outs", assertFails(getDocs(query(collection(mem, "shows"), where("createdByUid", "==", "mem2"), where("showDate", "<", "2026-10-16")))));
 await t("v6.8 R4: member reads reminders naming them from this month on", assertSucceeds(getDocs(query(collection(mem, "reminders"), where("uids", "array-contains", "mem"), where("month", ">=", "2026-11")))));
 await t("v6.8 R4: member can't read reminders naming someone else", assertFails(getDocs(query(collection(mem, "reminders"), where("uids", "array-contains", "mem2"), where("month", ">=", "2026-11")))));
@@ -1143,7 +1161,15 @@ await t("v7.3.1: once published, the person reads their own bookings", assertSuc
 await t("v7.3.1: ...an answer also comes when there are none yet", assertSucceeds(getDoc(doc(as("lender"), "bookings/lender_2027-02"))));
 await t("v7.3.1: ...never someone else's", assertFails(getDoc(doc(mem2, "bookings/mem_2027-02"))));
 await t("v7.3.1: the person can't book themselves", assertFails(updateDoc(doc(mem, "bookings/mem_2027-02"), { conf: ["28"] })));
-await t("v7.3.2: a withdrawal with an old time (which would hide it from the bookers) is refused", assertFails(updateDoc(doc(mem, "bookings/mem_2027-02"), { soft: [], withdrawn: draft("mem", "2027-02").soft, updatedAt: "2026-10-01T00:00:00.000Z" })));
+await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "bookings/mem_2027-01"), draft("mem", "2027-01", { soft: ["05"], conf: ["09"], shows: { "05": "P5", "09": "P9" } })));
+await t("v7.3.4: a member can't take a confirmed day's show off their own booking", assertFails(updateDoc(doc(mem, "bookings/mem_2027-01"), { shows: { "05": "P5" }, updatedAt: nowT() })));
+await t("v7.3.4: ...not together with a withdrawal from another day either", assertFails(updateDoc(doc(mem, "bookings/mem_2027-01"), { soft: [], withdrawn: ["05"], shows: {}, updatedAt: nowT() })));
+await t("v7.3.4: ...nor put a show on the day they leave", (async () => { await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "bookings/mem_2027-01"), { shows: { "09": "P9" } })); try { await assertFails(updateDoc(doc(mem, "bookings/mem_2027-01"), { soft: [], withdrawn: ["05"], shows: { "05": "JUNK", "09": "P9" }, updatedAt: nowT() })); } finally { await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "bookings/mem_2027-01"), { shows: { "05": "P1", "09": "P9" } })); } })());
+await t("v7.3.4: ...nor mark a confirmed day as withdrawn", assertFails(updateDoc(doc(mem, "bookings/mem_2027-01"), { withdrawn: ["09"], updatedAt: nowT() })));
+await t("v7.3.4: ...the soft day alone goes, the confirmed one stays", assertSucceeds(updateDoc(doc(mem, "bookings/mem_2027-01"), { soft: [], withdrawn: ["05"], shows: { "09": "P9" }, updatedAt: nowT() })));
+await env.withSecurityRulesDisabled(async c => { await deleteDoc(doc(c.firestore(), "bookings/mem_2027-01")); });
+await t("v7.3.4: a withdrawal without the database's own time (it would stay hidden from the bookers) is refused", assertFails(updateRaw(doc(mem, "bookings/mem_2027-02"), { soft: [], withdrawn: draft("mem", "2027-02").soft, updatedAt: nowT() })));
+await t("v7.3.4: ...and with a time of one's own", assertFails(updateDoc(doc(mem, "bookings/mem_2027-02"), { soft: [], withdrawn: draft("mem", "2027-02").soft, updatedAt: nowT(), chg: new Date("2026-10-01T00:00:00Z") })));
 await t("v7.3.1: ...but can withdraw from a soft booking", assertSucceeds(updateDoc(doc(mem, "bookings/mem_2027-02"), { soft: [], withdrawn: draft("mem", "2027-02").soft, updatedAt: nowT() })));
 await t("v7.3.1: a booking can't be put in the person's own month record any more", assertFails(updateDoc(doc(co, "avail/mem_2027-02"), { soft: ["27"] })));
 await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "avail/mem_2027-02"), { avail: ["07"], soft: ["07"], withdrawn: [] }));
@@ -1152,7 +1178,7 @@ await t("v7.3.1: a crew member may ask whether a gear list was started (it wasn'
 await t("v7.3.1: ...and start it", assertSucceeds(setDoc(doc(mem, "shows/job_H27a"), { title: "V73", titleLower: "v73", showDate: "2027-01-05", venue: "LT1", createdByUid: "mem", status: "out", items: [{ name: "x", qty: 1, accounted: false }], missingCount: 0, history: [], jobId: "H27a", crewUids: ["mem"] })));
 await t("v7.3.1: ...but still can't read someone else's list", assertFails(getDoc(doc(mem2, "shows/job_H27a"))));
 await t("v7.3.1: no bookings record for a month before 2027 or after 2035", assertFails(setDoc(doc(co, "bookings/mem2_2036-01"), draft("mem2", "2036-01"))));
-await t("v7.3.1: any approved person may ask which rules are published", assertSucceeds(getDoc(doc(mem, "release/rules-7-3-1"))));
+await t("v7.3.4: a tab from before this version is told that it is old", assertFails(getDoc(doc(mem, "release/rules-7-3-2"))));
 // v7.3.2: one show per person per day. A show's crew can only grow by someone whose day is given to that show.
 await env.withSecurityRulesDisabled(async c => {
     const db = c.firestore();
@@ -1179,9 +1205,9 @@ await t("v7.3.2: other details of the show can be changed", assertSucceeds(updat
 await t("v7.3.2: taken off, the day is free and another show can have them", assertSucceeds((async () => { await book("P1", [], "mem", {}); await book("P2", ["mem"], "mem", { "05": "P2" }); })()));
 await t("v7.3.2: before 2027 nothing changes", assertSucceeds(updateDoc(doc(co, "jobs/PO"), crewOf(["mem2"]))));
 await t("v7.3.2: a new show with its first person", assertSucceeds((async () => { const b = writeBatch(co); b.set(doc(co, "bookings/mem2_2027-03"), draft("mem2", "2027-03", { shows: { "05": "PN" } })); b.set(doc(co, "jobs/PN"), vJob("2027-03", ["mem2"])); await b.commit(); })()));
-await t("v7.3.2: an approved person may ask for this version's rules", assertSucceeds(getDoc(doc(mem, "release/rules-7-3-2"))));
+await t("v7.3.2: an approved person may ask for this version's rules", assertSucceeds(getDoc(doc(mem, "release/rules-7-3-4"))));
 await t("v7.3.2: ...not for any other name", assertFails(getDoc(doc(mem, "release/rules-9"))));
-await t("v7.3.2: ...and a person with a temporary password may not", assertFails(getDoc(doc(as("tmp"), "release/rules-7-3-2"))));
+await t("v7.3.2: ...and a person with a temporary password may not", assertFails(getDoc(doc(as("tmp"), "release/rules-7-3-4"))));
 await t("v7.3: a person may ask whether they have a record for a month yet", assertSucceeds(getDoc(doc(mem2, "avail/mem2_2026-11"))));
 await t("v7.3: ...not whether someone else has", assertFails(getDoc(doc(mem2, "avail/mem_2026-11"))));
 
@@ -1241,6 +1267,103 @@ await t("v7.3.2: a made-up save time is refused", assertFails(signIn(new Date(Da
 await t("v7.3.2: the database's own time is taken", assertSucceeds(signIn(firebase.firestore.FieldValue.serverTimestamp())));
 await t("v7.3.2: a kept copy asks only for what is newer", assertSucceeds(getDocs(query(collection(as("primary"), "shows"), where("chg", ">", new Date(Date.now() - 600000))))));
 // ----- end of the v7.3 rules checks -----
+
+// ---------- v7.3.4 ----------
+{
+    const pri = as("primary"), sg = (d, o) => new Date(d).toISOString(), off = fn => env.withSecurityRulesDisabled(c => fn(c.firestore()));
+    const setApp = d => off(db => setDoc(doc(db, "settings/app"), { appName: "Showbase", publishedMonths: ["2027-01"], ...d }));
+    await setApp({});
+    // --- the stock's change record: nobody blanks it
+    const meta = await raw("invMeta/changes"), put = (who, d) => updateRaw(doc(as(who), "invMeta/changes"), { seq: meta.seq + 1, updatedAt: nowT(), ...d }), some = Object.keys(meta.bundles)[0];
+    for (const who of ["mem", "co"]) {
+        await t(`v7.3.4 stock (${who}): an empty line in the record is refused`, assertFails(put(who, { recent: [null], touched: [some] })));
+        await t(`v7.3.4 stock (${who}): a group emptied to nothing is refused`, assertFails(put(who, { ["bundles." + some]: null, touched: [some] })));
+        await t(`v7.3.4 stock (${who}): a made-up group is refused`, assertFails(put(who, { "bundles.fake": { cat: "Speakers", v: meta.seq + 1, n: 1, sz: 1 }, touched: ["fake"] })));
+        await t(`v7.3.4 stock (${who}): a group said to be newer than it is, is refused`, assertFails(put(who, { ["bundles." + some]: { ...meta.bundles[some], v: meta.seq + 1 }, recent: [{ s: meta.seq + 1, b: some, id: "x" }], touched: [some] })));
+        await t(`v7.3.4 stock (${who}): a change line with something else in it is refused`, assertFails(put(who, { ["bundles." + some]: { ...meta.bundles[some], v: meta.seq + 1 }, recent: [{ s: meta.seq + 1, b: some, id: "x", pad: "a".repeat(1000) }], touched: [some] })));
+        await t(`v7.3.4 stock (${who}): only the number moved on is refused`, assertFails(put(who, {})));
+        await t(`v7.3.4 stock (${who}): dropping the recent changes is refused`, assertFails(put(who, { recent: [], touched: [some] })));
+        await t(`v7.3.4 stock (${who}): a group's copy can't be rewritten without its asset`, assertFails(updateRaw(doc(as(who), "invBundles/" + some), { v: meta.seq + 5, last: ["zz"] })));
+    }
+    await t("v7.3.4 stock: a Co-Admin's own save of 7 assets still goes through (in parts)", (async () => {
+        const ids = Array.from({ length: 7 }, (_, i) => "nw" + i);
+        await off(async db => { for (const id of ids) await setDoc(doc(db, "inventory/" + id), { category: "Speakers", model: "UPQ", serialNo: id, condition: "Available", itemLocation: "A" }); });
+        await assertSucceeds(save(pri, ids.map(id => ({ op: "update", col: "inventory", id, data: { itemLocation: "B", updatedAt: "t", updatedBy: "primary@x.com" } })), true));
+        await assertSucceeds(save(co, ids.map(id => ({ op: "update", col: "inventory", id, data: { itemLocation: "C", updatedAt: "t", updatedBy: "co@x.com" } }))));
+        const m = await raw("invMeta/changes"); for (const id of ids) if ((await raw("inventory/" + id)).itemLocation !== "C") throw new Error(id);
+        if (!Array.isArray(m.touched) || m.touched.length < 1) throw new Error("no touched");
+    })());
+    // The rules can work out 1,000 things per save: every kind of large save, over several categories, also the first one after a rebuild (an empty list of changes)
+    await t("v7.3.4 stock: a Co-Admin changes and moves assets of 6 categories in one save, also right after a rebuild", (async () => {
+        const was = await raw("users/co"), cats = ["CA", "CB", "CC", "CD", "CE", "Speakers"], ids = cats.map((_, i) => "wd" + i);
+        await off(db => setDoc(doc(db, "users/co"), { ...was, viewCats: [], editCats: [], editCols: ["category", "brand", "model", "itemLocation", "remarks"] }));
+        const go = async (id2, fn) => { await off(async db => { const m = await getDoc(doc(db, "invMeta/changes")); await setDoc(doc(db, "invMeta/changes"), { ...m.data(), recent: [] }); }); B.index.clear(); id2.forEach((id, i) => B.index.set(id, "g" + i)); B.setTrusted(() => false); await B.commitTx(co, NS, id2.map(fn)); };
+        await save(pri, ids.map((id, i) => ({ op: "set", col: "inventory", id, data: { category: cats[i], model: "W", condition: "Available", itemLocation: "A", updatedAt: "t0", updatedBy: "primary@x.com" } })), true);
+        await go(ids, id => ({ op: "update", col: "inventory", id, data: { itemLocation: "B", updatedAt: "t", updatedBy: "co@x.com" } }));
+        await go(ids, (id, i) => ({ op: "update", col: "inventory", id, data: { category: cats[(i + 1) % 6], updatedAt: "t2", updatedBy: "co@x.com" } }));
+        for (let i = 0; i < 6; i++) { const d = await raw("inventory/" + ids[i]); if (d.itemLocation !== "B" || d.category !== cats[(i + 1) % 6]) throw new Error(ids[i]); }
+        await off(db => setDoc(doc(db, "users/co"), was));
+    })());
+    // --- Pause booking: everyone, by the database
+    const J = (id, over = {}) => ({ ...vJob("2027-01", []), id: undefined, ...over });
+    await off(async db => { await setDoc(doc(db, "jobs/P1"), vJob("2027-01", ["mem"])); await setDoc(doc(db, "bookings/mem_2027-01"), draft("mem", "2027-01", { soft: ["05"], shows: { "05": "P1" } })); await setDoc(doc(db, "avail/mem_2026-12"), { uid: "mem", month: "2026-12", name: "mem", avail: ["05"], soft: [], conf: [], withdrawn: [], updatedAt: "now" }); });
+    const tries = who => { const db = as(who); return [["a show changed", () => updateDoc(doc(db, "jobs/P1"), { start: "15:00", updatedAt: nowT() })], ["a show added", () => setDoc(doc(db, "jobs/PN" + who), { ...vJob("2027-01", []) })],
+        ["a booking saved", () => updateDoc(doc(db, "bookings/mem_2027-01"), { soft: [], conf: ["05"], updatedAt: nowT(), updatedBy: who + "@x.com" })], ["an Oct-Dec booking", () => updateDoc(doc(db, "avail/mem_2026-12"), { soft: ["05"], updatedAt: nowT(), updatedBy: who + "@x.com" })]]; };
+    await setApp({ bookingPaused: true });
+    for (const who of ["primary", "co"]) for (const [what, go] of tries(who)) await t(`v7.3.4 pause: ${who}: ${what} is refused`, assertFails(go()));
+    await t("v7.3.4 pause: a show deleted by the owner is refused", assertFails(deleteDoc(doc(pri, "jobs/P1"))));
+    await t("v7.3.4 pause: publishing is refused", assertFails(updateRaw(doc(pri, "settings/app"), { publishedMonths: ["2027-01", "2027-03"] })));
+    await t("v7.3.4 pause: ...and hiding", assertFails(updateRaw(doc(pri, "settings/app"), { publishedMonths: [] })));
+    await t("v7.3.4 pause: ...also in the same save that unticks it", (async () => { try { await updateRaw(doc(pri, "settings/app"), { publishedMonths: ["2027-01"], bookingPaused: true, appName: "S" }); } catch (e) { /* either way */ } await assertFails(updateRaw(doc(pri, "settings/app"), { publishedMonths: ["2027-01", "2027-04"] })); })());
+    await t("v7.3.4 pause: a booking record deleted by the owner is refused", assertFails(deleteDoc(doc(pri, "bookings/mem_2027-01"))));
+    await t("v7.3.4 pause: ...and one of Oct-Dec", assertFails(deleteDoc(doc(pri, "avail/mem_2026-12"))));
+    await t("v7.3.4 pause: a member still marks free days", assertSucceeds(updateDoc(doc(mem, "avail/mem_2026-12"), { avail: ["05", "06"], updatedAt: nowT(), updatedBy: "mem@x.com" })));
+    await t("v7.3.4 pause: a member still withdraws, whatever their phone's clock says", assertSucceeds(updateDoc(doc(mem, "bookings/mem_2027-01"), { soft: [], withdrawn: ["05"], shows: {}, updatedAt: "2026-01-01T00:00:00.000Z", updatedBy: "mem@x.com" })));
+    await t("v7.3.4 pause: a Co-Admin can't untick it", assertFails(updateRaw(doc(co, "settings/app"), { bookingPaused: false })));
+    await t("v7.3.4 pause: an Admin can", assertSucceeds(updateRaw(doc(pri, "settings/app"), { bookingPaused: false })));
+    for (const who of ["primary", "co"]) for (const [what, go] of tries(who)) if (what !== "an Oct-Dec booking" || who === "primary") await t(`v7.3.4 after the pause: ${who}: ${what} goes through`, assertSucceeds(go()));
+    // --- a show's date is a real day, and its month is that day's month
+    const day = (date, month) => setDoc(doc(co, "jobs/D" + String(date).replace(/\W/g, "_") + month), { ...vJob("2027-01", []), date, month });
+    for (const [d, m, ok] of [["2028-02-29", "2028-02", 1], ["2027-02-29", "2027-02", 0], ["2026-12-31", "2026-12", 1], ["2027-12-31", "2027-12", 1], ["2027-04-31", "2027-04", 0], ["2027-02-05", "2026-12", 0], ["....-..-..", "....-..", 0], ["2027-13-01", "2027-13", 0],
+        ["2027-00-10", "2027-00", 0], ["2027-01-00", "2027-01", 0], ["2027-1-05", "2027-1-", 0], ["2036-01-01", "2036-01", 0], [null, "2026-12", 0], ["2027-01-32", "2027-01", 0]]) await t(`v7.3.4 dates: ${d} filed under ${m} is ${ok ? "taken" : "refused"}`, ok ? assertSucceeds(day(d, m)) : assertFails(day(d, m)));
+    await t("v7.3.4 dates: a hidden show can't be refiled under an open month", assertFails(updateDoc(doc(co, "jobs/H27b"), { month: "2026-12" })));
+    // --- gear lists of hidden months
+    await off(async db => { for (const [id, month, status] of [["GH", "2027-06", "out"], ["GO", "2027-01", "out"], ["GN", undefined, "out"]]) await setRaw(doc(db, "shows/" + id), { ...newJobShow("jx", ["mem"], "mem2"), showDate: "2027-06-06", status, ...(month === undefined ? {} : { month }) }); });
+    const gq = (who, ...w) => getDocs(query(collection(as(who), "shows"), ...w)), crewIn = where("crewUids", "array-contains", "mem");
+    await t("v7.3.4 lists: crew open the list of a published month", assertSucceeds(getDoc(doc(mem, "shows/GO"))));
+    await t("v7.3.4 lists: ...not of a hidden month", assertFails(getDoc(doc(mem, "shows/GH"))));
+    await t("v7.3.4 lists: ...nor one without a month", assertFails(getDoc(doc(mem, "shows/GN"))));
+    await t("v7.3.4 lists: ...nor its starter, if they may not see the month", assertFails(getDoc(doc(mem2, "shows/GH"))));
+    await t("v7.3.4 lists: a search over open months works", assertSucceeds(gq("mem", crewIn, where("month", "in", ["", "2026-12", "2027-01"]))));
+    await t("v7.3.4 lists: a search with a hidden month in it is refused", assertFails(gq("mem", crewIn, where("month", "in", ["2027-01", "2027-06"]))));
+    await t("v7.3.4 lists: a search for everything of mine is refused", assertFails(gq("mem", crewIn)));
+    await t("v7.3.4 lists: a search by date is refused", assertFails(gq("mem", crewIn, where("showDate", ">=", "2027-06-01"))));
+    await t("v7.3.4 lists: a booker still sees them", assertSucceeds(getDoc(doc(co, "shows/GH"))));
+    await setApp({ publishedMonths: [] });
+    await t("v7.3.4 lists: just after Hide the list is closed at once", assertFails(getDoc(doc(mem, "shows/GO"))));
+    await t("v7.3.4 lists: ...and the search too", assertFails(gq("mem", crewIn, where("month", "in", ["2027-01"]))));
+    await setApp({});
+    await t("v7.3.4 lists: a list can't be moved to another month by a member", assertFails(updateDoc(doc(mem, "shows/GO"), { month: "" })));
+    await t("v7.3.4 lists: an ordinary sign-out can't pass as a show's list", assertFails(setDoc(doc(mem, "shows/GX"), { title: "x", titleLower: "x", showDate: "2026-12-29", venue: "LT1", createdByUid: "mem", status: "out", items: [], missingCount: 0, history: [], month: "2027-01" })));
+    await t("v7.3.4 lists: an Admin gives an old list its month (also while paused)", (async () => { await setApp({ bookingPaused: true }); await assertSucceeds(updateDoc(doc(pri, "shows/GN"), { month: "2027-06" })); await setApp({}); })());
+    // --- only Admins newly give the three big ticks
+    await off(async db => { await setDoc(doc(db, "users/tk"), { ...prof("tk@x.com", "Co-Admin"), permV: 2, emailVerified: true, perm: { ...CO, admin: { ticks: true } } });
+        for (const [id, more] of [["tm", {}], ["tb", { avail: { ...MEM.avail, book: true } }]]) await setDoc(doc(db, "users/" + id), { ...prof(id + "@x.com", "Member"), permV: 2, perm: { ...MEM, admin: {}, ...more } }); });
+    const give = (id, base, more) => updateDoc(doc(as("tk"), "users/" + id), { perm: { ...MEM, admin: {}, ...base, ...more }, permV: 2 });
+    for (const [n, m] of [["Book people", { avail: { ...MEM.avail, book: true } }], ["Delete assets", { catalogue: { ...(MEM.catalogue || {}), delete: true } }], ["Activity Log", { logs: { view: true } }]]) await t(`v7.3.4 ticks: a Co-Admin can't newly give ${n}`, assertFails(give("tm", {}, m)));
+    await t("v7.3.4 ticks: ...another tick is fine", assertSucceeds(give("tm", {}, { avail: { ...MEM.avail, viewAll: true } })));
+    await t("v7.3.4 ticks: someone who already books keeps it when a Co-Admin changes something else", assertSucceeds(give("tb", { avail: { ...MEM.avail, book: true } }, { shows: { ...(MEM.shows || {}), viewAll: true } })));
+    // --- copies, logs, bookings
+    await t("v7.3.4 copies: the bookings copy says it goes by the database's time", assertSucceeds(setDoc(doc(co, "bookingMonths/2027-02"), { month: "2027-02", rows: {}, mark: nowT(), builtAt: nowT(), n: 0, by: "chg" })));
+    await t("v7.3.4 copies: ...nothing else", assertFails(setDoc(doc(co, "bookingMonths/2027-02"), { month: "2027-02", rows: {}, mark: nowT(), builtAt: nowT(), n: 0, by: "x" })));
+    const line = (who, more) => setDoc(doc(as(who), "logs/z" + Math.random().toString(36).slice(2)), { at: nowT(), byUid: who, by: who + "@x.com", byName: "M", action: "Edited", assetId: "a", assetLabel: "A", category: "Speakers", note: "", ticketId: "", changes: [], ...more });
+    await t("v7.3.4 log: a line as the app writes it", assertSucceeds(line("mem", B.packLog({ changes: [{ field: "x", from: "1", to: "2" }], note: "", assetLabel: "A" }))));
+    await t("v7.3.4 log: a huge line is refused", assertFails(line("mem", { changesText: "x".repeat(20001) })));
+    await t("v7.3.4 log: a member can't hide a huge list in it", assertFails(line("mem", { changes: ["x".repeat(500000)] })));
+    await t("v7.3.4 log: ...nor a box of their own", assertFails(line("mem", { junk: "x" })));
+    await t("v7.3.4 times: 'last seen' holds a time, not a text", assertFails(updateDoc(doc(mem, "users/mem"), { lastSeen: "x".repeat(5000), updatedAt: nowT() })));
+}
+// ----- end of the v7.3.4 rules checks -----
 
 await t("disabled user loses access", (async () => {
     await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "users/co"), { status: "disabled" }));

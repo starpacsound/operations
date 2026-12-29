@@ -89,7 +89,7 @@ function loanCard(l, approver) {
     if (canSetDate) actions.push(`<button type="button" class="btn btn-sm" data-loan="setdate" data-id="${esc(l.id)}">Set return date</button>`);
     const open = loanOpen.has(l.id);
     const when = `Collect ${fmtDate(l.collectDate)} · Return ${loanTbc(l) ? "TBC" : fmtDate(l.returnDate)}`;
-    const body = !open ? "" : `<div class="loan-body">
+    const body = !open ? "" : `<div class="loan-body">${damagedHtml("loans", l)}
         <div class="card-sub">${l.source === "catalogue" ? `Lent from the catalogue by ${esc(l.requestedByName || l.requestedBy)} · ${fmtDateTime(l.requestedAt)}`
             : `${approver || !mine ? `Requested by ${esc(l.requestedByName || l.requestedBy)} · ` : "Requested "}${fmtDateTime(l.requestedAt)}`}</div>
         <dl class="kv">
@@ -245,8 +245,11 @@ $("loans-container").addEventListener("click", e => {
     const gb = e.target.closest("[data-loan-group]");
     if (gb) {
         const list = loans.filter(l => loanGroupKey(l) === gb.dataset.loanGroup);
+        if (list.some(loanBlocked)) return toast(damagedSay("loan", "changed"), "err", 8000);
         return list.length ? (gb.dataset.gact === "return" ? requestReturnMany(list) : openLoanReceiveMany(list)) : undefined;
     }
+    const fix = e.target.closest("[data-fix-lines]");
+    if (fix) return fixDamagedLines("loans", loans.find(x => x.id === fix.dataset.fixLines));
     const b = e.target.closest("[data-loan]");
     if (!b) {
         const t = e.target.closest("[data-loan-toggle]");
@@ -255,10 +258,13 @@ $("loans-container").addEventListener("click", e => {
     }
     const l = loans.find(x => x.id === b.dataset.id);
     if (!l) return;
+    if (["approve", "collected", "return", "receive", "void"].includes(b.dataset.loan) && loanBlocked(l)) return toast(damagedSay("loan", "changed"), "err", 8000);
     ({ approve: openLoanApprove, reject: rejectLoan, cancel: cancelLoanRequest, collected: markCollected,
         return: requestReturn, receive: openLoanReceive, void: voidLoan, setdate: setLoanReturnDate })[b.dataset.loan](l);
 });
 
+// A damaged line stops everyone until it is put right; a damaged unit only an Admin can look at and go on with.
+const loanBlocked = l => damagedLines(l).length > 0 || (damagedUnits(l) > 0 && !isAdmin());
 const loanHist = (l, status, note) => [...(l.history || []), { status, at: nowIso(), by: myEmail(), note: note || "" }];
 
 // ---------- Request ----------
