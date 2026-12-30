@@ -45,19 +45,22 @@ function sandbox() {
         store: {
             getDoc: async (col, id) => { S.reads.push(col + "/" + id); const e = S.getDocFail && S.getDocFail(col, id); if (e) throw e; const d = S.docs[col + "/" + id]; return d ? { id, ...JSON.parse(JSON.stringify(d)) } : null; },
             getAll: async (col, q) => { S.queries.push({ col, q }); const e = S.getAllFail && S.getAllFail(col, q); if (e) throw e; return S.getAllRows ? S.getAllRows(col, q) : []; },
-            newId: () => "new-id"
+            newId: () => "new-id",
+            // the closing mark (v7.3.5): worked out from the stored round, kept apart from the save that finishes it
+            commitPlain: async list => { list.forEach(o => o.build(o.reads.map(([c, id]) => S.docs[c + "/" + id] || null)).forEach(w => { (S.marks = S.marks || []).push(w); if (S.onMark) S.onMark(w); })); return { built: [] }; }
         },
         renderCheck() {}, renderRack() {}, currentView: "check",
         showModal() {}, closeDynModal() {}, progressHtml: () => "", num0: v => Number(v) || 0, esc: s => String(s), fmtDateTime: s => String(s), fmtDate: s => String(s),
         newReport: async () => { const rep = { tables: [], facts() {}, heading() {}, table(t) { rep.tables.push(t); }, save() {} }; S.lastReport = rep; return rep; },
         pdfDate: s => String(s), pdfText: s => String(s), condClass: () => "",
         lc: v => String(v === undefined || v === null ? "" : v).toLowerCase(), meta: () => ({ updatedAt: "2026-12-15T10:00:00.000Z", updatedBy: "co@x.com" }),
-        assetById: id => ctx.inventory.find(a => a.id === id) || null, requestRender() { S.renders = (S.renders || 0) + 1; },
+        assetById: id => (ctx.byId && ctx.byId.src === ctx.inventory ? ctx.byId : (ctx.byId = { src: ctx.inventory, m: new Map(ctx.inventory.map(a => [a.id, a])) })).m.get(id) || null, nowMs: () => Date.parse("2026-12-15T10:00:00.000Z"), requestRender() { S.renders = (S.renders || 0) + 1; },
         ticksReady: () => true, tickMap: rows => Object.assign({}, ...rows.map(r => r.ticks)), seesAllStock: () => S.allStock !== false, plural: (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`, syncTicks() {}, authUser: { uid: "co" },
         isChecked: id => !!(ctx.checks[`R1_${id}`] && ctx.checks[`R1_${id}`].checked)
     };
     vm.createContext(ctx);
     vm.runInContext(fs.readFileSync(RACK, "utf8") + `
+        if (typeof CLOSING_WAIT !== "undefined") CLOSING_WAIT = 1;
         this.finishRound = finishRound; this.buildAuditPdf = buildAuditPdf; this.renderRoundBanner = renderRoundBanner;
         this.R3 = typeof loadRoundHistory === "undefined" ? null : { loadRoundHistory, keepJustFinished, mergeAudits, resetRoundHistory, renderCheckHistory,
             setLive: rows => { auditsLive = rows; }, setTab: t => { checkTab = t; }, state: () => histState, hist: () => roundHist };

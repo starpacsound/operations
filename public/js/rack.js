@@ -674,12 +674,16 @@ document.addEventListener("click", e => {
 const tickId = assetId => { const r = curRound(); return r ? `${r.id}_${assetId}` : `none_${assetId}`; };
 // A round's ticks are saved in a few shared records, checkTicks/{roundId}_{n} (about 200 assets each),
 // so opening Inventory Check reads one record per 200 assets instead of one per tick.
-// The number of records is fixed when the round starts (audit.shards); each asset always goes to the same one.
+// The number of records is fixed when the round starts (audit.shards).
+// v7.3.5: assets that lie together share a record (same place, category and model, by about 50 numbers), so ticks made one after another along a shelf go
+// into one save instead of one each. The same asset may end up in two records (it was moved, or an older app ticked it): the newer tick counts (tickMap).
+const tickHome = a => [a.itemSpace, a.itemLocation, a.category, a.model, Math.floor((parseInt((/(\d+)\D*$/.exec(dv(a.internalAssetNo)) || [])[1], 10) || 0) / 50)].join("|");
 const TICKS_PER_RECORD = 200;
 const tickRecords = n => Math.max(1, Math.ceil(n / TICKS_PER_RECORD));
 function tickShard(assetId, n) {
+    const a = assetById(assetId);
     let h = 0;
-    for (const ch of String(assetId)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    for (const ch of a ? tickHome(a) : String(assetId)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
     return h % Math.max(1, n || 1);
 }
 function isChecked(id) { const c = checks[tickId(id)]; return !!(c && c.checked); }
@@ -748,6 +752,7 @@ function renderRoundBanner() {
 async function toggleCheck(id, on) {
     const r = curRound();
     if (!tabOn("check") || !r) return;
+    if (roundClosing(r)) { toast(`${r.closingBy || "Someone"} is finishing this round, so no more ticks.`, "err"); return paintTicks([id]); }
     // v7.2: the tick shows at once and is saved with the others made in the same moment (flushTicks).
     const key = `${r.id}_${id}`, t = { checked: !!on, at: nowIso(), by: myEmail(), byName: myName(), byUid: authUser.uid };
     tickWaiting.set(key, { r: { id: r.id, shards: r.shards }, id, t });
@@ -756,6 +761,16 @@ async function toggleCheck(id, on) {
     clearTimeout(tickTimer);
     if (!tickFirst) tickFirst = Date.now();
     tickTimer = setTimeout(flushTicks, Math.max(0, Math.min(TICK_WAIT, tickFirst + TICK_MAX_WAIT - Date.now())));
+}
+// v7.3.5: Finish first marks the round as closing. Every open page then sends the ticks it still holds at once and takes no new ones, and the results are
+// worked out a few seconds later. A mark older than 2 minutes is a Finish that was cut off: the round goes on.
+const CLOSING_MS = 120000;
+let CLOSING_WAIT = 4000;
+const roundClosing = r => { const t = r && r.closing ? nowMs() - Date.parse(r.closing) : -1; return t >= -60000 && t < CLOSING_MS && !!r.closing; };
+let closingSeen = "";
+function followClosing() {                       // called when the open rounds change (shell.js)
+    const r = curRound();
+    if (r && roundClosing(r) && closingSeen !== r.id + r.closing) { closingSeen = r.id + r.closing; if (tickWaiting.size) flushTicks(); if (currentView === "check") renderCheck(); setTimeout(() => { if (currentView === "check") renderCheck(); }, CLOSING_MS + 1000); }
 }
 // v7.2: ticks made within a moment of each other are saved together: one write per tick record (about 200 assets) instead
 // of one per tick, so everyone else on the page gets one update instead of ten. Each write is a merge that touches only the
@@ -768,6 +783,13 @@ const ticksUnsaved = () => new Set([...tickWaiting.keys(), ...tickSaving.keys()]
 let tickTimer = 0, tickFirst = 0, tickRefused = 0, tickBusy = Promise.resolve(null);
 const tickOp = (r, shard, list) => ({ op: "merge", col: "checkTicks", id: `${r.id}_${shard}`, data: { roundId: r.id, shard, last: list[list.length - 1].id,
     ...(list.length > 1 ? { many: list.map(x => x.id) } : {}), ticks: Object.fromEntries(list.map(x => [x.id, x.t])) } });
+// A tick that came after the round was finished is named, so it can be told to whoever finished it.
+function lateTicks(err, list) {
+    const over = list.filter(([, x]) => !openRounds().some(r => r.id === x.r.id));
+    if (!(err && err.code === "permission-denied" && over.length)) return friendlyError(err);
+    const names = over.map(([, x]) => assetLabel(assetById(x.id) || { id: x.id })).slice(0, 6);
+    return `The round was finished before ${plural(over.length, "tick")} of yours arrived: ${names.join(", ")}${over.length > 6 ? ` and ${over.length - 6} more` : ""}. Tell whoever finished it.`;
+}
 function flushTicks() {
     clearTimeout(tickTimer); tickTimer = 0; tickFirst = 0;
     const list = [...tickWaiting.entries()];
@@ -789,7 +811,7 @@ function flushTicks() {
             try { await save(g.r, g.n, g.list.slice(i, i + TICK_GROUP)); } catch (err) { failed = err; }
         }
         list.forEach(([k, x]) => { if (tickSaving.get(k) === x) tickSaving.delete(k); });
-        if (failed) { toast(friendlyError(failed), "err"); if (typeof reloadTicks === "function") reloadTicks(); }   // show what is really stored
+        if (failed) { toast(lateTicks(failed, list), "err", 12000); if (typeof reloadTicks === "function") reloadTicks(); }   // show what is really stored
         return failed;
     };
     // one after another, so an untick can never be overtaken by the tick before it
@@ -843,13 +865,13 @@ function paintTicks(ids) {
 // v7.3.2 (B9): someone who only sees some categories would start and finish a round over those alone, and History would keep just that.
 const allStockOnly = () => seesAllStock() ? "" : "Only people who see every category can start or finish a check round, or the results would leave out the rest. Ask an Admin.";
 // The assets a round began with (Codex 20), kept in the round as one line of text: moves during the count are then told apart from
-// things that weren't found. A round over more than SCOPE_MAX assets keeps none and is counted by what is there at the end, as before.
-const SCOPE_MAX = 5000;
+// things that weren't found. A round over more than SCOPE_MAX assets (its list would not fit in one record) can't be started: split it by item.
+const SCOPE_MAX = 25000, SCOPE_BYTES = 700000;
 function startCheckRound() {
     if (!can("check", "roundStart")) return;
     if (allStockOnly()) return toast(allStockOnly(), "err", 8000);
     const spaces = allSpaces();
-    const openBy = new Map(openRounds().map(r => [r.venue, r]));
+    const openBy = new Map(openRounds().map(r => [r.venue, r])), had = new Set(openRounds().map(r => r.id));
     const count = s => inventory.filter(a => inVenue(a, s)).length;
     const cats = uniq(inventory.filter(a => !RETIRED.includes(a.condition)).map(a => a.category).filter(Boolean)).sort((x, y) => byNum(x, y));
     const itemCount = (c, m) => inventory.filter(a => inItemScope(a, c, m)).length;
@@ -905,12 +927,16 @@ function startCheckRound() {
                 if (!name) return err("Give the round a name.");
                 if (stockNotReady()) return err(stockNotReady());   // P6: the round's size and the one it replaces come from the stock list
                 const mine = inventory.filter(a => item ? inItemScope(a, cat.value, model.value) : inVenue(a, v)), total = mine.length;
+                const scopeIds = mine.map(a => a.id).join(",");
+                if (total > SCOPE_MAX || scopeIds.length > SCOPE_BYTES) return err(`That is ${total.toLocaleString()} records, too many for one round. Split it: check by item, or one venue at a time.`);
+                // someone may have started one while this window was open (this person's own, after a lost answer, is recognised by the save itself)
+                const prev = openBy.get(v), still = prev && openRounds().some(r => r.id === prev.id), now = openRounds().find(r => r.venue === v && !had.has(r.id));
+                if (now && !(now.startedBy === myEmail() && now.name === name)) return err(`${now.startedByName || now.startedBy || "Someone"} has just started “${now.name}” for ${v}. Close this window and use that round.`);
                 try {
-                    const prev = openBy.get(v);
-                    if (prev) await finishRound(prev, true);
+                    if (still) await finishRound(prev, true);
                     const id = store.newId("audits");
                     await commitOps([
-                        { op: "set", col: "audits", id, data: { name, venue: v, ...(item ? { scopeType: "item", category: cat.value, model: model.value } : {}), status: "open", shards: tickRecords(total), ...(total && total <= SCOPE_MAX ? { scopeIds: mine.map(a => a.id).join(",") } : {}), startedBy: myEmail(), startedByName: myName(), startedAt: nowIso() } },
+                        { op: "set", col: "audits", id, data: { name, venue: v, ...(item ? { scopeType: "item", category: cat.value, model: model.value } : {}), status: "open", shards: tickRecords(total), ...(total ? { scopeIds } : {}), startedBy: myEmail(), startedByName: myName(), startedAt: nowIso() } },
                         makeLog("Check round started", { label: `${v} · ${name}` }, [], `${plural(total, "record")} to check`)
                     ]);
                     selectedRound = id;
@@ -997,12 +1023,18 @@ async function finishRound(round, silent) {
     // Only pending reports stay live now, so count this round's reports (any status) with one read of just those.
     let roundDisc = discrepancies;
     try { roundDisc = await store.getAll("discrepancies", { where: [["at", ">=", String(r.startedAt)]] }); } catch (e) { /* not allowed to list them: use what's loaded */ }
-    const inRound = new Set([...seen.items, ...seen.moved].map(i => i.id));
-    const disc = roundDisc.filter(d => inRound.has(d.assetId) && String(d.at) >= String(r.startedAt)).length;
+    const disc = roundDisc.filter(d => d.roundId === r.id).length;       // v7.3.5: this round's own reports, not another round's on the same assets
     // B5: a round whose lines fit in its own record is finished as before (one record, readable by every app version).
     // A bigger one keeps the totals in the round and its lines in part records beside it, in the same batch (all or
     // nothing): those need the auditLines database rules (v6.8).
-    const closing = { status: "closed", closedBy: myEmail(), closedByName: myName(), closedAt: nowIso() };
+    // v7.3.5: everyone's pages hear that the round is closing, send what they still hold, and get a few seconds for it to arrive.
+    if (!r.closing || !roundClosing(r)) try {
+        if (!silent) toast("Collecting the last ticks…");
+        await store.commitPlain([{ op: "read", reads: [["audits", r.id]], build: ([d]) => d && d.status === "open" ? [{ op: "update", col: "audits", id: r.id, data: { closing: nowIso(), closingBy: myName() } }] : [] }]);
+        if (store.mode !== "demo") await new Promise(ok => setTimeout(ok, CLOSING_WAIT));
+    } catch (er) { if (silent) throw er; toast(friendlyError(er), "err", 8000); return; }
+    const reopen = () => store.commitPlain([{ op: "read", reads: [["audits", r.id]], build: ([d]) => d && d.status === "open" && d.closing ? [{ op: "update", col: "audits", id: r.id, data: { closing: "" } }] : [] }]).catch(() => { /* it opens by itself after 2 minutes */ });
+    const closing = { status: "closed", closing: "", closedBy: myEmail(), closedByName: myName(), closedAt: nowIso(), updatedAt: nowIso(), updatedBy: myEmail() };
     const tail = [makeLog("Check round finished", { label: `${r.venue} · ${r.name}` }, [], `${seen.done}/${seen.items.length} verified${left ? `, ${left} not found` : ""}`)];
     const tickIds = Array.from({ length: r.shards || 1 }, (_, n) => `${r.id}_${n}`);
     // Codex 21: the round and its ticks are read inside the save that closes it, so a tick that lands while this window is open is
@@ -1049,7 +1081,7 @@ async function finishRound(round, silent) {
             throw er;
         }
         saved();
-    } catch (er) { if (silent) throw er; toast(friendlyError(er), "err", 10000); }
+    } catch (er) { reopen(); if (silent) throw er; toast(friendlyError(er), "err", 10000); }
 }
 
 // ---------- History ----------

@@ -841,7 +841,10 @@ const V5 = await (async () => {
     // what store.js does with a list without a read step: one batch, markers as Firestore transforms
     const batch = async (who, list) => { const b = who.batch(); list.forEach(o => { const ref = who.collection(o.col).doc(o.id), data = S.fvToFs(o.data, NS);
         if (o.op === "set") b.set(ref, data); else if (o.op === "merge") b.set(ref, data, { merge: true }); else if (o.op === "update") b.update(ref, data); else b.delete(ref); }); await b.commit(); };
-    const save = (who, list) => list.some(o => o.op === "read") ? S.commitReadTx(who, NS, list) : batch(who, list);
+    // Each booker saves under their own name, as in the app: two people with one name, saving in the same millisecond, look like one person's save sent twice.
+    const names = new Map(), named = (who, list) => { if (!names.has(who)) names.set(who, `booker${names.size}@x.com`); const by = o => o.data && o.data.updatedBy ? { ...o, data: { ...o.data, updatedBy: names.get(who) } } : o;
+        return list.map(o => o.op === "read" ? { ...o, build: d => (o.build(d) || []).map(by) } : by(o)); };
+    const save = (who, l) => ((list = named(who, l)) => list.some(o => o.op === "read") ? S.commitReadTx(who, NS, list) : batch(who, list))();
     return { ...ops, save };
 })();
 const FV = B.Fv;
@@ -1205,7 +1208,7 @@ await t("v7.3.2: other details of the show can be changed", assertSucceeds(updat
 await t("v7.3.2: taken off, the day is free and another show can have them", assertSucceeds((async () => { await book("P1", [], "mem", {}); await book("P2", ["mem"], "mem", { "05": "P2" }); })()));
 await t("v7.3.2: before 2027 nothing changes", assertSucceeds(updateDoc(doc(co, "jobs/PO"), crewOf(["mem2"]))));
 await t("v7.3.2: a new show with its first person", assertSucceeds((async () => { const b = writeBatch(co); b.set(doc(co, "bookings/mem2_2027-03"), draft("mem2", "2027-03", { shows: { "05": "PN" } })); b.set(doc(co, "jobs/PN"), vJob("2027-03", ["mem2"])); await b.commit(); })()));
-await t("v7.3.2: an approved person may ask for this version's rules", assertSucceeds(getDoc(doc(mem, "release/rules-7-3-4"))));
+await t("v7.3.2: an approved person may ask for this version's rules", Promise.all([assertSucceeds(getDoc(doc(mem, "release/rules-7-3-5"))), assertSucceeds(getDoc(doc(mem, "release/rules-7-3-4")))]));       // the app before this one goes on meanwhile
 await t("v7.3.2: ...not for any other name", assertFails(getDoc(doc(mem, "release/rules-9"))));
 await t("v7.3.2: ...and a person with a temporary password may not", assertFails(getDoc(doc(as("tmp"), "release/rules-7-3-4"))));
 await t("v7.3: a person may ask whether they have a record for a month yet", assertSucceeds(getDoc(doc(mem2, "avail/mem2_2026-11"))));
@@ -1317,6 +1320,14 @@ await t("v7.3.2: a kept copy asks only for what is newer", assertSucceeds(getDoc
     await t("v7.3.4 pause: ...also in the same save that unticks it", (async () => { try { await updateRaw(doc(pri, "settings/app"), { publishedMonths: ["2027-01"], bookingPaused: true, appName: "S" }); } catch (e) { /* either way */ } await assertFails(updateRaw(doc(pri, "settings/app"), { publishedMonths: ["2027-01", "2027-04"] })); })());
     await t("v7.3.4 pause: a booking record deleted by the owner is refused", assertFails(deleteDoc(doc(pri, "bookings/mem_2027-01"))));
     await t("v7.3.4 pause: ...and one of Oct-Dec", assertFails(deleteDoc(doc(pri, "avail/mem_2026-12"))));
+    // Prepare months while booking is paused: only the Primary Admin, only the places (which show holds which day)
+    await off(db => setDoc(doc(db, "bookings/co_2027-01"), draft("co", "2027-01", { soft: ["08"], conf: ["09"], shows: {} })));
+    const place = (db, who, more) => updateDoc(doc(db, "bookings/co_2027-01"), { shows: { "08": "P1" }, updatedAt: nowT(), updatedBy: who + "@x.com", ...more });
+    await t("v7.3.5 pause: the Primary Admin gives booked days their show (Prepare months)", assertSucceeds(place(pri, "primary")));
+    await t("v7.3.5 pause: ...and takes back a place left over from an old show", assertSucceeds(place(pri, "primary", { shows: {} })));
+    for (const [what, more] of [["a soft booking", { soft: ["08", "10"] }], ["a confirmed one", { conf: ["09", "08"] }], ["a withdrawal", { withdrawn: ["08"] }], ["a name", { name: "X" }]]) await t(`v7.3.5 pause: ...but not ${what}`, assertFails(place(pri, "primary", more)));
+    await t("v7.3.5 pause: ...no new record either", assertFails(setDoc(doc(pri, "bookings/mem_2027-03"), draft("mem", "2027-03", { shows: { "05": "P1" } }))));
+    await t("v7.3.5 pause: another Admin, a Co-Admin or a Member can't", Promise.all([assertFails(place(as("admin2"), "admin2")), assertFails(place(co, "co")), assertFails(place(mem, "mem"))]));
     await t("v7.3.4 pause: a member still marks free days", assertSucceeds(updateDoc(doc(mem, "avail/mem_2026-12"), { avail: ["05", "06"], updatedAt: nowT(), updatedBy: "mem@x.com" })));
     await t("v7.3.4 pause: a member still withdraws, whatever their phone's clock says", assertSucceeds(updateDoc(doc(mem, "bookings/mem_2027-01"), { soft: [], withdrawn: ["05"], shows: {}, updatedAt: "2026-01-01T00:00:00.000Z", updatedBy: "mem@x.com" })));
     await t("v7.3.4 pause: a Co-Admin can't untick it", assertFails(updateRaw(doc(co, "settings/app"), { bookingPaused: false })));
@@ -1364,6 +1375,28 @@ await t("v7.3.2: a kept copy asks only for what is newer", assertSucceeds(getDoc
     await t("v7.3.4 times: 'last seen' holds a time, not a text", assertFails(updateDoc(doc(mem, "users/mem"), { lastSeen: "x".repeat(5000), updatedAt: nowT() })));
 }
 // ----- end of the v7.3.4 rules checks -----
+
+// ----- v7.3.5: one rebuild at a time, one import allowance -----
+{
+    const T = new Date().toISOString(), lock = (who, more) => setDoc(doc(as(who), "work/rebuild"), { id: "r1", name: "A", by: who === "pri" ? "primary@x.com" : who + "@x.com", at: T, day: T, done: false, ...more });
+    const took = (who, more) => setDoc(doc(as(who), "work/imports"), { until: T, n: 500, by: who + "@x.com", at: T, ...more });
+    await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "users/imp"), { ...prof("imp@x.com", "Co-Admin"), perm: permWith(CO, { catalogue: { import: true } }) }));
+    await t("v7.3.5 work: an Admin says they are rebuilding", assertSucceeds(lock("admin2")));
+    await t("v7.3.5 work: ...a Co-Admin can't", assertFails(lock("imp")));
+    await t("v7.3.5 work: ...nor in someone else's name", assertFails(lock("admin2", { by: "primary@x.com" })));
+    await t("v7.3.5 work: whoever may import counts what they take", assertSucceeds(took("imp")));
+    await t("v7.3.5 work: ...a Member without the tick can't", assertFails(took("mem")));
+    await t("v7.3.5 work: ...no text, no huge number, nothing extra", Promise.all([assertFails(took("imp", { n: "9" })), assertFails(took("imp", { n: 999999 })), assertFails(took("imp", { x: 1 })), assertFails(took("imp", { until: "x".repeat(99) }))]));
+    await t("v7.3.5 work: everyone approved may read what a restore used today; only the script writes it", Promise.all([assertSucceeds(getDoc(doc(as("mem"), "work/restore"))), assertFails(setDoc(doc(as("admin2"), "work/restore"), { by: "admin2@x.com", at: T }))]));
+    await t("v7.3.5 work: everyone approved may look, nobody deletes", Promise.all([assertSucceeds(getDoc(doc(as("mem"), "work/imports"))), assertFails(deleteDoc(doc(as("imp"), "work/imports"))), assertFails(setDoc(doc(as("admin2"), "work/other"), { by: "admin2@x.com", at: T }))]));
+    // a round says it is closing, and stays open for the ticks still on their way
+    await t("v7.3.5 rounds: whoever may finish marks a round as closing", (async () => {
+        await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "audits/CL"), { name: "x", venue: "V", status: "open", shards: 1, startedAt: T }));
+        await assertSucceeds(updateDoc(doc(as("admin2"), "audits/CL"), { closing: T, closingBy: "A" }));
+        await assertSucceeds(setDoc(doc(as("mem"), "checkTicks/CL_0"), { roundId: "CL", shard: 0, last: "a1", ticks: { a1: { checked: true, at: T, by: "mem@x.com", byName: "M", byUid: "mem" } } }));
+        await assertFails(updateDoc(doc(as("mem"), "audits/CL"), { closing: "" }));
+    })());
+}
 
 await t("disabled user loses access", (async () => {
     await env.withSecurityRulesDisabled(c => updateDoc(doc(c.firestore(), "users/co"), { status: "disabled" }));

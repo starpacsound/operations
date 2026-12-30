@@ -254,9 +254,25 @@ function importUsed(n) {
     if (store.mode !== "cloud") return;
     try { localStorage.setItem(IMPORT_DAY_KEY, JSON.stringify({ until: quotaResetTime().toISOString(), n: IMPORT_DAY - importRoom() + n })); } catch (e) { /* storage blocked */ }
 }
+// the allowance is one for the whole team, kept in the record work/imports, and taken before the save starts, so two people importing at
+// once share it and an import that stops part-way still counts. Older rules don't know that record: then it is counted per device, as before.
+const IMPORT_TAKEN = "Someone else is importing too, and together it would be too much for today. Nothing was saved. Try again to see how many can still go in.";
+async function importTeam(change) {           // change(used today) => the new number; answers the number now, or null without that record
+    const until = quotaResetTime().toISOString(); let now = 0;
+    try {
+        await store.commitPlain([{ op: "read", reads: [["work", "imports"]], build: ([d]) => {
+            const used = d && d.until === until ? Math.max(0, +d.n || 0) : 0; now = Math.max(0, change(used));
+            return now === used ? [] : [{ op: "set", col: "work", id: "imports", data: { until, n: now, by: myEmail(), at: nowIso() } }];
+        } }]);
+        return now;
+    } catch (err) { if (err && err.code === "permission-denied") return null; throw err; }
+}
+const importTake = n => store.mode !== "cloud" ? null : importTeam(used => { if (used + n > IMPORT_DAY) throw new Error(IMPORT_TAKEN); return used + n; });
+const importGiveBack = n => { if (store.mode === "cloud" && n > 0) importTeam(used => used - n).catch(() => { /* counted too high until tomorrow */ }); };
 // Ask before a part import. Answers how many to save now (0 = none).
 async function importShare(total) {
-    const room = importRoom();
+    let room = importRoom();
+    if (store.mode === "cloud") { const used = await importTeam(x => x); if (used !== null) room = Math.min(room, Math.max(0, IMPORT_DAY - used)); }
     if (total <= room) return total;
     if (room < 100) { toast(`Today's room for imports is used up (${IMPORT_DAY.toLocaleString()} assets a day, so everyone else can keep working). Import the same rows again after ${quotaResetText()}.`, "err", Infinity); return 0; }
     return await uiConfirm({ title: "This import takes more than one day", confirmText: `Import ${room.toLocaleString()} now`,
@@ -294,6 +310,7 @@ function friendlyError(err) {
     // B6: a big save that stopped part-way. The parts already sent are saved, each whole (assets with their paperwork).
     const p = err && err.partial;
     if (!p || !p.say) return msg;
+    if (err.unsure) return `Saved ${p.done} of ${p.total} assets for certain. The connection was lost before the answer for the next ones came. ` + (p.say === "resume" ? "Press the same button again: the app checks first, so nothing is saved twice." : "Check them before trying again.");
     const why = String(msg).replace(/^Not saved: /, "").replace(/[.\s]+$/, "");
     return `Saved ${p.done} of ${p.total} assets, then stopped (${why}).` + (p.say === "resume" ? " Nothing is lost: press the same button again to save the rest." : "");
 }
@@ -303,8 +320,10 @@ function plainError(err) {
         showQuotaBanner();
         return `Not saved: the daily limit is reached. Try again after ${quotaResetText()}.`;
     }
+    if (err && err.unsure) return UNSURE;
     const map = {
         "permission-denied": "Permission denied - your account isn't allowed to make that change.",
+        "deadline-exceeded": NO_CONNECTION, "internal": NO_CONNECTION, "unknown": NO_CONNECTION, "cancelled": NO_CONNECTION,
         "unavailable": NO_CONNECTION,   // v6.5: a booking that reads the stored record needs a connection
         "auth/invalid-credential": "Invalid email or password.",
         "auth/wrong-password": "Invalid email or password.",
@@ -349,6 +368,13 @@ function myPerm() {
 }
 // can("maintenance", "verify") - feature-level permission check. Admins can do everything.
 const MAX_QTY = 999, MAX_LINES = 200;        // per line and per list (S10; the database refuses more)
+// a number above what one line holds is said, and the box shows what is kept (before, it was cut without a word).
+document.addEventListener("change", e => {
+    const b = e.target;
+    if (!b || !b.matches || !b.matches("input[type=number][max='999']") || !(+b.value > MAX_QTY)) return;
+    toast(`One line holds up to ${MAX_QTY}. ${b.value} was changed to ${MAX_QTY}: put the rest on a second line.`, "err", 8000);
+    b.value = MAX_QTY; b.dispatchEvent(new Event("input", { bubbles: true }));
+});
 const lineQty = v => Math.min(MAX_QTY, Math.max(1, parseInt(v, 10) || 1));
 const can = (mod, feat) => {
     if (isAdmin()) return true;
@@ -470,7 +496,7 @@ async function submitOnce(form, e, fn) {
 const formId = col => { const f = busyForm && busyForm.form; return f ? f.dataset["new" + col] || (f.dataset["new" + col] = store.newId(col)) : store.newId(col); };
 async function alreadySaved(col) {
     const f = busyForm && busyForm.form, id = f && f.dataset["new" + col];
-    if (!id || !f.dataset.tried) return false;
+    if (!id || !f.dataset.tried || f._unsure) return false;      // (an unanswered save is looked up in commitOps)
     try { return !!(await store.getDoc(col, id)); } catch (e) { return false; }      // not readable or no answer: just save again
 }
 // While a save is on its way: the pressed button waits, and after 8 seconds the person is told that nothing is saved yet.
@@ -619,6 +645,8 @@ const Fv = (typeof Bundles !== "undefined" && Bundles.Fv) || (() => {
 
 // v6.5: a save with a read step has to reach the database (other saves wait on the device until it is back).
 const NO_CONNECTION = "No connection, so nothing was saved. Check your signal and try again. What you typed is still here.";
+// the save was sent, but no answer came back, and the database can't be asked now either.
+const UNSURE = "The connection was lost before the answer came, so it is not known yet if this was saved. Keep this open and press the button again when you have signal: the app checks first and never saves it twice.";
 const plainlyOffline = () => typeof navigator !== "undefined" && navigator.onLine === false;
 
 // opts.onProgress(doneAssets, totalAssets): called after each saved chunk of a big inventory save (imports).
@@ -634,14 +662,54 @@ const plainlyOffline = () => typeof navigator !== "undefined" && navigator.onLin
 // row each. Removed assets (Replace all) still go row by row, because that is what writes the Deleted Inventory tab.
 const notAssetRow = i => i.kind !== "asset" || i.op === "delete";
 const unfinishedSaves = new Map();
+// a save whose answer got lost is remembered (this tab, until the next sign-in). The same save pressed again is looked up in the
+// database first: there already = done, not there = saved now. If the form was changed in between, the person is told instead.
+const unsureSaves = new Map();       // what was sent (sameSave) -> { probes }
+// A save worked out inside the database (a tick, a status) can't be told from another one by what it reads: without a form it is only
+// remembered when it says itself what it is (once). Doing those again changes nothing anyway: they set, they don't add.
+const sameSave = (ops, form) => !form && ops.some(o => o.op === "read" && !o.key) ? "" : JSON.stringify([form ? [...form.querySelectorAll("input,select,textarea")].map(x => /^(checkbox|radio)$/.test(x.type) ? x.checked : x.value) : 0,
+    ops.map(o => o.col === "logs" ? [o.data.action, o.data.assetId, o.data.assetLabel, o.data.note, form ? 0 : o.data.changes]
+        : o.op === "read" ? [o.key || 0, o.reads] : [o.op, o.col, o.op === "set" ? 0 : o.id, form || !o.data ? 0 : o.data])], (k, v) => ["at", "updatedAt", "createdAt", "requestedAt", "startedAt"].includes(k) || (typeof v === "string" && Bundles.isFresh(v)) ? 0 : v);
 async function commitOps(ops, opts) {
-    const done = showSaving();
-    if (busyForm) busyForm.form.dataset.tried = "1";
-    try { return await sendOps(ops, opts); } finally { done(); }
+    const done = showSaving(), form = busyForm && busyForm.form;
+    if (form) form.dataset.tried = "1";
+    try {
+        const key = sameSave(ops, form), before = (key && unsureSaves.get(key)) || (form && form._unsure);
+        if (before && !(opts && opts.onProgress)) {
+            const r = await store.arrived(before.probes);
+            if (r === "offline") throw Object.assign(new Error(UNSURE), { code: "unavailable", unsure: before });
+            const same = unsureSaves.has(key);
+            const again = !!(form && form._unsure);
+            unsureSaves.delete(before.key); if (form) delete form._unsure;
+            // Typed again in a form opened later: nobody can know whether that is the same thing or one more. The person decides.
+            if (r === true && opts && opts.resume) unfinishedSaves.delete(opts.resume);      // its last part is there: nothing is left to send
+            if (r === true && same && form && !again) throw new Error("This was already saved: your earlier try, whose answer got lost, went through. Close this if that is all. To add the same once more, press the button again.");
+            if (r === true && same) return { built: [], arrived: true };
+            if (r === true) throw new Error("Your first try was saved after all, as you typed it then. Close this and look at it, then make your change there.");
+            if (r === null) throw new Error("It can't be told if your first try was saved, because someone changed the same record since. Look at it first. If yours is missing, press the button again and it is saved now.");
+        }
+        try { return await sendOps(ops, opts); }
+        catch (err) {
+            if (err && err.unsure && !err.partial && err.unsure.of === 1) { err.unsure.key = key; if (key) unsureSaves.set(key, err.unsure); if (form) form._unsure = err.unsure; }
+            throw err;
+        }
+    } finally { done(); }
 }
+// Saves on their way: closing the page now would lose their row in the backup Sheet, so those are queued at once (the script reads the
+// records from the database itself, so a row too many does no harm).
+const onTheWay = new Set();
+if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("pagehide", () => { const all = [...onTheWay].flat(); if (all.length) Backup.push(all); });
 async function sendOps(ops, opts) {
     opts = opts || {};
-    const left = opts.resume && unfinishedSaves.get(opts.resume);
+    let left = opts.resume && unfinishedSaves.get(opts.resume);
+    if (left && left.unsure) {           // the part that got no answer last time: is it there?
+        const u = left.unsure, r = await store.arrived(u.probes);
+        if (r === "offline") throw Object.assign(new Error(UNSURE), { code: "unavailable", unsure: u });
+        if (r === null) { delete left.unsure; throw new Error("It can't be told if the last part was saved, because someone changed the same record since. Look at these assets first. If the change is missing, press the button again."); }
+        left = r === true ? left.slice(u.n) : left.slice();
+        unfinishedSaves.set(opts.resume, left);
+        if (!left.length) { unfinishedSaves.delete(opts.resume); return { built: [], arrived: true }; }
+    }
     if (left) unfinishedSaves.delete(opts.resume);
     ops = left || keepUsefulLogs(ops);
     if (!ops.length) return;
@@ -656,6 +724,8 @@ async function sendOps(ops, opts) {
     let res;
     if (opts.fullBackup) Backup.snapshotDue(true);   // should the app be closed part-way, the next opening asks for it
     await Release.stampReady(ops);
+    const mine = opts.fullBackup ? [] : items.flat();
+    onTheWay.add(mine);
     try {
         try { res = await store.commit(ops, { ...opts, onProgress: progress }); }
         catch (err) { if (err && !err.partial && await Release.stampRefused(err)) res = await store.commit(ops, { ...opts, onProgress: progress }); else throw err; }
@@ -666,11 +736,17 @@ async function sendOps(ops, opts) {
             const reached = [...items.filter((x, i) => saved.has(ops[i])).flat(), ...Backup.fromOps(err.made || [])];   // what did reach the database
             if (opts.fullBackup) { Backup.push(reached.filter(notAssetRow)); Backup.snapshot(); }
             else Backup.push(reached);
-            if (opts.resume) unfinishedSaves.set(opts.resume, err.partial.rest);
+            if (opts.resume) unfinishedSaves.set(opts.resume, Object.assign(err.partial.rest.slice(), err.unsure ? { unsure: err.unsure } : {}));
+            if (err.unsure && !opts.fullBackup) Backup.push([...mine, ...Backup.fromOps(err.unsure.built || [])]);
             err.partial.say = opts.resume ? "resume" : opts.onProgress ? "" : "count";   // imports say it their own way
+        } else if (err && err.unsure) {        // it may be there: the Sheets are told (their scripts read the database before they write or email)
+            if (opts.fullBackup) Backup.snapshot(); else Backup.push([...mine, ...Backup.fromOps(err.unsure.built || [])]);
+            ops.filter(o => o.book || o.sched).forEach(o => { (o.notes || []).forEach(n => Roster.note(n)); });
+            uniq(ops.map(o => o.book || (o.sched && o.data && o.data.month)).filter(Boolean)).forEach(m => Roster.push(m));
+            keep();
         } else { if (opts.fullBackup) Backup.snapshotDue(false); keep(); }   // nothing of the rest went through: keep it for the next press
         throw err;
-    }
+    } finally { onTheWay.delete(mine); }
     if (opts.fullBackup) { Backup.push(items.flat().filter(notAssetRow)); Backup.snapshot(); }
     else Backup.push(items.flat());
     if (res && res.built && res.built.length) Backup.push(Backup.fromOps(res.built));   // writes built inside the save (e.g. a show's sign-out crew)

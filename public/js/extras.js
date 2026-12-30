@@ -32,7 +32,7 @@ const Kits = (() => {
             kits[id] = text(kit); now = kits;
             return [{ op: "set", col: "settings", id: "kits", data: { kits, updatedAt: nowIso(), updatedBy: myEmail() } }];
         } }, makeLog(kit.id ? "Equipment kit changed" : "Equipment kit added", { label: flat(kit.name) }, [], kit.lines.map(l => `${lineQty(l.qty)}× ${l.name}`).join(", ").slice(0, 900))]);
-        list = listOf({ kits: now });
+        list = now ? listOf({ kits: now }) : null;      // (null: read again when next needed)
     }
     async function remove(kit) {
         let now;
@@ -40,7 +40,7 @@ const Kits = (() => {
             const kits = { ...((d && d.kits) || {}) }; delete kits[kit.id]; now = kits;
             return [{ op: "set", col: "settings", id: "kits", data: { kits, updatedAt: nowIso(), updatedBy: myEmail() } }];
         } }, makeLog("Equipment kit removed", { label: kit.name }, [], "")]);
-        list = listOf({ kits: now });
+        list = now ? listOf({ kits: now }) : null;      // (null: read again when next needed)
     }
     return { load, save, remove, parse, text, MAX, MAX_KIT_LINES, get list() { return list; }, forget() { list = null; } };
 })();

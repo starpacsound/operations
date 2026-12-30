@@ -178,6 +178,7 @@ const many = async n => { for (let i = 0; i < n; i++) { await B.flush(); await s
     check("...the Admin is told it stopped, with the script's reason", told.length === 2 && told[1].ok === false && told[1].gaveUp === true && told[1].error === stepMsg);
     check("...nothing was set aside and the changes behind it went through", lastStatus.parked === 0 && lastStatus.pending === 0 && !lastStatus.error
         && posts.some(p => !p.items.some(i => i.op === "snapshot") && p.items.map(i => i.id).join() === "w1,w2"));
+    check("v7.3.5: ...and it isn't forgotten: asked for again at that Admin's next opening", localStorage.getItem("sb_backup_full_due_uA") === "1"); B.snapshotDue(false);
     // Pressing the button again while a request waits does not add a second one: the waiting one starts afresh.
     told.length = 0; posts.length = 0;
     B.snapshot();
@@ -225,6 +226,14 @@ const many = async n => { for (let i = 0; i < n; i++) { await B.flush(); await s
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../public/js/backup.js"), "utf8") + "\nthis.Backup = Backup;", ctx2);
     ctx2.Backup.init(store, () => null, () => {}, () => {}); await ctx2.Backup.flush(); await settle(); await ctx2.Backup.flush(); await settle();
     check("v7.1.1: closed part-way through a big import: the next opening asks for the Full backup, once", posts.flatMap(p => p.items).filter(x => x.op === "snapshot").length === 1);
+
+    // v7.3.5: more waiting than the device keeps: assets go first (a Full backup brings them), it is counted and said, never dropped in silence
+    script = () => { throw new Error("Failed to fetch"); }; signIn("uFull", "active", "Admin");
+    B.push([item("k1", "loan"), item("k2", "log")]); B.push(Array.from({ length: 12100 }, (_, i) => item("z" + i))); await settle();
+    const kept = stored("uFull").items;
+    check("v7.3.5: the oldest assets make room, a loan and a log line from before them stay, and the number left out is told", kept.length === 12000 && kept.some(i => i.id === "k1") && kept.some(i => i.id === "k2") && !kept.some(i => i.id === "z0") && kept.some(i => i.id === "z12099") && lastStatus.left === 102);
+    script = () => ({ ok: true, snapshot: { count: 1, at: "2026-12-09T07:05:00.000Z" } }); await many(3); check("v7.3.5: ...and is still told when the rest has gone", lastStatus.pending === 0 && lastStatus.left === 102);
+    B.snapshot(); await settle(); check("v7.3.5: ...until a Full backup has run", lastStatus.left === 0);
 
     console.log(`\n${pass}/${pass + fail} backup queue checks passed`);
     process.exit(fail ? 1 : 0);

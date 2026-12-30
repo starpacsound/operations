@@ -415,10 +415,11 @@ function openNewShow(opts) {
                         // (before, it was replaced when an Admin saved second).
                         job ? { op: "read", reads: [["shows", id]], build: ([d]) => {
                             joined = !!d;
-                            if (!d) return [{ op: "set", col: "shows", id, data }];
+                            if (!d) return [{ op: "set", col: "shows", id, once: { col: "shows", id, hist: data.history[0].at, by: data.history[0].by, first: 1 }, data }];      // (known by its first history line: a lost answer never adds the gear a second time)
                             if (d.status !== "out") throw new Error(SIGNED_IN_MSG);
                             items = addLines(d.items, lines);
-                            return [{ op: "update", col: "shows", id, data: { items, ...meta() } }];
+                            const { at, by } = data.history[0];
+                            return [{ op: "update", col: "shows", id, once: { col: "shows", id, hist: at, by }, data: { items, history: [...(d.history || []), { status: "add", at, by }], ...meta() } }];
                         } } : { op: "set", col: "shows", id, data },
                         makeLog("Show signed out", { label: title }, [], `${venue} · ` + items.map(i => `${i.qty}× ${i.name}`).join(", "), { ticketId: id }),
                         ...(job ? [] : venueAddOps(venue))   // a job's combined venue text ("Studio 1-3") isn't a venue of its own
@@ -440,26 +441,30 @@ function openNewShow(opts) {
 function addLines(stored, lines) {
     const items = (stored || []).map(it => ({ ...it }));
     lines.forEach(l => {
-        const ex = items.find(it => lc(it.name) === lc(l.name) && !it.accounted);
-        if (ex) ex.qty = lineQty((+ex.qty || 0) + l.qty); else items.push({ name: l.name, qty: l.qty, accounted: false });
+        // v7.3.5: a line holds up to 999. What doesn't fit becomes a line of its own, so no piece disappears from the list.
+        const ex = items.find(it => lc(it.name) === lc(l.name) && !it.accounted && (+it.qty || 0) + l.qty <= MAX_QTY);
+        if (ex) ex.qty = (+ex.qty || 0) + l.qty; else items.push({ name: l.name, qty: l.qty, accounted: false });
     });
+    if (items.length > MAX_LINES && items.length > (stored || []).length) throw new Error(`A list holds up to ${MAX_LINES} lines, and this would make ${items.length}. Nothing was saved.`);
     return items;
 }
 async function addGear(s, lines, err) {
     if (!lines.length) return err("Add at least one item.");
     // v7.1.1: added onto the list as it is stored at that moment (one database transaction), so a tick or a line someone else saves at the same time stays
+    // v7.3.5: the list's own history keeps one entry per addition, by which a save without an answer is recognised (never added twice)
     let items = null;
+    const at = nowIso(), by = myEmail();
     try {
         await commitOps([
-            { op: "read", reads: [["shows", s.id]], build: ([d]) => {
+            { op: "read", key: lines.map(l => [l.name, l.qty]), reads: [["shows", s.id]], build: ([d]) => {
                 if (!d) throw new Error("This sign-out was deleted.");
                 if (d.status !== "out") throw new Error(SIGNED_IN_MSG);
                 items = addLines(d.items, lines);
-                return [{ op: "update", col: "shows", id: s.id, data: { items, ...meta() } }];
+                return [{ op: "update", col: "shows", id: s.id, once: { col: "shows", id: s.id, hist: at, by }, data: { items, history: [...(d.history || []), { status: "add", at, by }], ...meta() } }];
             } },
             makeLog(forOther(s) ? "Gear added to someone else's show" : "Show gear added", { label: s.title }, [], (forOther(s) ? `Added to ${s.createdByName || s.createdBy}'s show. ` : "") + lines.map(l => `${l.qty}× ${l.name}`).join(", "), { ticketId: s.id })
         ]);
-        patchOldShow(s.id, { items });   // H8
+        if (items) patchOldShow(s.id, { items });   // H8
         lines.slice().reverse().forEach(l => Fav.used("gear", lc(l.name), l.name));
         closeDynModal();
         toast(`Added ${plural(lines.length, "line")} to "${s.title}"`);

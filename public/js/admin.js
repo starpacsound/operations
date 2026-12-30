@@ -1084,7 +1084,7 @@ function bundlesPanelHtml() {
         <p class="muted small">Assets are also stored in a few large records grouped by category (up to ${Bundles.MAX_ASSETS.toLocaleString()} each), and each browser keeps a copy. Opening the app then costs a few reads instead of one per asset. Saves keep the bundles up to date automatically.</p>
         ${status}
         <div><button type="button" class="btn btn-sm" id="bd-build">${bundlesLegacy ? "Build bundles" : "Rebuild bundles"}</button></div>
-        <p class="muted small">Building reads every asset once (one read each) and takes a few seconds. Rebuild only if something looks out of step; everyone's app then downloads fresh bundles once.</p>
+        <p class="muted small">Building reads every asset once (one read each) and takes a few seconds. Rebuild only if something looks out of step, or after stock was restored from the backup; everyone's app then downloads fresh bundles once. One Admin at a time. Not on the same day as a large import or a restore.</p>
     </div>`;
 }
 // ---------- Database reads on this device (estimate, since the app was opened) ----------
@@ -1114,51 +1114,85 @@ function readsPanelHtml() {
         <div><button type="button" class="btn btn-sm" id="rd-refresh">Refresh</button></div>
     </div>`;
 }
+// one rebuild at a time for the whole team (the record work/rebuild), its groups under names nobody else uses, and the stock is read once:
+// what changed meanwhile is fetched asset by asset. Groups in use are never deleted.
+const REBUILD_KEEP = 20 * 60 * 1000;          // a rebuild that has not ended after this long was cut off
+async function rebuildLock(id, build) {       // build(record, now) => the record to write; false = the rules don't know this record yet (an older set)
+    try { await store.commitPlain([{ op: "read", reads: [["work", "rebuild"]], build: ([d]) => [{ op: "set", col: "work", id: "rebuild", data: build(d || {}, nowMs()) }] }]); return true; }
+    catch (err) { if (err && err.code === "permission-denied") return false; throw err; }
+}
 async function buildBundles() {
     if (!isAdmin()) return;
-    const ok = await uiConfirm({ title: bundlesLegacy ? "Build inventory bundles?" : "Rebuild inventory bundles?", confirmText: bundlesLegacy ? "Build" : "Rebuild",
-        message: `This reads every asset once and writes the bundles. Everyone keeps the present list until the new one is complete. If someone changes stock meanwhile, it starts again by itself.` });
+    const first = bundlesLegacy, n = inventory.length, st = Bundles.stats;
+    let last = null;
+    try { last = await store.getDoc("work", "rebuild"); } catch (err) { /* older rules, or no answer: asked again below */ }
+    // A restore from the backup reads a lot too: both on one day could use up everybody's reads
+    let used = 0;
+    try { const r = await store.getDoc("work", "restore"); if (r && Date.parse(r.until || "") > nowMs()) used = +r.reads || 0; } catch (err) { /* older rules */ }
+    const much = used > 0 && used + n > 20000;
+    const today0 = quotaResetTime().toISOString(), again = !!last && last.done === true && last.day === today0;
+    const ok = await uiConfirm({ title: first ? "Build inventory bundles?" : again ? "Rebuild a second time today?" : "Rebuild inventory bundles?", danger: again || much, confirmText: first ? "Build" : much ? "Rebuild today anyway" : "Rebuild",
+        message: `${again ? `${last.name || "Someone"} already rebuilt them today. A second time is only needed if the stock list still looks wrong.\n\n` : ""}${much ? `A restore from the backup already used about ${used.toLocaleString()} reads today. Better wait until after ${quotaResetText()}, so that everyone can keep working.\n\n` : ""}This reads every asset once: about ${n.toLocaleString()} of today's 50,000 reads.${first ? "" : ` Each phone and computer then downloads the new list the next time it opens the stock, about ${Math.max(1, st.bundles || 0).toLocaleString()} reads each.`} Best done in a quiet hour.\n\nEveryone keeps the present list until the new one is complete, and stock can be changed meanwhile.` });
     if (!ok) return;
-    const btn = $("bd-build");
+    const btn = $("bd-build"), id = `${nowMs().toString(36)}${Math.random().toString(36).slice(2, 5)}`, tag = "r" + id;
     if (btn) { btn.disabled = true; btn.textContent = "Building…"; }
+    let locked = false, bundles = {}, on = false;
+    const written = new Set(), seqOf = new Map();       // groups sent, and the change number each was sent with
+    // Leaves alone whatever the record in use names, looked at in the same save.
+    const drop = async ids => { for (let i = 0; i < ids.length; i += 200) await store.commitPlain([{ op: "read", reads: [["invMeta", "changes"]], build: ([now]) =>
+        ids.slice(i, i + 200).filter(bid => !(now && now.bundles && now.bundles[bid])).map(bid => ({ op: "delete", col: "invBundles", id: bid })) }]); };
     try {
-        let all, bundles;
-        for (let left = 2; ; left--) {
-            // Codex 13: the change number is read before the stock and compared again when the new copy is switched on. The new groups are
-            // written beside the ones in use, so nobody ever sees half a rebuild, and the last good copy stays if this stops part-way.
-            const prev = await store.getDoc("invMeta", "changes");
-            all = await store.getAll("inventory");
-            const known = prev ? Math.max(Object.values(prev.bundles || {}).reduce((n, b) => n + ((b && +b.n) || 0), 0), Bundles.readMeta(prev).broken ? inventory.length : 0) : inventory.length;
-            if (all.length < known * 0.9 && known - all.length > 5 && !(await uiConfirm({ title: "Far fewer assets than expected", danger: true, confirmText: "Rebuild anyway",
-                message: `The database answered with ${all.length.toLocaleString()} assets, but the list in use has ${known.toLocaleString()}. Rebuilding would show everyone the shorter list. Only go on if you know those assets were deleted.` }))) return;
-            const tag = !prev ? "" : Object.keys(prev.bundles || {}).some(b => /-b-\d+$/.test(b)) ? "a" : "b", next = Bundles.build(all, prev ? prev.seq : 0, tag);
+        locked = await rebuildLock(id, (d, now) => {
+            if (d.id && d.id !== id && !d.done && now - Date.parse(d.at || 0) < REBUILD_KEEP) throw new Error(`${d.name || "Another Admin"} is rebuilding them right now. Wait until that is done.`);
+            return { id, name: myName(), by: myEmail(), at: nowIso(), day: today0, done: false };
+        });
+        // The change number is read before the stock and compared again when the new copy is switched on (Codex 13).
+        const prev = await store.getDoc("invMeta", "changes"), all = new Map((await store.getAll("inventory")).map(a => [a.id, a]));
+        const known = prev ? Math.max(Object.values(prev.bundles || {}).reduce((x, b) => x + ((b && +b.n) || 0), 0), Bundles.readMeta(prev).broken ? inventory.length : 0) : inventory.length;
+        if (all.size < known * 0.9 && known - all.size > 5 && !(await uiConfirm({ title: "Far fewer assets than expected", danger: true, confirmText: "Rebuild anyway",
+            message: `The database answered with ${all.size.toLocaleString()} assets, but the list in use has ${known.toLocaleString()}. Rebuilding would show everyone the shorter list. Only go on if you know those assets were deleted.` }))) return;
+        let seq = prev ? prev.seq : 0, sent = {};
+        for (let left = 6; !on; left--) {
+            const next = Bundles.build([...all.values()], seq, prev ? tag : "");
             bundles = next.bundles;
-            // Big records: send a few per batch (Firestore caps one request at about 10 MB).
+            // Big records: send a few per batch (Firestore caps one request at about 10 MB). Only the groups that differ from what was sent before.
             let group = [], size = 0;
             const flush = async () => { if (group.length) await store.commitPlain(group); group = []; size = 0; };
             for (const [bid, b] of Object.entries(bundles)) {
-                const sz = JSON.stringify(b).length;
-                if (size + sz > 4000000) await flush();
-                group.push({ op: "set", col: "invBundles", id: bid, data: b }); size += sz;
+                const what = JSON.stringify([b.cat, b.items]);
+                if (sent[bid] === what) { b.v = next.meta.bundles[bid].v = seqOf.get(bid); continue; }
+                if (size + what.length > 4000000) await flush();
+                sent[bid] = what; written.add(bid); seqOf.set(bid, b.v);
+                group.push({ op: "set", col: "invBundles", id: bid, data: b }); size += what.length;
             }
             await flush();
-            let moved = false;
-            await store.commitPlain([{ op: "read", reads: [["invMeta", "changes"]], build: ([now]) => {
-                moved = (now ? now.seq : 0) !== (prev ? prev.seq : 0);
-                return moved ? [] : [{ op: "set", col: "invMeta", id: "changes", data: next.meta }];
+            let now = null, sent1 = false;
+            await store.commitPlain([{ op: "read", reads: [["invMeta", "changes"]], build: ([m]) => {
+                now = m || null; sent1 = false;
+                if ((m ? m.seq : 0) !== seq) return [];
+                sent1 = true;
+                return [{ op: "set", col: "invMeta", id: "changes", data: next.meta }];
             } }]);
-            const drop = ids => store.commitPlain(ids.map(bid => ({ op: "delete", col: "invBundles", id: bid })));
-            if (!moved) { const old = prev ? Object.keys(prev.bundles || {}).filter(bid => !bundles[bid]) : []; if (old.length) await drop(old).catch(err => console.warn("Old groups not removed (harmless):", err)); break; }
-            await drop(Object.keys(bundles).filter(b => !prev || !(prev.bundles || {})[b])).catch(() => {});
-            if (!left) throw new Error("Stock was changed three times while this ran, so the copy in use was kept. Try again at a quieter time.");
-            if (btn) btn.textContent = "Stock changed, starting again…";
+            on = sent1;             // only once the database has said yes
+            if (on) break;
+            // Someone changed stock: fetch just those assets and try again.
+            const ids = now ? Bundles.changedSince(now, seq) : null;
+            if (!ids || !left || ids.length > 500) throw new Error("A lot of stock was changed while this ran, so the list in use was kept. Try again at a quieter time.");
+            if (btn) btn.textContent = `${plural(ids.length, "asset")} changed, catching up…`;
+            for (const a of ids) { const d = await store.getDoc("inventory", a); if (d) all.set(a, d); else all.delete(a); }
+            seq = now.seq;
         }
-        toast(`Bundles ready: ${all.length} assets in ${Object.keys(bundles).length} bundles`);
+        const old = prev ? Object.keys(prev.bundles || {}).filter(bid => !bundles[bid]) : [];
+        await drop([...new Set([...old, ...written])]).catch(err => console.warn("Old groups not removed (harmless):", err));
+        toast(`Bundles ready: ${all.size} assets in ${Object.keys(bundles).length} bundles`);
     } catch (err) {
         console.error(err);
-        toast("Couldn't build the bundles: " + friendlyError(err), "err");
+        if (!on && written.size) await drop([...written]).catch(() => {});
+        toast("Couldn't build the bundles: " + friendlyError(err), "err", 10000);
+    } finally {
+        if (locked) rebuildLock(id, d => d.id === id ? { ...d, done: on, id: on ? id : "" } : d).catch(() => {});
+        if (currentView === "branding") renderBranding();
     }
-    if (currentView === "branding") renderBranding();
 }
 
 function initials(name) {

@@ -79,7 +79,7 @@ async function clash() {
             if (refusals-- > 0) { log.stored.n += 10; throw Object.assign(new Error("no"), { code: "permission-denied" }); }
             writes.forEach(d => Object.assign(log.stored, d));
         } };
-        const ctx = vm.createContext({ Bundles: { mend: (c, i, d) => d }, stampChg: (o, d) => d, ReadStats: { add() {} }, clone: x => JSON.parse(JSON.stringify(x)), fvToFs: d => d, checkBuilt: b => b, PLAIN_TX_MAX: 450, db, console });
+        const ctx = vm.createContext({ Bundles: { mend: (c, i, d) => d, lost: () => false, probesOf: () => [], ranBefore: async () => false }, stampChg: (o, d) => d, ReadStats: { add() {} }, clone: x => JSON.parse(JSON.stringify(x)), fvToFs: d => d, checkBuilt: b => b, PLAIN_TX_MAX: 450, db, console });
         vm.runInContext(cut(src, "async function commitReadTx", "// ---------------------------------------------------------------------"), ctx);
         return { log, save: build => ctx.commitReadTx(db, null, [{ op: "read", reads: [["shows", "s"]], build }]) };
     };

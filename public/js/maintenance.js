@@ -233,7 +233,7 @@ function openLogMaintenance(preselectId, opts) {
             search.addEventListener("combo:pick", e => add(e.detail.data));
             root.querySelector("#lm-selected").addEventListener("input", e => {
                 const q = e.target.closest("[data-fq]");
-                if (q) faultQtys.set(q.dataset.fq, parseInt(q.value, 10) || 0);
+                if (q) faultQtys.set(q.dataset.fq, /^\d{1,5}$/.test(q.value.trim()) ? +q.value : q.value.trim() || "nothing");       // (kept as typed: it is judged when sending)
             });
             root.querySelector("#lm-selected").addEventListener("click", e => {
                 const r = e.target.closest("[data-remove]");
@@ -259,9 +259,9 @@ function openLogMaintenance(preselectId, opts) {
                     faultDescription: desc
                 };
                 for (const a of selected.values()) {
-                    if (!isGeneral(a) || mode === "log") continue;
-                    const n = faultQtys.get(a.id) || 1;
-                    if (n < 1 || n > usableUnits(a)) return err(`${assetLabel(a)}: faulty units must be 1 to ${usableUnits(a)}.`);
+                    if (!isGeneral(a)) continue;
+                    const n = faultQtys.has(a.id) ? faultQtys.get(a.id) : 1, most = mode === "log" ? Math.max(1, units(a)) : usableUnits(a);
+                    if (!Number.isInteger(n) || n < 1 || n > most) return err(`${assetLabel(a)}: you typed ${n}. ${mode === "log" ? "The number of pieces" : "Faulty units"} must be a whole number from 1 to ${most}.`);
                 }
                 // B6: the last press stopped part-way: the rest is sent as it was then, so the assets must be the same ones.
                 const sig = mode + ":" + [...selected.keys()].sort().join(",");

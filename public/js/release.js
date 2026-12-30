@@ -10,8 +10,8 @@
 // =====================================================================
 const Release = (() => {
     // rules: the version this app needs. RULES_BEFORE: earlier ones, newest first: only to say in the panel which one is published now.
-    const RULES_BEFORE = ["rules-7-3-2"];
-    const NEEDS = { rules: ["rules-7-3-4"], scripts: { shows: ["7.3.4"], backup: ["7.3.4", "7.3.5"], guides: ["7.3.2"], sheetimport: ["7.3.2", "7.3.5"] } };
+    const RULES_BEFORE = ["rules-7-3-4", "rules-7-3-2"];
+    const NEEDS = { rules: ["rules-7-3-5"], scripts: { shows: ["7.3.4"], backup: ["7.3.5"], guides: ["7.3.2"], sheetimport: ["7.3.5"] } };
     const cfg = k => String((window.APP_CONFIG && window.APP_CONFIG[k]) || "").trim();
     const app = k => String((settings.app && settings.app[k]) || "").trim();
     const SCRIPTS = [
@@ -35,24 +35,24 @@ const Release = (() => {
         return asked.rules = knows(NEEDS.rules[0]).then(async v => {
             let was = v === "ok" ? NEEDS.rules[0] : "";
             if (v === "old") for (const name of RULES_BEFORE) if (await knows(name) === "ok") { was = name; break; }
-            const before = v === "old" ? (was ? "ok" : "old") : v;           // the version before knows the time too, only not on bookings
-            if (g === gen) { state.rules = v; found.rules = v === "away" ? "" : was || "?"; if (v === "away") asked.rules = null; remember(v, before === "ok"); }
+            const before = v === "old" ? (was ? "ok" : "old") : v;           // earlier versions know the time too, the oldest only not on bookings
+            if (g === gen) { state.rules = v; found.rules = v === "away" ? "" : was || "?"; if (v === "away") asked.rules = null; remember(v, before === "ok", BOOKS.includes(was)); }
             return v;
         });
     }
     // Once this device has seen the new rules it remembers since when (no more asking for saves): the database's own time then goes on
     // records people keep a copy of (bundles.js watchKept), and a week later, when no older app can be about, copies are used.
-    const STAMPED = ["rules-7-3-2", ...NEEDS.rules];      // every version of the rules that knows that time
+    const BOOKS = ["rules-7-3-4", ...NEEDS.rules], STAMPED = ["rules-7-3-2", ...BOOKS];      // every version of the rules that knows that time (BOOKS: on bookings too)
     const SEEN = "sb_rules_seen", WEEK = 7 * 24 * 3600 * 1000;
     function seenSince() { try { const v = JSON.parse(localStorage.getItem(SEEN) || "null"); return v && STAMPED.includes(v.r) ? +v.at || 0 : 0; } catch (e) { return 0; } }
-    const booksSeen = () => { try { const v = JSON.parse(localStorage.getItem(SEEN) || "null"); return !!v && NEEDS.rules.includes(v.r); } catch (e) { return false; } };
-    function remember(v, stamped) {
+    const booksSeen = () => { try { const v = JSON.parse(localStorage.getItem(SEEN) || "null"); return !!v && BOOKS.includes(v.r); } catch (e) { return false; } };
+    function remember(v, stamped, books) {
         if (v === "away") return;
         try {
-            if (v === "ok" && !(seenSince() && booksSeen())) localStorage.setItem(SEEN, JSON.stringify({ r: NEEDS.rules[0], at: seenSince() || Date.now() }));
+            if (books && !(seenSince() && booksSeen())) localStorage.setItem(SEEN, JSON.stringify({ r: v === "ok" ? NEEDS.rules[0] : "rules-7-3-4", at: seenSince() || Date.now() }));
             if (v === "old" && !stamped) localStorage.removeItem(SEEN);
         } catch (e) { /* storage blocked: asked again next time */ }
-        Bundles.setStamp(stamped, v === "ok");
+        Bundles.setStamp(stamped, books);
     }
     // Before a save to one of those records: is the stamp allowed? 1 read, once per device.
     async function stampReady(ops) {
@@ -78,7 +78,7 @@ const Release = (() => {
         return asked[s.key] = (async () => {
             const ctl = typeof AbortController === "function" ? new AbortController() : null, timer = ctl ? setTimeout(() => ctl.abort(), 15000) : null;
             let v = "away";
-            try { const out = await (await fetch(url, { signal: ctl ? ctl.signal : undefined })).json(); if (out && out.ok) { v = NEEDS.scripts[s.key].includes(out.release) ? "ok" : "old"; if (g === gen) found[s.key] = String(out.release || "?").slice(0, 20); } }
+            try { const out = await (await fetch(url, { signal: ctl ? ctl.signal : undefined })).json(); if (out && out.ok && "full" in out) { state.full = out.full || "never"; state.fullFailed = !!out.fullFailed; } if (out && out.ok) { v = NEEDS.scripts[s.key].includes(out.release) ? "ok" : "old"; if (g === gen) found[s.key] = String(out.release || "?").slice(0, 20); } }
             catch (e) { /* no answer: that is not a wrong version */ }
             finally { clearTimeout(timer); }
             if (g === gen) { state[s.key] = v; if (v === "away") asked[s.key] = null; else if (s.stops) checked(v === "ok"); }
@@ -125,10 +125,16 @@ const Release = (() => {
     const ver = v => v === "?" ? "an older version" : String(v).replace(/^rules-/, "").replace(/-/g, ".");
     const versions = (need, got) => `<span class="u-sub">needs ${esc(need.map(ver).join(" or "))}${got ? ` · found ${esc(ver(got))}` : ""}</span>`;
     const line = (name, v, more, vers) => { const [c, i, t] = LINE[v] || ["muted", "…", "checking"]; return `<li class="rc-${c}"><span class="rc-i">${i}</span> <b>${esc(name)}</b> ${t}${v === "none" ? "" : vers}${more && v === "old" ? `<span class="u-sub">${more}</span>` : ""}</li>`; };
+    // v7.3.5: the nightly backup of everything (backup script). Two nights without one is a warning.
+    function fullLine() {
+        if (!state.full) return "";
+        const at = Date.parse(state.full), old = !(Date.now() - at < 50 * 3600000), failed = !!state.fullFailed, bad = old || failed;
+        return `<li class="rc-${bad ? "bad" : "ok"}"><span class="rc-i">${bad ? "✗" : "✓"}</span> <b>Backup of everything</b> ${failed ? "the last try was not complete." : ""} ${at ? `last made ${esc(fmtDateTime(state.full))}` : "has not been set up"}${bad ? `<span class="u-sub">${failed && at ? "That good copy was kept. " : ""}Open the backup Sheet › Showbase admin › “Backup of everything: ${at ? "how is it?" : "set up"}”.</span>` : ""}</li>`;
+    }
     function linesHtml() {
         return `<ul class="rc-list"><li class="rc-ok"><span class="rc-i">✓</span> <b>App</b> version ${esc(typeof APP_VERSION === "string" ? APP_VERSION : "?")}</li>
             ${line("Database rules", state.rules, "Booking, Publish and Hide wait until the new rules are published in Firebase.", versions(NEEDS.rules, found.rules))}
-            ${SCRIPTS.map(s => line(s.name, state[s.key], s.stops ? "Booking, Publish and Hide wait until the new script is deployed." : "Paste the new script and deploy it as a new version. The app keeps working meanwhile.", versions(NEEDS.scripts[s.key], found[s.key]))).join("")}</ul>`;
+            ${SCRIPTS.map(s => line(s.name, state[s.key], s.stops ? "Booking, Publish and Hide wait until the new script is deployed." : "Paste the new script and deploy it as a new version. The app keeps working meanwhile.", versions(NEEDS.scripts[s.key], found[s.key]))).join("")}${fullLine()}</ul>`;
     }
     const monthsAheadFrom = () => { const out = [], last = addMonths(thisMonth(), monthsAhead() - 1); for (let m = thisMonth() > PUBLISH_FROM ? thisMonth() : PUBLISH_FROM; m <= last; m = addMonths(m, 1)) out.push(m); return out; };
     function reportHtml() {
@@ -181,11 +187,12 @@ const Release = (() => {
     async function prepare() {
         if (busy || !isAdmin()) return;
         if (await askRules(true) === "old") return toast("Publish the new database rules first (Release check shows a red line).", "err");
-        if (paused()) return toast("Booking is paused, and this button writes to the bookings. Untick Pause booking first.", "err");
+        // v7.3.5: while booking is paused only the Primary Admin may, so a restored roster can be looked at before anybody books
+        if (paused() && !isPrimary()) return toast("Booking is paused, and this button writes to the bookings. The Primary Admin can press it now; anybody else after Pause booking is unticked.", "err");
         busy = "Counting…"; report = null; repaint();
         try {
             const months = [];
-            for (const m of monthsAheadFrom()) { busy = `${monthTitle(m)}…`; repaint(); months.push(await Hidden.prepare(m, t => { busy = `${monthTitle(m)}: ${t}`; repaint(); })); }
+            for (const m of monthsAheadFrom()) { busy = `${monthTitle(m)}…`; repaint(); months.push(await Hidden.prepare(m, t => { busy = `${monthTitle(m)}: ${t}`; repaint(); }, paused())); }
             busy = "Open loans…"; repaint();
             const loansDone = await fillLoanUnits();
             report = { months, loans: loansDone };

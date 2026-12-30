@@ -854,6 +854,9 @@ function openJobEditor(j, preset) {
                 }
                 const data = { title, start, end, venue, venues, breakH: +$r("#je-break").value || 0, notes: $r("#je-notes").value.trim(), gearPlan: readPlan(root).filter(r => r.name).slice(0, PLAN_ROWS).map(planLine), sheetNote: $r("#je-sheetnote").value.trim(), ctOk: !!$r("#je-ctok").checked, showSt: $r("#je-showst").value === "C" ? "C" : "S", manpower: manpower.filter(x => x.role).map(x => ({ role: x.role, qty: x.qty })),
                     updatedBy: myEmail(), updatedAt: nowIso() };
+                { const bad = isNew && jobDateProblem([date]); if (bad) return err(bad); }
+                // (an existing show: only when its times were changed)
+                if ((isNew || start !== j.start || end !== j.end) && !(await jobDatesOk(isNew ? [date] : [], start, end, "save it"))) return;
                 if (isNew && await alreadySaved("jobs")) { closeDynModal(); return toast(`${title} created`); }
                 const ops = [];
                 let editOp = null;
@@ -902,6 +905,28 @@ function openJobEditor(j, preset) {
             });
         }
     });
+}
+
+// v7.3.5: a date or time that is probably a slip is asked about before it is saved; one the Shows Sheet can't hold is refused.
+const JOB_YEARS = [2020, 2035];
+const realDay = d => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d || ""), x = m && new Date(Date.UTC(+m[1], m[2] - 1, +m[3])); return !!x && x.getUTCMonth() === m[2] - 1 && x.getUTCDate() === +m[3]; };
+function jobDateProblem(dates) {
+    const bad = dates.find(d => !realDay(d) || +d.slice(0, 4) < JOB_YEARS[0] || +d.slice(0, 4) > JOB_YEARS[1]);
+    return bad ? `${bad} can't be right. Shows can be from ${JOB_YEARS[0]} to ${JOB_YEARS[1]}.` : "";
+}
+const jobMinutes = (start, end) => { const min = t => t === "23:59" ? 1440 : +t.slice(0, 2) * 60 + +t.slice(3), n = min(end) - min(start); return n > 0 ? n : n + 1440; };
+function jobDoubts(dates, start, end) {
+    const out = [], old = dates.filter(d => d < today()), far = dates.filter(d => d.slice(0, 7) > addMonths(thisMonth(), 18)), n = start && end ? jobMinutes(start, end) : 0;
+    if (old.length) out.push(`${old.map(fmtDate).join(", ")} ${old.length === 1 ? "is" : "are"} in the past.`);
+    if (far.length) out.push(`${far.map(fmtDate).join(", ")} ${far.length === 1 ? "is" : "are"} more than a year and a half away.`);
+    if (n > 720) out.push(start === end ? `It starts and ends at ${fmtTime(start)}, so it would last 24 hours.` : `From ${fmtTime(start)} to ${fmtTime(end)} is ${+(n / 60).toFixed(1)} hours${min0(end) <= min0(start) ? ", ending the next day" : ""}.`);
+    return out;
+}
+const min0 = t => +t.slice(0, 2) * 60 + +t.slice(3);
+// true = go on
+async function jobDatesOk(dates, start, end, word) {
+    const doubts = jobDoubts(dates, start, end);
+    return !doubts.length || !!(await uiConfirm({ title: "Is this right?", confirmText: `Yes, ${word}`, cancelText: "Go back", message: `${doubts.join("\n")}\nNothing is saved yet.` }));
 }
 
 // The most recent show / call with this name that the app has loaded (to copy its usual details).
@@ -977,6 +1002,8 @@ function openRepeatJob(j) {
                 e.preventDefault();
                 const ds = dates();
                 if (!ds.length) return err("Add at least one date.");
+                { const bad = jobDateProblem(ds); if (bad) return err(bad); }
+                if (!(await jobDatesOk(ds, "", "", "repeat it"))) return;
                 // Skip dates that already have a ${what} with the same name (also in months not open on screen).
                 let existing = [];
                 try { existing = await store.getAll("jobs", { where: [["date", "in", ds]] }); } catch (er) { return err(friendlyError(er)); }

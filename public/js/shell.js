@@ -268,7 +268,7 @@ function teardown() {
     auditsLive = []; resetRoundHistory();   // R3 (rack.js): the finished rounds loaded for History are this person's
     Roster.reset();   // H4: the Shows Sheet queue in memory is this person's; their copy on the device waits for their next sign-in
     Release.reset();
-    unfinishedSaves.clear();   // B6 (v5.26 H4): the rest of a stopped save is this person's; it never carries over to the next sign-in
+    unfinishedSaves.clear(); unsureSaves.clear();   // B6 (v5.26 H4): the rest of a stopped save is this person's; it never carries over to the next sign-in
     Object.keys(viewScroll).forEach(k => delete viewScroll[k]);
     appRunning = false; permKey = ""; invLoaded = false; editMode = false; brandDraft = null;
     openDrawers.clear();
@@ -643,7 +643,7 @@ function startData() {
         });
     if (tabOn("check")) {
         // Rounds: only open ones stay live (R3). Finished ones (history) load when the History tab opens (rack.js › loadRoundHistory).
-        sub("audits", { where: [["status", "==", "open"]] }, rows => { auditsLive = rows; keepJustFinished(rows); mergeAudits(); syncTicks(); dataChanged(); }, "check rounds");
+        sub("audits", { where: [["status", "==", "open"]] }, rows => { auditsLive = rows; keepJustFinished(rows); mergeAudits(); syncTicks(); followClosing(); dataChanged(); }, "check rounds");
         // Reporters keep their own reports of the last 90 days live (R4): pending ones mark the asset, the newest show under "My reports".
         lazy("discrepancies", () => can("check", "review")
             ? kept("discrepancies", "discrepancies", { where: [["status", "==", "pending"]] }, d => d.status === "pending", rows => { discrepancies = rows; dataChanged("discrepancies"); }, "discrepancy reports")
@@ -1282,6 +1282,7 @@ function renderBackupBadge(s) {
     if (!s.enabled) return set("Backup: off", "off", "Set sheetsWebAppUrl in js/config.js to turn on the Google Sheets backup");
     if (s.error) return set(`Backup: retrying (${s.pending})`, "err", `Last error: ${s.error}. Your changes are queued on this device and will be retried.`);
     if (s.pending || s.busy) return set(`Backup: sending ${s.pending}`, "warn", "Sending changes to Google Sheets");
+    if (s.left) return set(`Backup: ${s.left} left out`, "warn", `This device had too many changes waiting for the backup Sheet, so ${s.left === 1 ? "1 is" : `${s.left} are`} not in it. Nothing is lost in the app. Ask an Admin to press Full backup, which brings every asset; the nightly backup of everything has the rest.`);
     if (s.parked) return set(`Backup: ${s.parked} set aside`, "warn", `The backup Sheet refused ${s.parked === 1 ? "1 change" : `${s.parked} changes`} ${Backup.MAX_TRIES} times, so ${s.parked === 1 ? "it was" : "they were"} set aside to let the rest through. Nothing is lost in the app: ${s.parked === 1 ? "it is" : "they are"} tried again each time you open it. If this stays, tell an Admin.`);
     set("Backup: OK", "ok", s.lastOk ? `Last backup ${sgtClock(s.lastOk)}` : "Google Sheets backup is on");
 }

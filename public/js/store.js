@@ -55,14 +55,18 @@ function checkBuilt(built) {
 // then tried again from the newer record, at most twice; a real refusal is refused again and reported as before.
 async function commitReadTx(db, ns, ops) {
     for (let left = 2; ; left--) {
-        const step = { built: [] };
+        const step = { built: [], probes: null };
         try { await readTx(db, ns, ops, step); if (ReadStats.rule) ReadStats.rule(); return { built: step.built }; }   // R9: the rules' look-up for the save itself
-        catch (err) { if (!left || !step.sent || !err || err.code !== "permission-denied") throw err; }
+        catch (err) {
+            if (Bundles.lost(err) && await Bundles.orThrow(err, step.probes, Bundles.serverGet(db), 0, 1, step.last)) return { built: step.last };      // v7.3.5: saved, only the answer got lost
+            if (!left || !step.sent || !err || err.code !== "permission-denied") throw err;
+        }
     }
 }
 async function readTx(db, ns, ops, step) {
     await db.runTransaction(async t => {
-        const built = step.built = []; step.sent = false;
+        if (step.probes && await Bundles.ranBefore(t, db, step.probes)) { step.built = step.last; return; }       // the first run was saved, only its answer got lost
+        const built = step.built = []; step.sent = false; step.probes = null;
         const seen = new Map();
         const get = async (col, id) => {
             const key = col + "/" + id;
@@ -89,6 +93,7 @@ async function readTx(db, ns, ops, step) {
             else if (o.op === "update") t.update(ref, data);
             else if (o.op === "delete") t.delete(ref);
         });
+        step.probes = Bundles.probesOf([...ops, ...built]); step.last = built;
         step.sent = built.length > 0;      // everything was read; a refusal now is about the save
     });
 }
@@ -205,13 +210,14 @@ function createFirebaseStore() {
         // How many docs match (1 read per 1,000 counted). Null where this SDK build can't count.
         async count(col, q) {
             const ref = query(col, q);
-            if (typeof ref.count !== "function") return null;
             if (ReadStats.rule) ReadStats.rule();
-            return (await ref.count().get()).data().count;
+            if (typeof ref.count === "function") return (await ref.count().get()).data().count;
+            return countByRest(col, q);
         },
         async getDoc(col, id) { const s = await db.collection(col).doc(id).get(); ReadStats.add(col, 1); if (ReadStats.rule) ReadStats.rule(); return s.exists ? { id: s.id, ...Bundles.mend(col, id, s.data()) } : null; },
         timeOf: ms => firebase.firestore.Timestamp.fromMillis(ms),
-        newId: col => db.collection(col).doc().id,
+        newId: col => Bundles.fresh(db.collection(col).doc().id),
+        arrived: probes => Bundles.arrived(probes, Bundles.serverGet(db)),      // v7.3.5: did an earlier save reach the database?
         // ops: [{ op: "set" | "merge" | "update" | "delete", col, id, data }]
         // Atomic up to 450 ops (Firestore caps a batch at 500); bigger jobs (imports) are chunked.
         // Saves that touch inventory also update the asset's bundle and invMeta/changes, in one transaction.
@@ -239,7 +245,7 @@ function createFirebaseStore() {
                     else if (o.op === "update") batch.update(ref, data);
                     else if (o.op === "delete") batch.delete(ref);
                 });
-                await batch.commit();
+                try { await batch.commit(); } catch (err) { await Bundles.orThrow(err, Bundles.probesOf(ops.slice(i, i + 450)), Bundles.serverGet(db), 0, Math.ceil(ops.length / 450)); }
                 if (ReadStats.rule) ReadStats.rule();
             }
             return { built: [] };
@@ -253,6 +259,31 @@ function createFirebaseStore() {
 
     const commitWithBundles = (ops, onProgress) => Bundles.commitTx(db, firebase.firestore, ops, onProgress);
     return store;
+}
+
+// ---------------------------------------------------------------------
+// v7.3.5 (round 4, 12): the Firebase version the app loads has no count of its own, so the check "is the list on this device complete?" never ran. The same
+// question is asked at the database's own address, as the signed-in person, under the same rules. null = no answer (the caller then trusts nothing).
+const REST_OP = { "==": "EQUAL", "!=": "NOT_EQUAL", "<": "LESS_THAN", "<=": "LESS_THAN_OR_EQUAL", ">": "GREATER_THAN", ">=": "GREATER_THAN_OR_EQUAL", "in": "IN", "array-contains": "ARRAY_CONTAINS", "array-contains-any": "ARRAY_CONTAINS_ANY" };
+const restVal = v => typeof v === "string" ? { stringValue: v } : typeof v === "boolean" ? { booleanValue: v } : typeof v === "number" ? (Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v })
+    : Array.isArray(v) ? { arrayValue: { values: v.map(restVal) } } : v && v.toDate ? { timestampValue: v.toDate().toISOString() } : { nullValue: null };
+function countQuery(col, q) {
+    const f = ((q && q.where) || []).map(([k, op, v]) => ({ fieldFilter: { field: { fieldPath: k }, op: REST_OP[op], value: restVal(v) } }));
+    return { structuredAggregationQuery: { structuredQuery: { from: [{ collectionId: col }], ...(f.length ? { where: f.length === 1 ? f[0] : { compositeFilter: { op: "AND", filters: f } } } : {}) }, aggregations: [{ alias: "n", count: {} }] } };
+}
+async function countByRest(col, q) {
+    if (((q && q.where) || []).some(([, op]) => !REST_OP[op]) || (q && q.limit)) return null;
+    const ctl = typeof AbortController === "function" ? new AbortController() : null, timer = ctl ? setTimeout(() => ctl.abort(), 10000) : null;
+    try {
+        const cfg = window.APP_CONFIG, user = firebase.auth().currentUser;
+        if (!user) return null;
+        const res = await fetch(`${cfg.firestoreRest || "https://firestore.googleapis.com"}/v1/projects/${encodeURIComponent(cfg.firebase.projectId)}/databases/(default)/documents:runAggregationQuery`,
+            { method: "POST", headers: { Authorization: "Bearer " + await user.getIdToken() }, body: JSON.stringify(countQuery(col, q)), signal: ctl ? ctl.signal : undefined });
+        if (!res.ok) return null;
+        const out = await res.json(), n = (Array.isArray(out) ? out : [out]).map(x => x && x.result && x.result.aggregateFields && x.result.aggregateFields.n).find(Boolean);
+        return n && n.integerValue !== undefined ? +n.integerValue : null;
+    } catch (err) { return null; }
+    finally { clearTimeout(timer); }
 }
 
 // ---------------------------------------------------------------------
@@ -599,8 +630,15 @@ function createDemoStore() {
         getAll: async (col, q) => run(col, q),
         count: async (col, q) => run(col, q).length,
         async getDoc(col, id) { const d = (data[col] || {})[id]; return d ? { id, ...clone(d) } : null; },
-        newId: col => `${col.slice(0, 3)}-${Date.now().toString(36)}-${(++seq).toString(36)}`,
+        newId: col => Bundles.fresh(`${col.slice(0, 3)}-${Date.now().toString(36)}-${(++seq).toString(36)}`),
+        arrived: probes => Bundles.arrived(probes, async (col, id) => { if (store._offline) throw Object.assign(new Error("offline (demo)"), { code: "unavailable" }); return store.getDoc(col, id); }, 0),
+        // store._loseReply(ops) (walk-through and checks only) => true: the save is done, but its answer gets lost
         async commit(ops, opts) {
+            const res = await store._commit(ops, opts);
+            if (store._loseReply && store._loseReply(ops)) await Bundles.orThrow(Object.assign(new Error("Connection lost (demo)."), { code: "unavailable" }), Bundles.probesOf([...ops, ...((res && res.built) || [])]), async () => { throw Object.assign(new Error("offline (demo)"), { code: "unavailable" }); }, 0, 1);
+            return res;
+        },
+        async _commit(ops, opts) {
             checkStoreOps(ops);
             ops = People.stamp(ops);
             const onProgress = opts && opts.onProgress, total = ops.filter(o => o.col === "inventory").length;

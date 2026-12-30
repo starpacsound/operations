@@ -187,6 +187,8 @@ const mic = more => ({ kind: "detailed", category: "Mics", brand: "Shure", model
     check("Asset History: off for Members and for people limited to some categories", sees(co({ role: "Member" })) === false && sees(co({ viewCats: ["Mics"] })) === false);
 
     // ------------------------------------------------ a day's room for imports
+    const team = { d: null, refuse: true };
+    store.commitPlain = async ([o]) => { if (team.refuse) throw Object.assign(new Error("no"), { code: "permission-denied" }); o.build([team.d]).forEach(w => { team.d = clone(w.data); }); return { built: [] }; };
     check("Codex 27: an import may use 12,000 saves a day", run("importRoom()") === 12000);
     run("importUsed(9000)");
     check("...what was used today is remembered on the device", run("importRoom()") === 3000);
@@ -195,6 +197,14 @@ const mic = more => ({ kind: "detailed", category: "Mics", brand: "Shure", model
     check("...a small one just goes ahead", await run("importShare(200)") === 200 && dialogs.length === 1);
     run("importUsed(2950)"); toasts = [];
     check("...and with no room left it says when to go on", await run("importShare(500)") === 0 && /used up/.test(toasts[0]));
+    // v7.3.5: one allowance for the whole team (with the rules that know the record)
+    run("localStorage.removeItem(IMPORT_DAY_KEY)"); team.refuse = false; answers = [true]; dialogs = [];
+    await run("importTake(9000)");
+    check("Codex 7: what one device took is gone for the next one", team.d.n === 9000 && await run("importShare(8000)") === 3000);
+    const no = await run("importTake(3500).then(() => '', e => e.message)");
+    check("...two at the same moment can't take more than there is", /Someone else is importing/.test(no) && team.d.n === 9000);
+    run("importGiveBack(4000)"); await tick(); check("...what a stopped import didn't save is given back", team.d.n === 5000);
+    team.d.until = "2020-01-01T00:00:00.000Z"; check("...and a new day starts from nothing", await run("importShare(11000)") === 11000);
 
     // ------------------------------------------------ the stock list when the signal drops (bundles.js)
     const bx = { console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout, Promise, Map, Set, JSON, Date, TextEncoder };

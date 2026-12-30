@@ -10,15 +10,15 @@ const mkSheet = (name, rows, maxRows) => {
   Object.assign(sh, {
     getLastRow: () => { let l = 0; sh.rows.forEach((r, i) => { if (r.some(c => String(c) !== "")) l = i + 1; }); return l; },
     getLastColumn: () => sh.rows.reduce((m, r) => Math.max(m, r.reduce((k, c, i) => (String(c) !== "" ? i + 1 : k), 0)), 0),
-    getMaxRows: () => sh.max,
+    getMaxRows: () => sh.max, getMaxColumns: () => 26, insertColumnsAfter: () => {},
     getRange: (r, c, nr, nc) => ({
       getDisplayValues: () => Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => String((sh.rows[r - 1 + i] || [])[c - 1 + j] ?? ""))),
       setNumberFormat() { return this; },
-      setValues(v) { v.forEach((row, i) => { while (sh.rows.length < r + i) sh.rows.push([]); sh.rows[r - 1 + i] = row.slice(); }); sh.max = Math.max(sh.max, sh.rows.length); return this; }
+      setValues(v) { v.forEach((row, i) => { while (sh.rows.length < r + i) sh.rows.push([]); const R = sh.rows[r - 1 + i]; while (R.length < c - 1) R.push(""); row.forEach((x, j) => { R[c - 1 + j] = x; }); }); sh.max = Math.max(sh.max, sh.rows.length); if (sh.after) sh.after(r, c, v); return this; }
     }),
     setFrozenRows: n => { sh.frozen = n; },
     insertRowsAfter: (a, n) => { for (let i = 0; i < n; i++) sh.rows.splice(a, 0, []); sh.max += n; },
-    deleteRows: (at, n) => { sh.rows.splice(at - 1, n); sh.max -= n; }
+    deleteRows: (at, n) => { if (sh.beforeDelete) sh.beforeDelete(); sh.rows.splice(at - 1, n); sh.max -= n; }
   });
   return sh;
 };
@@ -63,7 +63,7 @@ const ctx = {
   CacheService: { getScriptCache: () => ({ get: k => cache[k] || null, put: (k, v) => { cache[k] = v; } }) },
   PropertiesService: { getScriptProperties: () => ({ getProperty: k => (k in props ? props[k] : null), setProperty: (k, v) => { props[k] = String(v); }, deleteProperty: k => { delete props[k]; } }) },
   LockService: { getScriptLock: () => ({ tryLock: () => ctx.lockFree, releaseLock: () => {} }) }, lockFree: true,
-  SpreadsheetApp: { flush: () => { if (stopAtFlush) { stopAtFlush = false; throw new Error("stopped"); } }, openById: id => { if (id === "A".repeat(30)) return ss; throw new Error("no access"); } },
+  SpreadsheetApp: { flush: () => { if (stopAtFlush === true) stopAtFlush = 1; if (stopAtFlush && --stopAtFlush === 0) { stopAtFlush = false; throw new Error("stopped"); } }, openById: id => { if (id === "A".repeat(30)) return ss; throw new Error("no access"); } },
   ContentService: { createTextOutput: s => ({ s, setMimeType() { return this; } }), MimeType: { JSON: "json" } },
   Utilities: { base64EncodeWebSafe: b => Buffer.from(b).toString("base64url"), computeDigest: (a, s) => crypto.createHash("md5").update(s).digest(), DigestAlgorithm: { MD5: 1 }, Charset: { UTF_8: 1 }, formatDate: () => "2026-12-01 18:00" }
 };
@@ -94,7 +94,7 @@ check("a Sheet without an Assets tab is refused", (() => { const s = sheets.Asse
 // done: move rows 2 and 4 (added) ; row 5 had a problem so stays
 const mv = call("tAdmin", { action: "done", sheet: SH, rows: [{ n: 2, sig: rd.rows[0].sig, result: "Added" }, { n: 4, sig: rd.rows[1].sig, result: "Already there" }] });
 check("done moves the finished rows and keeps the rest", mv.ok && mv.moved === 2 && mv.kept === 0 && sheets.Assets.rows.filter(r => r[0] === "Detailed").length === 1 && sheets.Assets.rows.find(r => r[3] === "e935"));
-check("the Imported tab is created with the headings, the date and the result", sheets.Imported && sheets.Imported.rows[0].slice(-2).join() === "Imported on,Result" && sheets.Imported.rows.length === 3 && sheets.Imported.rows[1][3] === "SM58" && sheets.Imported.rows[2][7] === "Already there" && sheets.Imported.rows[1][6] === "2026-12-01 18:00");
+check("the Imported tab is created with the headings, the date and the result", sheets.Imported && sheets.Imported.rows[0].slice(-3).join() === "Imported on,Result,Showbase receipt" && sheets.Imported.rows.length === 3 && sheets.Imported.rows[1][3] === "SM58" && sheets.Imported.rows[2][7] === "Already there" && sheets.Imported.rows[1][6] === "2026-12-01 18:00");
 check("the check now sees one waiting and two imported", (r => r.waiting === 1 && r.imported === 2)(call("tAdmin", { action: "check", sheet: SH })));
 // changed row is not moved
 resetSheet();
@@ -111,13 +111,47 @@ resetSheet();
   check("v7.3.2: a row that moved in a sort is found at its new place, and no other row is touched", m.moved === 1 && m.kept === 0 && !sheets.Assets.rows.some(r => r[4] === "S1") && sheets.Assets.rows.some(r => r[4] === "S3") && sheets.Imported.rows[1][4] === "S1");
   resetSheet(); const r2 = call("tAdmin", { action: "read", sheet: SH });
   check("v7.3.2: the same row number twice moves nothing", /sent twice/.test(call("tAdmin", { action: "done", sheet: SH, rows: [{ n: 2, sig: r2.rows[0].sig }, { n: 2, sig: r2.rows[1].sig }] }).error) && !sheets.Imported && sheets.Assets.rows.filter(r => r[0] === "Detailed").length === 3);
-  stopAtFlush = true;
+  stopAtFlush = 2;
   const ask = { action: "done", sheet: SH, rows: r2.rows.map(r => ({ n: r.n, sig: r.sig, result: "Added" })) };
   const s1 = call("tAdmin", ask), copied = sheets.Imported.rows.length, s2 = call("tAdmin", ask);
   check("v7.3.2: stopped between copying and removing, the next try only removes (nothing is in Imported twice)", s1.ok === false && copied === 4 && s2.moved === 3 && sheets.Imported.rows.length === 4 && !sheets.Assets.rows.some(r => r[0] === "Detailed") && !Object.keys(props).length);
   for (const k of Object.keys(cache)) cache[k] = "40";
   check("v7.3.2: far too many requests in ten minutes are refused", /Too many/.test(call("tAdmin", { action: "check", sheet: SH }).error)); for (const k of Object.keys(cache)) delete cache[k];
-  check("v7.3.2: the script says which release it is", JSON.parse(ctx.doGet().s).release === "7.3.2");
+  check("v7.3.2: the script says which release it is", JSON.parse(ctx.doGet().s).release === "7.3.5");
+}
+// v7.3.5: receipts written in the rows: whoever sorts the Sheet, only the imported rows go
+{
+  const cell = r => sheets.Assets.rows.filter(x => x[0] === "Detailed").map(x => x[4]).sort().join(), swap = (a, b) => { const A = sheets.Assets.rows; [A[a], A[b]] = [A[b], A[a]]; };
+  const ask = (rd, list) => call("tAdmin", { action: "done", sheet: SH, rows: list.map(i => ({ n: rd.rows[i].n, sig: rd.rows[i].sig, result: "Added" })) }), read = () => call("tAdmin", { action: "read", sheet: SH });
+  resetSheet(); let r = read(), m;
+  { let once = 0; sheets.Assets.beforeDelete = () => { if (!once++) swap(1, 4); }; }                    // sorted at the very second of removing
+  m = ask(r, [0]); check("14: sorted while removing: the imported row goes, the row that stood in its place is still there", m.ok && m.moved === 1 && cell() === "S2,S3" && sheets.Imported.rows.length === 2 && sheets.Imported.rows[1][4] === "S1");
+  resetSheet(); r = read(); { let once = 0; sheets.Assets.after = (row, c) => { if (c > 6 && !once++) swap(1, 4); }; }      // sorted just after the receipts: they move along
+  m = ask(r, [0]); check("14: sorted after the receipts were written: they moved along", m.moved === 1 && cell() === "S2,S3" && sheets.Imported.rows[1][4] === "S1");
+  resetSheet(); r = read(); { const A = sheets.Assets, was = A.after; let once = 0; const gr = A.getRange; A.getRange = (a, c, n, w) => { const x = gr(a, c, n, w), sv = x.setValues; x.setValues = function (v) { if (c > 6 && !once++) swap(1, 4); return sv.call(this, v); }; return x; }; void was; }
+  m = ask(r, [0]); check("14: sorted between reading and writing the receipts: nothing wrong is copied or removed, the row stays", m.moved === 0 && m.kept === 1 && cell() === "S1,S2,S3" && !(sheets.Imported && sheets.Imported.rows.length > 1) && !sheets.Assets.rows.slice(1).some(x => x[6]));
+  // stopped after copying, someone tidies the Imported tab and sorts Assets, then the Sheet is checked again
+  resetSheet(); r = read(); stopAtFlush = 2; m = ask(r, [0, 1]);
+  const had = sheets.Imported.rows.length; swap(1, 5); sheets.Imported.rows.splice(1, 0, ["", "", "", "", "", ""]);
+  r = read(); check("14: stopped after copying: the next check clears the copied rows by their receipt and doesn't offer them again", m.ok === false && had === 3 && r.rows.length === 1 && r.rows[0].c[4] === "S3" && r.rows[0].c.length === 6 && r.headers.length === 6 && cell() === "S3");
+  // only the old columns are sorted (a filter that doesn't know the new column): the receipts stay behind, in other rows
+  const part = (a, b) => { const A = sheets.Assets.rows, x = A[a].slice(0, 6), y = A[b].slice(0, 6); A[a].splice(0, 6, ...y); A[b].splice(0, 6, ...x); };
+  resetSheet(); r = read(); stopAtFlush = 2; m = ask(r, [0]); part(1, 4); r = read();
+  check("14: sorted without the receipt column after a stop: the row that was never imported stays", cell() === "S1,S2,S3" && r.rows.length === 3);
+  m = ask(r, [1, 2]); check("14: ...and can be imported", m.moved === 2 && sheets.Imported.rows.length === 4);
+  resetSheet(); r = read(); { let once = 0; sheets.Imported = undefined; delete sheets.Imported; const ins = ss.insertSheet; ss.insertSheet = n => { const x = ins(n); x.after = (row) => { if (row > 1 && !once++) part(1, 4); }; return x; }; }
+  m = ask(r, [0]); check("14: ...the same between copying and removing: nothing that wasn't imported goes", cell() === "S1,S2,S3" && sheets.Imported.rows.length === 2);
+  // the Assets tab is wider or narrower than when the Imported tab was made, or a heading there was renamed: still moved once, and once only
+  for (const [what, prep] of [["wider", () => { sheets.Assets.rows[0].push("Colour"); sheets.Assets.rows[1].push("red"); sheets.Imported = mkSheet("Imported", [["Type", "Category", "Brand", "Model", "Serial No.", "Row check", "Imported on", "Result"]]); }],
+      ["narrower", () => { sheets.Imported = mkSheet("Imported", [["Type", "Category", "Brand", "Model", "Serial No.", "Row check", "Colour", "Imported on", "Result", "Showbase receipt"]]); }],
+      ["renamed", () => { sheets.Imported = mkSheet("Imported", [["Type", "Category", "Brand", "Model", "Serial No.", "Row check", "When", "Result"]]); }]]) {
+    resetSheet(); prep(); r = read(); m = ask(r, [0]);
+    check(`14: Imported tab ${what}: moved once`, m.moved === 1 && cell() === "S2,S3" && sheets.Imported.rows.filter(x => x[4] === "S1").length === 1);
+  }
+  // an Imported tab from before has no receipt column: it gets one beside what is there
+  resetSheet(); sheets.Imported = mkSheet("Imported", [["Type", "Category", "Brand", "Model", "Serial No.", "Row check", "Imported on", "Result"], ["Detailed", "x", "x", "x", "OLD", "OK", "2026-11-01", "Added"]]);
+  r = read(); m = ask(r, [0, 1, 2]); check("14: an older Imported tab goes on, with the receipts in their own column", m.moved === 3 && cell() === "" && sheets.Imported.rows.length === 5 && sheets.Imported.rows[0][8] === "Showbase receipt" && sheets.Imported.rows[2][6] === "2026-12-01 18:00" && new Set(sheets.Imported.rows.slice(2).map(x => x[8])).size === 3);
+  check("14: a second import into the same Sheet works the same way", (() => { const A = sheets.Assets; A.rows.push(["Detailed", "Mics", "A", "B", "S9", "OK"]); const q = read(), d = ask(q, [0]); return q.rows.length === 1 && d.moved === 1 && sheets.Imported.rows.length === 6 && cell() === ""; })());
 }
 // moving every row keeps the sheet usable
 resetSheet();

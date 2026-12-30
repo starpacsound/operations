@@ -7,12 +7,12 @@ const check = (n, ok) => { all++; if (ok) pass++; console.log((ok ? "PASS " : "F
 const clone = x => JSON.parse(JSON.stringify(x));
 
 function world(db, o = {}) {
-    const w = { toasts: [], writes: 0, asked: [] }, els = {};
+    const w = { toasts: [], writes: 0, asked: [], stamps: [], box: o.box || {} }, els = {};
     const denied = () => Object.assign(new Error("no"), { code: "permission-denied" });
-    const ctx = vm.createContext({ console, Promise, Map, Set, JSON, Date, Math, Object, Array, String, Number, Error, RegExp, setTimeout, clearTimeout, window: { APP_CONFIG: o.urls || {} }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    const ctx = vm.createContext({ console, Promise, Map, Set, JSON, Date, Math, Object, Array, String, Number, Error, RegExp, setTimeout, clearTimeout, window: { APP_CONFIG: o.urls || {} }, localStorage: { getItem: k => w.box[k] || null, setItem(k, v) { w.box[k] = String(v); }, removeItem(k) { delete w.box[k]; } },
         store: { mode: "cloud", getAll: async c => Object.entries(db[c] || {}).map(([id, d]) => ({ id, ...clone(d) })),
             getDoc: async (c, id) => { w.asked.push(c + "/" + id); if (c === "release") { if ((o.rules || []).includes(id)) return null; throw denied(); } const d = (db[c] || {})[id]; return d ? { id, ...clone(d) } : null; } },
-        fetch: async url => ({ json: async () => ({ ok: true, release: (o.scripts || {})[url] }) }),
+        fetch: async url => ({ json: async () => ({ ok: true, release: (o.scripts || {})[url], ...((o.more || {})[url] || {}) }) }),
         commitOps: async ops => {
             const set = [];
             for (const op of ops) {
@@ -21,9 +21,9 @@ function world(db, o = {}) {
             }
             set.forEach(x => { if (!x.col) return; w.writes++; db[x.col] = db[x.col] || {}; db[x.col][x.id] = { ...(db[x.col][x.id] || {}), ...clone(x.data) }; });
         },
-        Bundles: { inGroups: (l, f) => Promise.all(l.map(f)), setStamp() {}, stamping: () => true, KEPT_COLS: new Set() }, Hidden: {}, settings: { app: clone((db.settings || {}).app || {}) },
-        $: id => els[id] || null, esc: s => String(s), uniq: a => [...new Set(a)], plural: (n, x) => `${n} ${x}${n === 1 ? "" : "s"}`, toast: (t, k) => w.toasts.push([t, k]), isAdmin: () => true, canBook: () => true,
-        fmtDate: d => d, monthTitle: m => m, addMonths: m => m, thisMonth: () => "2026-12", monthsAhead: () => 6, PUBLISH_FROM: "2027-01", myEmail: () => "a@x", myName: () => "A", nowIso: () => new Date().toISOString(), makeLog: () => ({}), friendlyError: e => e.message, NO_CONNECTION: "No connection", APP_VERSION: "9.9.9" });
+        Bundles: { inGroups: (l, f) => Promise.all(l.map(f)), setStamp: (a, b) => w.stamps.push([a, b]), stamping: () => true, KEPT_COLS: new Set() }, Hidden: { prepare: async (m, tell, paused) => { w.prepared = paused; return { month: m, before: 1, after: 1, filled: 0, twice: [] }; } }, settings: { app: clone((db.settings || {}).app || {}) },
+        $: id => els[id] || null, esc: s => String(s), uniq: a => [...new Set(a)], plural: (n, x) => `${n} ${x}${n === 1 ? "" : "s"}`, toast: (t, k) => w.toasts.push([t, k]), isAdmin: () => true, isPrimary: () => !!o.primary, canBook: () => true,
+        fmtDate: d => d, fmtDateTime: d => d, monthTitle: m => m, addMonths: (m, n) => { const d = new Date(m + "-01T00:00:00Z"); d.setUTCMonth(d.getUTCMonth() + n); return d.toISOString().slice(0, 7); }, thisMonth: () => "2026-12", monthsAhead: () => 6, PUBLISH_FROM: "2027-01", myEmail: () => "a@x", myName: () => "A", nowIso: () => new Date().toISOString(), makeLog: () => ({}), friendlyError: e => e.message, NO_CONNECTION: "No connection", APP_VERSION: "9.9.9" });
     ctx.gearMonthsOn = () => !!ctx.settings.app.gearMonths;
     vm.runInContext(src + "\nthis.R = Release;", ctx);
     return { w, ctx, R: ctx.R, els };
@@ -73,7 +73,22 @@ const lists = () => ({
     check("the right rules are named too", new RegExp(`Database rules[\\s\\S]*?found ${needed.replace("rules-", "").replace(/-/g, "\\.")}`).test(h.R.panelHtml()));
     const k = world({}, { rules: [] }); await k.R.checkAll(false); check("rules from before the versions had names", /found an older version/.test(k.R.panelHtml()));
 
-    {   // the files on GitHub carry no key: the owner's own settings stay in Google. Pasted over by mistake, the Release check line turns red.
+    await (async () => {     // v7.3.5: on top of 7.3.4
+    const urls = { sheetsWebAppUrl: "B", showsWebAppUrl: "S" }, sheet = { settings: { app: { sheetImportUrl: "I" } } }, at = new Date().toISOString();
+    const a = world(clone(sheet), { rules: ["rules-7-3-4", "rules-7-3-2"], urls, scripts: { B: "7.3.4", S: "7.3.4", I: "7.3.2" }, more: { B: { full: at } } });
+    await a.R.checkAll(false); const p = a.R.panelHtml();
+    check("7.3.5 needs its own rules and its own backup and import scripts: the ones of 7.3.4 are named as older", /needs 7\.3\.5 · found 7\.3\.4/.test(p) && (p.match(/is an older version/g) || []).length === 3 && /Sheet import script[\s\S]*?needs 7\.3\.5 · found 7\.3\.2/.test(p));
+    check("...while those are in, bookings keep getting the database's own time", JSON.stringify(a.w.stamps) === "[[true,true]]" && JSON.parse(a.w.box.sb_rules_seen).r === "rules-7-3-4");
+    const seen = JSON.stringify({ r: "rules-7-3-4", at: 5 }), b = world(clone(sheet), { rules: ["rules-7-3-5", "rules-7-3-4"], urls, scripts: { B: "7.3.5", S: "7.3.4", I: "7.3.5" }, box: { sb_rules_seen: seen }, more: { B: { full: at } } });
+    await b.R.checkAll(false); const q = b.R.panelHtml();
+    check("...all put in: everything matches, and the week since the rules came is not counted from the start again", !/older version|✗/.test(q) && b.w.box.sb_rules_seen === seen);
+    const c = world({}, { rules: ["rules-7-3-5"], urls, scripts: { B: "7.3.5", S: "7.3.4" }, more: { B: { full: at, fullFailed: true } } }); await c.R.checkAll(false);
+    check("a copy that was not complete is a red line, and says the good one was kept", /✗<\/span> <b>Backup of everything<\/b> the last try was not complete\. last made/.test(c.R.panelHtml()) && /good copy was kept/.test(c.R.panelHtml()));
+    const paused = primary => world({ settings: { app: { bookingPaused: true } } }, { rules: ["rules-7-3-5"], primary }), d = paused(true), e = paused(false);
+    await d.R.prepare(); await e.R.prepare();
+    check("Prepare months while booking is paused: the Primary Admin may, another Admin may not", d.w.prepared === true && e.w.prepared === undefined && /Primary Admin/.test(e.w.toasts[0][0]));
+})();
+{   // the files on GitHub carry no key: the owner's own settings stay in Google. Pasted over by mistake, the Release check line turns red.
     for (const f of ["apps-script/Code.gs", "apps-script/shows/Code.gs"]) {
         const src = require("fs").readFileSync(require("path").join(__dirname, "..", f), "utf8");
         const ask = code => { const c = { console, ContentService: { createTextOutput: s => ({ s, setMimeType() { return this; } }), MimeType: {} }, PropertiesService: { getScriptProperties: () => ({ getProperty: () => null }) } }; require("vm").createContext(c); require("vm").runInContext(code, c); return JSON.parse(require("vm").runInContext("doGet().s", c)).release; };

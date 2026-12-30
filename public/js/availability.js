@@ -301,7 +301,7 @@ const Hidden = (() => {
     })).then(v => { ready = v; return v; }));
     // One person's month as bookers see it: their own record a + the bookings kept apart d.
     function join(a, d, id) {
-        const own = list(a, "avail"), from = { hasOwn: !!a, hasBk: !!d, bkSoft: list(d, "soft"), bkWithdrawn: list(d, "withdrawn") };
+        const own = list(a, "avail"), from = { hasOwn: !!a, hasBk: !!d, bkSoft: list(d, "soft"), bkAt: (d && d.updatedAt) || "", bkWithdrawn: list(d, "withdrawn") };
         if (!d) return a ? { ...a, own, apart: true, open: booked(a), shows: {}, ...from } : a;
         const inD = new Set([...list(d, "soft"), ...list(d, "conf")]);
         const conf = uniq([...list(a, "conf").filter(x => !inD.has(x)), ...list(d, "conf")]).sort();
@@ -379,11 +379,13 @@ const Hidden = (() => {
     }
     // Settings › Release check › Prepare months: moves what is left, gives every booked show its place, and says who is on two shows a day.
     // Counts the bookings before and after; it changes no booking.
-    async function prepare(m, tell) {
+    async function prepare(m, tell, paused) {
         const where = { where: [["month", "==", m]] }, count = rows => rows.reduce((n, d) => n + list(d, "soft").length + list(d, "conf").length, 0);
         const both = async () => { const [a, d] = [await store.getAll("avail", where), await store.getAll(COL, where)], dm = new Map(d.map(x => [x.id, x])), am = new Map(a.map(x => [x.id, x]));
             return uniq([...am.keys(), ...dm.keys()]).map(id => join(am.get(id) || null, dm.get(id) || null, id)); };
         const rows = await both(), before = count(rows);
+        // While booking is paused only the places may be written (v7.3.5): bookings that still have to be moved wait
+        if (paused && rows.some(r => r.open)) throw new Error(`${monthTitle(m)} has bookings from before version 7.3.1 that must be moved first. That can only be done while booking is not paused.`);
         if (tell) tell("moving");
         await move(m);
         const jobs = (await store.getAll("jobs", where)).filter(j => j.kind === "show").sort((x, y) => String(x.id).localeCompare(String(y.id)));
@@ -884,7 +886,7 @@ async function saveMine(m, next, logs, base) {
         const gone = doc.bkSoft.filter(x => next.soft && !next.soft.includes(x));
         if (gone.length) {
             // read inside the save: the day's place on the show is given back too, and a day a booker added meanwhile stays
-            bkOps.push({ op: "read", reads: [["bookings", doc.id]], build: ([d]) => {
+            bkOps.push({ op: "read", key: ["withdraw", doc.bkAt || "", ...gone], reads: [["bookings", doc.id]], build: ([d]) => {
                 if (!d) return [];
                 const shows = { ...(d.shows || {}) }; gone.forEach(day => { delete shows[day]; });
                 return [{ op: "update", col: "bookings", id: doc.id, data: { soft: (d.soft || []).filter(x => !gone.includes(x)), withdrawn: uniq([...(d.withdrawn || []), ...gone.filter(x => (d.soft || []).includes(x))]).sort(), shows, updatedAt: stamp.updatedAt, updatedBy: stamp.updatedBy } }];
@@ -900,7 +902,7 @@ async function saveMine(m, next, logs, base) {
     const redraw = sheetView(was) !== sheetView({ ...(was || {}), ...next, ...stamp });
     // v7.3: this person's first save of a month: a booker may have made the record a moment ago, so it is read inside the save and
     // the free days are added to it. The database rules before v7.3 refuse that read (then it is saved as before).
-    const first = { op: "read", reads: [["avail", op.id]], build: ([cur]) => cur ? [{ op: "update", col: "avail", id: op.id, data: {
+    const first = { op: "read", key: ["free", next.avail || [], next.times || {}, next.noAvail || ""], reads: [["avail", op.id]], build: ([cur]) => cur ? [{ op: "update", col: "avail", id: op.id, data: {
         ...(next.noAvail === undefined ? {} : { noAvail: next.noAvail }), avail: uniq([...(cur.avail || []), ...(next.avail || [])]).sort(), times: { ...(cur.times || {}), ...(next.times || {}) }, ...stamp } }] : [op] };
     try {
         if (hasOwn) await commitOps([op, ...bkOps, ...(logs || [])]);
@@ -908,7 +910,10 @@ async function saveMine(m, next, logs, base) {
         catch (err) { if (!err || err.code !== "permission-denied") throw err; await commitOps([op, ...bkOps, ...(logs || [])]); }
         if (redraw) Roster.push(m);
         return true;
-    } catch (err) { toast(friendlyError(err), "err"); }
+    } catch (err) {
+        if (err && err.unsure && redraw) Roster.push(m);      // it may be saved: the Sheet looks at the record itself
+        toast(friendlyError(err), "err");
+    }
 }
 
 // ---------- Pop-up: when are you free on this day? ----------

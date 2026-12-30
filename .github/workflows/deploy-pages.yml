@@ -50,7 +50,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_even_if_tests_fail:
-        description: "Publish the site even if an automatic check fails (only when you are sure the app works)"
+        description: "Publish even if the walk-through fails (the small checks and the database rules must still pass)"
         type: boolean
         default: false
 
@@ -155,9 +155,10 @@ jobs:
   deploy:
     name: Publish the site
     needs: [small, rules, walk]
-    # Only when all three passed. "Run workflow" with the box ticked publishes even if one failed. Never when the run was
+    # Only when all three passed. "Run workflow" with the box ticked publishes even if the walk-through
+    # failed (a slow test machine); never when a small check or a rules check failed (v7.3.5). Never when the run was
     # cancelled, never for a pull request, and only from the main branch (W7).
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && ((needs.small.result == 'success' && needs.rules.result == 'success' && needs.walk.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_even_if_tests_fail)) }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (needs.small.result == 'success' && needs.rules.result == 'success' && (needs.walk.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_even_if_tests_fail))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

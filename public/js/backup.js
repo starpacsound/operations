@@ -17,7 +17,17 @@
 const Backup = (() => {
     const OLD_KEY = "sb_backup_outbox_v1";
     const keyOf = uid => "sb_backup_outbox_v2_" + uid;
-    const KEEP = 5000;
+    // v7.3.5: room for a whole day's work of a phone without signal. Past that nothing is dropped in silence: assets go first (one Full backup
+    // brings all of them), and how many were left out stays on the backup line until a Full backup has run here, or for
+    // three days (someone else's device may have run it).
+    const KEEP = 12000;
+    let left = 0, leftAt = 0;
+    const fit = () => {
+        if (outbox.length <= KEEP) return;
+        const over = outbox.length - KEEP, out = new Set([...outbox.filter(i => i.kind === "asset" && i.op !== "snapshot"), ...outbox.filter(i => i.kind !== "asset")].slice(0, over));
+        outbox = outbox.filter(i => !out.has(i));
+        left += out.size; leftAt = Date.now();
+    };
     // v7.3.2 (G14): only record numbers wait here, never what is in the record: the script reads that from the database itself. All
     // tabs of this browser share the one list (it is read again before every change), and only one tab sends at a time. After a
     // failure the next try waits longer each time instead of every 30 seconds without end.
@@ -42,6 +52,7 @@ const Backup = (() => {
     const KIND = { inventory: "asset", maintenance: "ticket", loans: "loan", shows: "show", discrepancies: "discrepancy", audits: "audit", logs: "log" };
     const url = () => String((window.APP_CONFIG && window.APP_CONFIG.sheetsWebAppUrl) || "").trim();
 
+    const leftOf = v => { leftAt = +v.leftAt || 0; left = Date.now() - leftAt < 3 * 86400000 ? +v.left || 0 : 0; };
     let store = null;
     let lookup = () => null;              // (col, id) => cached doc, supplied by app.js
     let listener = () => {};
@@ -62,27 +73,28 @@ const Backup = (() => {
     const read = key => { try { return JSON.parse(localStorage.getItem(key) || "null"); } catch (e) { return null; } };
     const save = () => {
         if (!owner) return;
-        try { localStorage.setItem(keyOf(owner), JSON.stringify({ items: outbox.slice(-KEEP).map(slim), parked: parked.slice(-KEEP).map(slim) })); stored = true; }
+        fit();
+        try { localStorage.setItem(keyOf(owner), JSON.stringify({ items: outbox.map(slim), parked: parked.slice(-KEEP).map(slim), ...(left ? { left, leftAt } : {}) })); stored = true; }
         catch (e) { stored = false; /* storage full or blocked: this tab's own copy is used */ }
     };
     // what another tab added or sent meanwhile
     const pull = () => {
         if (!owner || !stored) return;
         const v = read(keyOf(owner));
-        if (v && Array.isArray(v.items)) { outbox = v.items; parked = Array.isArray(v.parked) ? v.parked : []; }
+        if (v && Array.isArray(v.items)) { outbox = v.items; parked = Array.isArray(v.parked) ? v.parked : []; leftOf(v); }
     };
     const add = i => { const at = outbox.findIndex(x => same(x, i)); if (at >= 0) outbox.splice(at, 1); outbox.push(slim(i)); };   // one entry per record: its newest
     const enabled = () => !!store && store.mode === "cloud" && !!url();
-    const emit = () => listener({ enabled: enabled(), demo: !!store && store.mode !== "cloud", pending: outbox.length, parked: parked.length, busy, error: lastError, lastOk });
+    const emit = () => listener({ enabled: enabled(), demo: !!store && store.mode !== "cloud", pending: outbox.length, parked: parked.length, left, busy, error: lastError, lastOk });
 
     // Make sure the list in memory is the signed-in person's.
     function sync() {
         const uid = who();
         if (uid === owner) return;
-        owner = uid; outbox = []; parked = []; single = 0; lastError = null; failures = 0; stored = false;
+        owner = uid; outbox = []; parked = []; single = 0; left = 0; lastError = null; failures = 0; stored = false;
         if (uid) {
             const v = read(keyOf(uid)) || {};
-            outbox = Array.isArray(v.items) ? v.items : [];
+            outbox = Array.isArray(v.items) ? v.items : []; leftOf(v);
             // Set-aside items get one more try per opening (one more refusal sets them aside again).
             const back = Array.isArray(v.parked) ? v.parked : [];
             back.forEach(i => outbox.push({ ...i, tries: MAX_TRIES - 1 }));
@@ -208,6 +220,7 @@ const Backup = (() => {
                         if (snap.skips >= SNAP_TRIES) {
                             outbox.splice(outbox.indexOf(snap), 1);
                             save();
+                            snapshotDue(true);      // v7.3.5: not forgotten: it is asked for again the next time this Admin opens the app
                             try { onSnapshot({ ok: false, error: msg, gaveUp: true }); } catch (e) { /* the message is extra */ }
                             continue;       // the rest of the list goes on
                         }
@@ -232,6 +245,7 @@ const Backup = (() => {
                 outbox = outbox.filter(x => !batch.some(i => same(x, i) && x.queuedAt === i.queuedAt));
                 if (single) single--;
                 failures = 0;
+                if (batch.some(i => i.op === "snapshot")) left = 0;
                 save();
             }
             if (!outbox.length && owner === uid) { lastError = null; lastOk = new Date().toISOString(); }

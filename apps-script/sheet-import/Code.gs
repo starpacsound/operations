@@ -19,7 +19,7 @@ const CFG = {
   IMPORTED_TAB: 'Imported'
 };
 
-const RELEASE = '7.3.2';    // the app compares this with its own number (Settings > Release check)
+const RELEASE = '7.3.5';    // the app compares this with its own number (Settings > Release check)
 function doGet() { return json_({ ok: true, service: 'showbase-sheet-import', release: RELEASE }); }
 
 // { idToken, action: "check"|"read"|"done", sheet: <link or id>, kind: "detailed"|"general", rows: [{ n, sig, result }] }
@@ -33,7 +33,7 @@ function doPost(e) {
     const id = sheetId_(body.sheet);
     savedSheet_(id, kind);
     if (body.action === 'check') return json_(check_(id));
-    if (body.action === 'read') return json_(read_(id));
+    if (body.action === 'read') return json_(locked_(function () { return read_(id); }));
     if (body.action === 'done') return json_(locked_(function () { return done_(id, body.rows); }));
     throw new Error('Unknown action');
   } catch (err) {
@@ -84,76 +84,42 @@ function assetsTab_(ss) {
 const sig_ = function (cells) { return digest_(cells.join('\u0001')); };
 const blank_ = function (cells) { return !cells.some(function (c) { return String(c).trim() !== ''; }); };
 
-// Is the Sheet reachable, and how many rows are waiting / done?
-function check_(id) {
-  const ss = open_(id), sh = assetsTab_(ss), im = ss.getSheetByName(CFG.IMPORTED_TAB);
-  const last = Math.min(sh.getLastRow(), 1 + CFG.MAX_ROWS);
-  let waiting = 0;
-  if (last > 1) {
-    const w = Math.max(1, sh.getLastColumn());
-    sh.getRange(2, 1, last - 1, w).getDisplayValues().forEach(function (r) { if (!blank_(r)) waiting++; });
-  }
-  return { ok: true, title: ss.getName(), waiting: waiting, imported: im ? Math.max(0, im.getLastRow() - 1) : 0 };
+// v7.3.5: a row that was imported gets its own receipt number, written in the row itself in a column "Showbase receipt". A sort or an inserted row
+// moves the number along with it, so what is removed is always the row that was imported, never the row that now stands in its place.
+const RECEIPT_ = 'Showbase receipt';
+// The Assets tab without the receipt column: { headers, rows: [{ n, cells, mark }], col } (col: where the receipts are, 0 = none yet)
+function tab_(sh, most) {
+  const lastRow = sh.getLastRow(), lastCol = sh.getLastColumn();
+  if (lastRow < 1 || lastCol < 1) return { headers: [], rows: [], col: 0, all: 0 };
+  const take = most ? Math.min(lastRow, most + 1) : lastRow, v = sh.getRange(1, 1, take, lastCol).getDisplayValues();       // one read for the whole tab
+  const at = v[0].indexOf(RECEIPT_), rest = function (r) { return at < 0 ? r : r.slice(0, at).concat(r.slice(at + 1)); };
+  return { headers: rest(v[0]), col: at + 1, all: lastRow - 1, rows: v.slice(1).map(function (r, i) { return { n: i + 2, cells: rest(r), mark: at < 0 ? '' : String(r[at]).trim() }; }) };
 }
-
-// The waiting rows: [{ n: sheet row number, c: [cell text...], sig }]
-function read_(id) {
-  const ss = open_(id), sh = assetsTab_(ss);
-  const lastCol = sh.getLastColumn(), lastRow = sh.getLastRow();
-  if (lastCol < 1 || lastRow < 1) throw new Error('The Assets tab is empty. Row 1 must hold the column headings.');
-  const headers = sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
-  const out = [];
-  let truncated = false;
-  if (lastRow > 1) {
-    const take = Math.min(lastRow - 1, CFG.MAX_ROWS);
-    truncated = lastRow - 1 > CFG.MAX_ROWS;
-    sh.getRange(2, 1, take, lastCol).getDisplayValues().forEach(function (cells, i) {
-      if (!blank_(cells)) out.push({ n: i + 2, c: cells, sig: sig_(cells) });
-    });
-  }
-  return { ok: true, title: ss.getName(), headers: headers, rows: out, truncated: truncated };
+// The receipts that are in the Imported tab, each with the mark of what its row said: { number: mark }. (Kept as number|mark in one cell.)
+function receipts_(im) {
+  const out = {};
+  if (!im || im.getLastRow() < 2) return out;
+  const at = im.getRange(1, 1, 1, im.getLastColumn()).getDisplayValues()[0].indexOf(RECEIPT_);
+  if (at >= 0) im.getRange(2, at + 1, im.getLastRow() - 1, 1).getDisplayValues().forEach(function (r) { const p = String(r[0]).split('|'); if (p[0]) out[p[0]] = p[1] || ''; });
+  return out;
 }
-
-// Move finished rows from Assets to Imported. A row is known by what it said when it was read: if someone sorted the Sheet
-// meanwhile it is found at its new place, and if someone changed it, it stays where it is and is counted in "kept".
-function done_(id, rows) {
-  const ss = open_(id), sh = assetsTab_(ss);
-  const items = (Array.isArray(rows) ? rows : []).slice(0, CFG.MAX_ROWS).filter(function (r) { return r && r.n >= 2 && Math.floor(r.n) === r.n; });
-  if (!items.length) return { ok: true, moved: 0, kept: 0 };
-  const asked = {};
-  items.forEach(function (r) { if (asked[r.n]) throw new Error('The same Sheet row was sent twice, so nothing was moved. Check the Sheet again.'); asked[r.n] = 1; });
-  const lastCol = sh.getLastColumn(), lastRow = sh.getLastRow();
-  if (lastRow < 2) return { ok: true, moved: 0, kept: items.length };
-  const headers = sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
-  const now = sh.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues();       // one read for the whole tab
-  const sigAt = {}, bySig = {}, used = {};
-  now.forEach(function (cells, i) { if (blank_(cells)) return; const s = sig_(cells); sigAt[i + 2] = s; (bySig[s] = bySig[s] || []).push(i + 2); });
-  const move = [], look = [];
-  items.forEach(function (r) { if (sigAt[r.n] === r.sig) { used[r.n] = 1; move.push({ n: r.n, r: r }); } else look.push(r); });
-  let kept = 0;
-  look.forEach(function (r) {
-    const n = (bySig[r.sig] || []).filter(function (x) { return !used[x]; })[0];
-    if (n) { used[n] = 1; move.push({ n: n, r: r }); } else kept++;
-  });
-  if (move.length) {
-    move.sort(function (a, b) { return a.n - b.n; });
-    let im = ss.getSheetByName(CFG.IMPORTED_TAB);
-    if (!im) { im = ss.insertSheet(CFG.IMPORTED_TAB); im.getRange(1, 1, 1, lastCol + 2).setValues([headers.concat(['Imported on', 'Result'])]); im.setFrozenRows(1); }
-    const props = PropertiesService.getScriptProperties(), flag = 'moving_' + id;
-    // The last move stopped between copying and removing? Then the rows already copied are only removed, not copied a second time.
-    const from = +props.getProperty(flag) || 0, have = {};
-    if (from && im.getLastRow() >= from) im.getRange(from, 1, im.getLastRow() - from + 1, lastCol).getDisplayValues().forEach(function (c) { const s = sig_(c); have[s] = (have[s] || 0) + 1; });
-    const stamp = Utilities.formatDate(new Date(), 'Asia/Singapore', 'yyyy-MM-dd HH:mm');
-    const vals = [];
-    move.forEach(function (m) { if (have[m.r.sig]) have[m.r.sig]--; else vals.push(now[m.n - 2].concat([stamp, String(m.r.result || 'Added').slice(0, 40)])); });
-    const at = im.getLastRow() + 1;
-    if (!from) props.setProperty(flag, String(at));
-    if (vals.length) im.getRange(at, 1, vals.length, vals[0].length).setNumberFormat('@').setValues(vals);
+// Remove the rows whose receipt is in the Imported tab AND that still say what was copied there. (A sort of only some columns leaves the receipts
+// behind, in other rows: such a receipt is taken out and its row stays.) Someone may be sorting the Sheet at that very second: afterwards the rows are counted again,
+// and if a row went that should have stayed it is put back at the end, and the imported one is removed at its new place.
+function sweep_(ss, sh) {
+  const first = tab_(sh);
+  if (!first.rows.some(function (r) { return r.mark; })) return;             // nothing to clear away: the usual case
+  const done = receipts_(ss.getSheetByName(CFG.IMPORTED_TAB)), over = function (r) { return !!r.mark && r.mark in done && done[r.mark] === sig_(r.cells); };
+  if (first.rows.some(function (r) { return r.mark in done && !over(r); })) {
+    sh.getRange(1, first.col, first.rows.length + 1, 1).setValues([[RECEIPT_]].concat(first.rows.map(function (r) { return [r.mark in done && !over(r) ? '' : r.mark]; })));
     SpreadsheetApp.flush();
-    // delete from the bottom up, in runs, so row numbers stay right; keep at least one row under the headings
-    const need = move.length + 2;
+  }
+  for (let round = 0; round < 3; round++) {
+    const t = tab_(sh), gone = t.rows.filter(over);
+    if (!gone.length) return;
+    const need = gone.length + 2;                              // at least one row stays under the headings
     if (sh.getMaxRows() < need + 1) sh.insertRowsAfter(sh.getMaxRows(), need);
-    const nums = move.map(function (m) { return m.n; }).sort(function (a, b) { return b - a; });
+    const nums = gone.map(function (r) { return r.n; }).sort(function (a, b) { return b - a; });      // from the bottom up, in runs
     let i = 0;
     while (i < nums.length) {
       let j = i;
@@ -162,9 +128,93 @@ function done_(id, rows) {
       i = j + 1;
     }
     SpreadsheetApp.flush();
-    props.deleteProperty(flag);
+    const now = tab_(sh), wrong = now.rows.filter(over).length;
+    if (!wrong) return;
+    const have = {};
+    now.rows.forEach(function (r) { const s = sig_(r.cells); have[s] = (have[s] || 0) + 1; });
+    const lost = t.rows.filter(function (r) { if (over(r) || blank_(r.cells)) return false; const s = sig_(r.cells); if (have[s]) { have[s]--; return false; } return true; }).slice(0, wrong);
+    if (lost.length) {
+      const at = sh.getLastRow() + 1, k = now.col;
+      if (sh.getMaxRows() < at + lost.length) sh.insertRowsAfter(sh.getMaxRows(), lost.length + 1);
+      sh.getRange(at, 1, lost.length, lost[0].cells.length + (k ? 1 : 0)).setValues(lost.map(function (r) { return k ? r.cells.slice(0, k - 1).concat([r.mark], r.cells.slice(k - 1)) : r.cells; }));
+      SpreadsheetApp.flush();
+    }
   }
-  return { ok: true, moved: move.length, kept: kept };
+}
+
+// Is the Sheet reachable, and how many rows are waiting / done?
+function check_(id) {
+  const ss = open_(id), sh = assetsTab_(ss), im = ss.getSheetByName(CFG.IMPORTED_TAB);
+  const done = receipts_(im);
+  const waiting = tab_(sh, CFG.MAX_ROWS).rows.filter(function (r) { return !blank_(r.cells) && !(r.mark && done[r.mark] === sig_(r.cells)); }).length;
+  return { ok: true, title: ss.getName(), waiting: waiting, imported: im ? Math.max(0, im.getLastRow() - 1) : 0 };
+}
+
+// The waiting rows: [{ n: sheet row number, c: [cell text...], sig }]
+function read_(id) {
+  const ss = open_(id), sh = assetsTab_(ss);
+  sweep_(ss, sh);                                              // rows an earlier import copied but could not remove any more
+  const t = tab_(sh, CFG.MAX_ROWS);
+  if (!t.headers.length) throw new Error('The Assets tab is empty. Row 1 must hold the column headings.');
+  return { ok: true, title: ss.getName(), headers: t.headers, truncated: t.all > CFG.MAX_ROWS,
+    rows: t.rows.filter(function (r) { return !blank_(r.cells); }).map(function (r) { return { n: r.n, c: r.cells, sig: sig_(r.cells) }; }) };
+}
+
+// Move finished rows from Assets to Imported. A row is known by what it said when it was read: if someone sorted the Sheet
+// meanwhile it is found at its new place, and if someone changed it, it stays where it is and is counted in "kept".
+//   1. a receipt number is written in each of those rows; 2. read again: is it still in the right row? 3. copied to Imported with the number;
+//   4. only rows whose number is in Imported are removed. Stopped anywhere, the next try goes on and copies nothing twice.
+function done_(id, rows) {
+  const ss = open_(id), sh = assetsTab_(ss);
+  const items = (Array.isArray(rows) ? rows : []).slice(0, CFG.MAX_ROWS).filter(function (r) { return r && r.n >= 2 && Math.floor(r.n) === r.n; });
+  if (!items.length) return { ok: true, moved: 0, kept: 0 };
+  const asked = {};
+  items.forEach(function (r) { if (asked[r.n]) throw new Error('The same Sheet row was sent twice, so nothing was moved. Check the Sheet again.'); asked[r.n] = 1; });
+  const t = tab_(sh);
+  if (!t.rows.length) return { ok: true, moved: 0, kept: items.length };
+  let im = ss.getSheetByName(CFG.IMPORTED_TAB);
+  const copied = receipts_(im), sigAt = {}, bySig = {}, used = {}, byN = {};
+  t.rows.forEach(function (r) { if (blank_(r.cells)) return; const s = sig_(r.cells); byN[r.n] = r; sigAt[r.n] = s; (bySig[s] = bySig[s] || []).push(r.n); });
+  const move = [], look = [];
+  items.forEach(function (r) { if (sigAt[r.n] === r.sig) { used[r.n] = 1; move.push({ n: r.n, r: r }); } else look.push(r); });
+  let kept = 0;
+  look.forEach(function (r) {
+    const n = (bySig[r.sig] || []).filter(function (x) { return !used[x]; })[0];
+    if (n) { used[n] = 1; move.push({ n: n, r: r }); } else kept++;
+  });
+  if (!move.length) { sweep_(ss, sh); return { ok: true, moved: 0, kept: kept }; }
+  move.sort(function (a, b) { return a.n - b.n; });
+  // 1. receipts, in one write for the whole column (a number from an interrupted try stays)
+  const col = t.col || t.headers.length + 1, tag = Utilities.formatDate(new Date(), 'Asia/Singapore', 'yyMMdd-HHmmss') + '-' + digest_(String(Math.random())).slice(0, 4) + '-', want = {};
+  if (sh.getMaxColumns() < col) sh.insertColumnsAfter(sh.getMaxColumns(), 1);
+  move.forEach(function (m, i) { const r = byN[m.n]; m.mark = r.mark && !want[r.mark] ? r.mark : tag + (i + 1); r.mark = m.mark; want[m.mark] = m; });
+  sh.getRange(1, col, t.rows.length + 1, 1).setNumberFormat('@').setValues([[RECEIPT_]].concat(t.rows.map(function (r) { return [r.mark]; })));
+  SpreadsheetApp.flush();
+  // 2. in the right rows? A number that landed in another row (the Sheet was sorted in that second) is taken out again and its row stays
+  const now = tab_(sh), ok = {}, seen = {};
+  let fix = false;
+  now.rows.forEach(function (r) {
+    if (!r.mark || !want[r.mark]) return;
+    if (sig_(r.cells) === want[r.mark].r.sig && !seen[r.mark]) { seen[r.mark] = 1; ok[r.mark] = r; } else { fix = true; r.mark = ''; }
+  });
+  if (fix) { sh.getRange(1, now.col, now.rows.length + 1, 1).setValues([[RECEIPT_]].concat(now.rows.map(function (r) { return [r.mark]; }))); SpreadsheetApp.flush(); }
+  const go = move.filter(function (m) { return ok[m.mark] && (!(m.mark in copied) || copied[m.mark] === sig_(ok[m.mark].cells)); });
+  kept += move.length - go.length;
+  // 3. copy
+  const w = now.headers.length;
+  if (!im) { im = ss.insertSheet(CFG.IMPORTED_TAB); im.getRange(1, 1, 1, w + 3).setValues([now.headers.concat(['Imported on', 'Result', RECEIPT_])]); im.setFrozenRows(1); }
+  let rc = im.getRange(1, 1, 1, Math.max(1, im.getLastColumn())).getDisplayValues()[0].indexOf(RECEIPT_) + 1;
+  if (!rc) { rc = Math.max(im.getLastColumn(), w + 2) + 1; if (im.getMaxColumns() < rc) im.insertColumnsAfter(im.getMaxColumns(), rc - im.getMaxColumns()); im.getRange(1, rc, 1, 1).setValues([[RECEIPT_]]); }
+  if (rc < w + 3) throw new Error('The Assets tab has more columns than the Imported tab has room for. Rename the Imported tab (for example "Imported until today") and check the Sheet again: a new one is made. Nothing was moved.');
+  const stamp = Utilities.formatDate(new Date(), 'Asia/Singapore', 'yyyy-MM-dd HH:mm'), blanks = [];
+  for (let i = w + 3; i < rc; i++) blanks.push('');
+  const vals = go.filter(function (m) { return !(m.mark in copied); }).map(function (m) { return ok[m.mark].cells.concat([stamp, String(m.r.result || 'Added').slice(0, 40)], blanks, [m.mark + '|' + sig_(ok[m.mark].cells)]); });
+  if (vals.length) im.getRange(im.getLastRow() + 1, 1, vals.length, rc).setNumberFormat('@').setValues(vals);
+  SpreadsheetApp.flush();
+  // 4. remove
+  sweep_(ss, sh);
+  PropertiesService.getScriptProperties().deleteProperty('moving_' + id);      // the mark of the versions before
+  return { ok: true, moved: go.length, kept: kept };
 }
 
 // ------------------------------------------------------------------ helpers (same checks as the other Showbase scripts)

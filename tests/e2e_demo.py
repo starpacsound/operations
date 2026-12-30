@@ -1465,7 +1465,7 @@ with sync_playwright() as p:
     check("v5.13: the form reports 4 units (4 faulty, 4 awaiting)", g13["faultyQty"] == 4 and g13["faultPendingQty"] == 4)
     ev(page, f"openLogMaintenance({G!r})"); page.wait_for_selector("#lm-form [data-fq]")
     page.fill("#lm-form [data-fq]", str(q0)); page.fill("#lm-desc", "too many"); page.click("#lm-form button[type=submit]"); page.wait_for_timeout(300)
-    check("v5.13: can't report more units than are available", "faulty units must be" in page.inner_text("#lm-error") and ev(page, f"assetById({G!r}).faultyQty") == 4)
+    check("v5.13: can't report more units than are available", "faulty units must be" in page.inner_text("#lm-error").lower() and ev(page, f"assetById({G!r}).faultyQty") == 4)
     page.click("#lm-form [data-close]"); page.wait_for_timeout(200)
     # v5.14: a long rack category splits into one sub-group per model
     ev(page, "(() => { for (let i = 0; i < 12; i++) inventory.push({ id: 't14-' + i, kind: 'detailed', category: 'Wireless', brand: 'Shure', model: i < 8 ? 'ADX 2' : 'AD4D', description: i < 8 ? 'Handheld Transmitter' : 'Receiver', itemSpace: 'Sound Store', itemLocation: 'Test Rack', condition: 'Available', internalAssetNo: 'T14 #' + i, qty: 1 }); })()")

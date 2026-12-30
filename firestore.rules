@@ -636,7 +636,10 @@ service cloud.firestore {
             && bk().shows.diff(resource.data.shows).affectedKeys().hasOnly(resource.data.soft.removeAll(bk().soft))
             && bk().shows.diff(resource.data.shows).addedKeys().size() == 0;
       }
-      allow create, update: if active() && okBk() && daysKept() && ((mayBook(ticks('avail')) && notPaused()) || withdraws(ticks('avail')));
+      // v7.3.5: Prepare months while booking is paused (after a restore, before anybody books again): the Primary Admin alone, and only which show
+      // holds a booked day. No booking changes.
+      function preparing() { return resource != null && isPrimary() && changed().hasOnly(['shows', 'updatedAt', 'updatedBy', 'chg']); }
+      allow create, update: if active() && okBk() && daysKept() && ((mayBook(ticks('avail')) && notPaused()) || withdraws(ticks('avail')) || preparing());
       allow delete: if isAdmin() && notPaused();
     }
     // Saved copy of everyone's bookings of one month, for the team grid: { month, rows, mark, builtAt, n }.
@@ -952,8 +955,21 @@ service cloud.firestore {
       allow delete: if isPrimary();
     }
 
+    // ---------- v7.3.5: jobs only one person should do at a time, and the team's shared import allowance ----------
+    // work/rebuild: which Admin is rebuilding the stock bundles. work/imports: how many assets were imported today, by everyone.
+    match /work/{which} {
+      allow get: if active() && which in ['rebuild', 'imports', 'restore'];      // restore: reads used today, written by the backup script
+      allow create, update: if active() && (which == 'rebuild' ? isAdmin() && workOk(['id', 'name', 'by', 'at', 'day', 'done'])
+          : which == 'imports' && (isAdmin() || can('catalogue', 'import')) && workOk(['until', 'n', 'by', 'at']) && request.resource.data.n is int && request.resource.data.n >= 0 && request.resource.data.n <= 20000);
+      function workOk(keys) {
+        let d = request.resource.data;
+        return d.keys().hasOnly(keys) && d.by is string && d.by.lower() == request.auth.token.email.lower() && d.get('id', '') is string && d.get('id', '').size() <= 40 && d.get('name', '') is string && d.get('name', '').size() <= 100
+          && d.at is string && d.at.size() <= 40 && d.get('day', '') is string && d.get('day', '').size() <= 40 && d.get('until', '') is string && d.get('until', '').size() <= 40 && d.get('done', false) is bool;
+      }
+    }
+
     // The app asks for this one record to learn which rules are published (Settings > Release check). Nothing is stored in it.
-    match /release/{which} { allow get: if active() && which in ['rules-7-3-4']; }
+    match /release/{which} { allow get: if active() && which in ['rules-7-3-5', 'rules-7-3-4']; }      // the app before this version goes on with these rules
 
     // Everything else is closed.
     match /{path=**} {

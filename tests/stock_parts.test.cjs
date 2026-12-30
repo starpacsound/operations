@@ -24,7 +24,7 @@ const inv = (id, data) => ({ op: "update", col: "inventory", id, data });
 const lg = (aid, n) => ({ op: "set", col: "logs", id: "lg" + n, data: { assetId: aid } });
 // a fault report over n assets, built the way maintenance.js newTicketOps does (ticket, asset, log per asset)
 const fault = (n, pre) => Array.from({ length: n }, (_, i) => [
-    { op: "set", col: "maintenance", id: `${pre}t${i}`, data: { assetId: `${pre}${i}`, stage: "request" } },
+    { op: "set", col: "maintenance", id: (B.fresh || (x => x))(`${pre}t${i}`), data: { assetId: `${pre}${i}`, stage: "request" } },
     inv(`${pre}${i}`, { condition: "Faulty", faultStatus: "pending", wfCol: "maintenance", wfRef: `${pre}t${i}`, wfStep: "request:1" }),
     lg(`${pre}${i}`, `${pre}${i}`)]).flat();
 const refsOf = p => new Set(p.filter(o => o.col === "inventory" && o.data.wfRef).map(o => o.data.wfRef));
@@ -50,7 +50,7 @@ function fakeDb(store) {
     const put = (o, path, v) => { let x = o; path.slice(0, -1).forEach(k => { x = x[k] = x[k] && typeof x[k] === "object" ? x[k] : {}; }); const k = path[path.length - 1];
         if (v === DEL) delete x[k]; else x[k] = clone(v); };
     const db = { tx: 0, failAt: 0, store, gets: [], ns: { FieldPath, FieldValue: { delete: () => DEL } },
-        collection: c => ({ doc: id => ({ path: c + "/" + id }) }),
+        collection: c => ({ doc: id => ({ path: c + "/" + id, get: async () => ({ exists: c + "/" + id in store, data: () => clone(store[c + "/" + id]) }) }) }),
         async runTransaction(fn) {
             db.tx++;
             const w = [];

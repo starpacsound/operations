@@ -1077,6 +1077,7 @@ async function parseCSVAndImport() {
     if (!file) return importErr("Choose a CSV file first.");
     const replace = document.querySelector('input[name="importMode"]:checked').value === "replace";
     if (replace && !isAdmin()) return importErr("Only an Admin can replace the whole database.");
+    let saving = 0;       // taken from today's allowance, not saved yet
     setImportBusy(true);
     importErr(""); importProgress("Reading the file…");
     try {
@@ -1154,7 +1155,10 @@ async function parseCSVAndImport() {
                     return Object.keys(p).length ? full(p) : null;
                 } };
             })];
-        gone.forEach(it => ops.push({ op: "delete", col: "inventory", id: it.id }));
+        // an asset someone changed, lent or reported after this list was shown is not deleted unseen (looked at inside the save: 1 read each)
+        const kept = new Set();       // left alone: changed since the check
+        const asSeen = a => JSON.stringify(["updatedAt", "wfStep", "condition", "qty", "loanQty", "faultyQty", "faultStatus"].map(k => dv(a[k])));
+        gone.forEach(it => { const was = asSeen(it); ops.push({ op: "delete", col: "inventory", id: it.id, data: {}, make: cur => asSeen(cur) === was || !kept.add(it.id) }); });
         const all = ops.length, share = await importShare(all);
         if (!share) return;
         ops.length = share;
@@ -1163,14 +1167,19 @@ async function parseCSVAndImport() {
         const total = ops.filter(o => o.col === "inventory").length;
         importProgress(`Saving 0 of ${total.toLocaleString()}… Keep this page open.`);
         const big = Backup.bigImport(total);
-        await commitOps(ops, { fullBackup: big === "full", onProgress: (done, all) => importProgress(`Saving ${done.toLocaleString()} of ${all.toLocaleString()}… Keep this page open.`) });
+        await importTake(total);
+        saving = total;
+        await commitOps(ops, { fullBackup: big === "full", onProgress: (done, all) => { saving = total - done; importProgress(`Saving ${done.toLocaleString()} of ${all.toLocaleString()}… Keep this page open.`); } });
+        saving = 0;
         importUsed(total);
         importProgress("");
         closeImportModal(true);
         if (share < all) { bigImportToast(big, total); return toast(`${share.toLocaleString()} of ${all.toLocaleString()} saved. Import the same file again after ${quotaResetText()} to finish.`, "", Infinity); }
         let msg = `Imported ${items.length} rows (${plan.add.length} new, ${plan.change.length} changed)`;
-        if (replace && gone.length) msg += `, removed ${gone.length} old`;
+        const spared = kept.size;
+        if (replace && gone.length > spared) msg += `, removed ${gone.length - spared} old`;
         if (skipped) msg += `, skipped ${skipped} blank`;
+        if (spared) msg += `, ${plural(spared, "asset")} not removed because someone changed ${spared === 1 ? "it" : "them"} meanwhile (import the file again to look at ${spared === 1 ? "it" : "them"})`;
         if (newer) msg += `, ${plural(newer, "value")} left because someone changed ${newer === 1 ? "it" : "them"} meanwhile`;
         if (fixedCondition) msg += `, ${fixedCondition} unknown condition(s) set to To Check`;
         toast(msg);
@@ -1179,6 +1188,7 @@ async function parseCSVAndImport() {
         console.error(err);
         const p = $("import-progress").textContent.match(/Saving ([\d,]+) of ([\d,]+)/);
         importProgress("");
+        if (saving > 0 && !err.unsure) importGiveBack(saving);
         importErr(`Import stopped${p ? ` after ${p[1]} of ${p[2]}` : ""}: ${friendlyError(err)} Nothing is duplicated if you import the same file again, so run it again to finish.`);
     } finally {
         setImportBusy(false);

@@ -186,9 +186,12 @@ async function siAdd() {
     const p = si.plan, k = si.kind;
     if (!siCan(k)) return;
     if (stockNotReady()) { si.err = stockNotReady(); return siRender(); }
-    const all = p.add.length, share = all ? await importShare(all) : 0;
+    const all = p.add.length;
+    let share = 0;
+    try { share = all ? await importShare(all) : 0; } catch (e) { si.err = friendlyError(e); return siRender(); }
     if (all && !share) return;
     if (share < all) { p.add = p.add.slice(0, share); p.later = all - share; }      // the rest stays in the Sheet for the next day
+    let saving = 0;       // taken from today's allowance, not saved yet
     si.busy = true; si.step = "adding"; si.err = ""; si.progress = `Adding 0 of ${p.add.length}…`; siRender(); const gen = si.gen;
     try {
         if (p.add.length) {
@@ -196,8 +199,9 @@ async function siAdd() {
             const ops = p.add.map(g => ({ op: "set", col: "inventory", id: g.id, data: { ...g.item, ...(g.item.software ? { softwareAt: nowIso() } : {}), ...(g.item.ips ? { ipsAt: nowIso() } : {}), ...stamp } }));
             ops.push(makeLog("Assets imported", { label: `Google Sheet (${siKindLabel(k)})` }, [], `${p.add.length} rows from a Google Sheet`));
             const big = Backup.bigImport(p.add.length);
-            await commitOps(ops, { fullBackup: big === "full", onProgress: (done, all) => { si.progress = `Adding ${done.toLocaleString()} of ${all.toLocaleString()}…`; if (gen === si.gen) siRender(); } });
-            importUsed(p.add.length);
+            await importTake(p.add.length); saving = p.add.length;
+            await commitOps(ops, { fullBackup: big === "full", onProgress: (done, all) => { saving = all - done; si.progress = `Adding ${done.toLocaleString()} of ${all.toLocaleString()}…`; if (gen === si.gen) siRender(); } });
+            saving = 0; importUsed(p.add.length);
             bigImportToast(big, p.add.length);
             if (p.later) toast(`${p.later.toLocaleString()} rows are left in the Sheet. Check the Sheet again after ${quotaResetText()} to add them.`, "", Infinity);
         }
@@ -212,6 +216,7 @@ async function siAdd() {
         si.step = "done";
     } catch (e) {
         console.error(e);
+        if (saving > 0 && !e.unsure) importGiveBack(saving);
         si.step = "preview"; si.err = `Stopped: ${friendlyError(e)} Nothing is added twice, so check the Sheet again to finish.`;
     }
     si.busy = false; siRender();

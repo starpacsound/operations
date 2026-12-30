@@ -584,8 +584,12 @@ function openLoanReceiveMany(list) {
             onSubmit(root.querySelector("#rm-form"), async e => {
                 e.preventDefault();
                 const note = root.querySelector("#rm-note").value.trim(), ops = [];
+                const fail = m => { const p = root.querySelector("#rm-error"); p.textContent = m; p.classList.remove("hidden"); };
                 try {
-                    const done = list.map((l, li) => receiveOps(root, l, first[li], "rm", note));
+                    if (await finishReceive("loan-receive:" + list.map(l => l.id).join(","))) return;
+                    const gone = await missingUnits(list, fail);
+                    if (!gone) return;
+                    const done = list.map((l, li) => receiveOps(root, l, first[li], "rm", note, gone));
                     done.forEach(d => ops.push(...d.ops));
                     if (!ops.length) throw new Error("Type how many pieces came back.");
                     await commitOps(ops, { resume: "loan-receive:" + list.map(l => l.id).join(",") });
@@ -630,14 +634,48 @@ function setLoanReturnDate(l) {
 }
 
 // ---------- Receive: restore each unit ----------
+// v7.3.5: pieces still out on this loan as the asset itself has it. Lower than the loan says: a check-in was saved for the asset but stopped before the
+// loan. Counting from the loan's number again would take lost pieces off the total twice.
+const leftOn = (u, l, a) => a ? Math.min(rawN(u.qty), lentHere(a, l.id)) : rawN(u.qty);
+const stoppedNote = (u, l, a) => leftOn(u, l, a) < rawN(u.qty) ? `<p class="warn-text small">An earlier check-in was saved for this item, but the loan was not finished: ${plural(leftOn(u, l, a), "piece")} of ${rawN(u.qty)} still out. Count only what came back since.</p>` : "";
+// Units of these loans whose asset isn't on this screen. Before (v7.3.4), the loan was closed while the stock record never changed.
+// Answers null (stop, the person was told) or a Map: unit -> why an Admin closes it without a stock record.
+async function missingUnits(list, fail) {
+    const out = new Map();
+    for (const l of list) for (const u of l.assigned || []) {
+        const here = assetById(u.assetId);
+        if (u.back) continue;
+        // fewer pieces out than the loan says: an earlier check-in, or this screen's stock is behind. The record itself is looked at.
+        if (here && u.lent && leftOn(u, l, here) !== rawN(u.qty)) {
+            let d = null;
+            try { d = await store.getDoc("inventory", u.assetId); } catch (er) { return void fail(friendlyError(er)) || null; }
+            if (d && leftOn(u, l, { id: u.assetId, ...d }) !== leftOn(u, l, here)) return void fail(`The stock list on this screen is behind for ${u.label || "one item"}. Wait a moment or reload the page, then check it in. Nothing was saved.`) || null;
+        }
+        if (here) continue;
+        const wait = stockNotReady();
+        if (wait) return void fail(wait) || null;
+        let there = null;
+        if (u.assetId) try { there = await store.getDoc("inventory", u.assetId); }
+        catch (er) { if (!er || er.code !== "permission-denied") return void fail(friendlyError(er)) || null; }      // (refused: not there, or not for this person to see)
+        const name = u.label || "One item";
+        if (there) return void fail(`${name} is in the database, but not in the list on this screen${seesAllStock() ? ". Reload the page, then check it in" : ", because it is in a category you can't see. Ask an Admin to check it in"}. Nothing was saved.`) || null;
+        if (!isAdmin()) return void fail(`${name} is not in the inventory you can see (it was deleted, or its category is not shown to you), so its return can't be recorded. An Admin has to check this loan in. Nothing was saved.`) || null;
+        const why = await uiConfirm({ title: `${name} is not in the inventory`, danger: true, confirmText: "Close it anyway",
+            message: `It was deleted, or its record is damaged, so no stock number changes. Only go on if you know where ${u.lent ? "these pieces are" : "this unit is"}.${u.lent ? ` The loan says ${plural(rawN(u.qty), "piece")}.` : ""}`,
+            input: { label: "What happened to it?", required: true, requiredMsg: "Write a short reason." } });
+        if (!why) return null;
+        out.set(u, why);
+    }
+    return out;
+}
 // One unit in the check-in windows (p = "rc" for one loan, "rm" for several; i = its row number). Pieces of a general asset are
 // received by number: back, lost, and the rest is still out and keeps the loan open.
 function receiveRow(l, u, i, p, li) {
     if (u.back) return "";                               // came back at an earlier check-in
-    const a = assetById(u.assetId), notOut = u.lent ? "" : unitNotOut(a, l), had = rawN(u.qty);
+    const a = assetById(u.assetId), notOut = u.lent ? "" : unitNotOut(a, l), had = leftOn(u, l, a);
     return `<div class="fulfil-line" ${li === undefined ? "" : `data-li="${li}" `}data-unit="${i}">
             <h4>${esc(u.label)} <span class="muted small">${esc(u.brand)} ${esc(u.model)}${u.serialNo ? ` · S/N ${esc(u.serialNo)}` : ""}${u.lent ? ` · ${esc(plural(had, "piece"))} out` : ""}</span>${a ? "" : `<span class="warn-text">no longer in inventory</span>`}${notOut ? `<span class="warn-text small">${esc(notOut)}</span>` : ""}</h4>
-            ${u.lent ? `<div class="form-grid cols-3" data-piece-row="${had}">
+            ${u.lent ? `${stoppedNote(u, l, a)}<div class="form-grid cols-3" data-piece-row="${had}">
                 <div class="field"><label for="${p}-back-${i}">Pieces back</label><input type="number" id="${p}-back-${i}" data-back min="0" max="${had}" inputmode="numeric" value="${had}"></div>
                 <div class="field"><label for="${p}-lost-${i}">Lost <span class="hint">comes off the total</span></label><input type="number" id="${p}-lost-${i}" data-lost min="0" max="${had}" inputmode="numeric" value="0"></div>
                 <div class="field"><span class="field-label">Still out</span><b data-left>0</b></div></div>`
@@ -660,20 +698,28 @@ function bindPieceRows(root) {
         btn.textContent = left ? "Check in, the rest is still out" : closing;
     });
 }
+// B6: the last press stopped part-way: the rest is sent as it was typed then, whatever the boxes say now.
+async function finishReceive(key) {
+    if (!unfinishedSaves.has(key)) return false;
+    await commitOps([], { resume: key });
+    closeDynModal(); toast("The check-in that had stopped is finished, with the numbers typed the first time", "", 8000);
+    return true;
+}
 // The save for one loan's check-in: { ops, out: pieces still out }. The loan closes only when nothing is out any more.
-function receiveOps(root, l, first, p, note) {
+function receiveOps(root, l, first, p, note, gone) {
     const moves = [], who = l.requestedByName || l.requestedBy;
     let out = 0, moved = false, back = 0, lost = 0;
     const assigned = (l.assigned || []).map((u, k) => {
         const i = first + k, a = assetById(u.assetId);
         if (u.back) return u;
+        if (!a) moves.push(makeLog("Loan returned", { label: u.label || "" }, [], [who, "not in the inventory any more, no stock changed", gone && gone.get(u), note].filter(Boolean).join(" · "), { ticketId: l.id }));
         if (u.lent) {
-            const had = rawN(u.qty), b = pieceRow(root, `#${p}-back-${i}`), x = pieceRow(root, `#${p}-lost-${i}`), left = had - b - x;
+            const had = leftOn(u, l, a), b = pieceRow(root, `#${p}-back-${i}`), x = pieceRow(root, `#${p}-lost-${i}`), left = had - b - x;
             if (!(left >= 0)) throw new Error(`${u.label}: type how many pieces are back and how many are lost, together ${had} at most.`);
             out += left; back += b; lost += x;
-            if (left === had) return u;
+            if (left === had && had === rawN(u.qty)) return u;
             moved = true;
-            if (a) moves.push(...wfAssetOps(a, {}, "loans", l.id, "returned", loanPieces(l.id, left, x)).ops,
+            if (a && left !== had) moves.push(...wfAssetOps(a, {}, "loans", l.id, "returned", loanPieces(l.id, left, x)).ops,
                 makeLog("Loan returned", a, x ? [{ field: "qty", from: units(a), to: Math.max(0, units(a) - x) }] : [], [who, `${b} back`, x && `${x} lost`, left && `${left} still out`, note].filter(Boolean).join(" · "), { ticketId: l.id }));
             return { ...u, qty: left, lost: rawN(u.lost) + x, ...(left ? {} : { back: true }) };
         }
@@ -714,8 +760,12 @@ function openLoanReceive(l) {
             onSubmit(root.querySelector("#rc-form"), async e => {
                 e.preventDefault();
                 const note = root.querySelector("#rc-note").value.trim();
+                const fail = m => { const p = root.querySelector("#rc-error"); p.textContent = m; p.classList.remove("hidden"); };
                 try {
-                    const { ops, out } = receiveOps(root, l, 0, "rc", note);
+                    if (await finishReceive("loan-receive:" + l.id)) return;
+                    const gone = await missingUnits([l], fail);
+                    if (!gone) return;
+                    const { ops, out } = receiveOps(root, l, 0, "rc", note, gone);
                     if (!ops.length) throw new Error("Type how many pieces came back.");
                     await commitOps(ops, { resume: "loan-receive:" + l.id });
                     closeDynModal();

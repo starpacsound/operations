@@ -1,4 +1,4 @@
-# Showbase / STAR Inventory - Gear, Shows & Crew (v7.3.4)
+# Showbase / STAR Inventory - Gear, Shows & Crew (v7.3.5)
 
 A live inventory app for a production / AV team. **Firebase Auth + Firestore** hold the data and logins,
 every change is also pushed **one-way to Google Sheets** as a backup, and the site is a static page hosted on **GitHub Pages**.
@@ -13,6 +13,19 @@ Browser (GitHub Pages)  ──read/write──▶  Firestore  (source of truth, 
 Try it with no setup: open `public/index.html?demo` (offline sample data, quick sign-in buttons, nothing is saved).
 
 ---
+
+## What's new in v7.3.5 - a real backup, and stock that stays right
+- **A backup of everything, every night** (backup script, 2 to 3 AM Singapore time): people, settings, shows, free days, bookings, gear lists, loans, faults, rounds, stock, the log and the list of sign-in accounts go to a private folder in the owner's Google Drive, as one moment of the database. (A copy too large for one night goes on the next nights, and says that it is not one moment.) Daily copies stay 5 weeks, weekly ones 9 weeks, one a month for a year; the log is kept for good. Not in a copy: passwords, phone addresses for notifications, alerts, the guide files in Drive and the tabs of the Google Sheets. Release check shows when the last one was made. A copy is only called complete when every stock group on the app's list is in it and together they hold as many assets as the database; otherwise the last good copy stays and Release check turns red.
+- **Restore** from the backup Sheet's menu **Showbase admin**: choose a copy, choose what, read what it costs in reads and writes, type COMPARE, read what would happen (shows, loans and gear lists that would come back are named), type RESTORE. By default only missing records come back; anything replaced is kept in Drive first. A large one goes on day by day within the free plan ("Continue a restore"). Today's Primary Admin and published months stay unless you type otherwise. After shows or bookings: the Primary Admin presses Prepare months while booking is still paused, looks, and only then unticks Pause booking. After stock: Rebuild bundles, on another day than a large restore. The checks wipe a test database and put it back record by record.
+- **A save whose answer got lost** (weak signal) is recognised on every form: pressing again finds the first one instead of saving twice.
+- **Rebuild bundles:** one person at a time, stock may change meanwhile, and the list in use is never deleted.
+- **Returning a loan:** an asset that is not in the stock stops the return until an Admin gives a reason; a check-in that stopped half-way goes on from what is really still out.
+- **Gear lines** of more than 999 pieces become a second line instead of losing pieces (a typed number stops at 999 and says so). **Fault quantities** must be whole numbers. **Show dates** that can't be right are refused, unlikely ones are asked about.
+- **Inventory Check:** the last ticks on their way when a round is finished are taken, and ticks along a shelf cost far fewer saves. **Imports:** the daily allowance counts for the whole team, and Replace all leaves assets alone that changed since the check.
+- **Import from Google Sheet:** each imported row gets a receipt number (a last column the script adds), so sorting the Sheet at that moment can't remove the wrong row.
+- **Publishing:** the emergency box can skip a failed walk-through, never a failed small check or rules check.
+- **Set-up:** publish `firestore.rules`; upload the app; backup script: replace `Code.gs` (keep your own settings at the top) **and** `appsscript.json`, save, run `setUpFullBackup` once in the editor and allow it, and only then deploy a **new version**; sheet-import script: replace `Code.gs`, new version.
+- **To undo:** tick Pause booking and repair forward. The nightly copy can be switched off by deleting its trigger (Apps Script, clock icon).
 
 ## What's new in v7.3.4 - bookings, database rules and emails made safe
 - **Bookings go by what is saved now, not by an old screen.** Confirm all, Remove, Edit, Clear and adding someone look at the day again inside the save: a confirmed show stays confirmed, and a withdrawal that arrived while a window was open is never undone.

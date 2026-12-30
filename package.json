@@ -1,12 +1,12 @@
 {
   "name": "star-showbase",
   "private": true,
-  "version": "7.3.4",
+  "version": "7.3.5",
   "description": "Showbase / STAR Inventory asset system - Firebase + Google Sheets backup",
   "type": "module",
   "scripts": {
     "serve": "npx --yes http-server public -p 8765 -c-1",
-    "test:rules": "firebase emulators:exec --only firestore --project demo-showbase \"node tests/rules.test.mjs\"",
+    "test:rules": "firebase emulators:exec --only firestore --project demo-showbase \"node tests/rules.test.mjs && node tests/full_backup.emulator.cjs\"",
     "test:e2e": "python3 tests/e2e_demo.py",
     "test:shows": "node tests/shows_sync.test.cjs",
     "test:bundles": "node tests/bundles.test.cjs",
