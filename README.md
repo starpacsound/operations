@@ -17,12 +17,12 @@ Try it with no setup: open `public/index.html?demo` (offline sample data, quick 
 ## What's new in v7.3.4 - bookings, database rules and emails made safe
 - **Bookings go by what is saved now, not by an old screen.** Confirm all, Remove, Edit, Clear and adding someone look at the day again inside the save: a confirmed show stays confirmed, and a withdrawal that arrived while a window was open is never undone.
 - **Pause booking stops everyone, Admins too**, enforced by the database. Withdrawals and free days keep working; an Admin can untick it.
-- **Gear lists of hidden months are locked in the database.** Every list now carries its month; an Admin presses **Prepare gear lists** once (Settings › Release check).
+- **Gear lists of hidden months are locked in the database.** Every list now carries its month; an Admin presses **Prepare gear lists** once (Settings › Release check). A month is never guessed: a list whose show is gone or has no date is named there, and an Admin decides it.
 - **Nobody can blank or damage the shared stock list**, and a damaged line in a list is shown and can be put right instead of breaking the page.
 - **Only an Admin newly gives** Book people, Delete assets and the Activity Log. People who have them keep them.
 - **Booking emails:** each is claimed before it is sent and the booking is checked once more just before, so nobody is told twice or told something old. If Google stops half-way, the booker is told who to ask.
 - **A wrong phone clock no longer hides a booking or a withdrawal** from other screens and the Shows Sheet.
-- **Set-up, in this order:** tick Pause booking; upload the app files; publish `firestore.rules` and the 3 new indexes in `firestore.indexes.json` right after; paste `apps-script/shows/Code.gs` and `apps-script/Code.gs` (keep your own settings at the top) as a **new version**; press **Prepare gear lists**; check that Release check is green; untick Pause booking. Everyone closes and reopens the app.
+- **Set-up, in this order:** make the 3 new indexes in `firestore.indexes.json` and wait until they are Enabled; tick Pause booking; upload the app files; publish `firestore.rules` right after; paste `apps-script/shows/Code.gs` and `apps-script/Code.gs` (keep your own settings at the top) as a **new version**; press **Prepare gear lists**; check that Release check is green; untick Pause booking. Everyone closes and reopens the app.
 - **To undo:** never go back to an older version once months are prepared. Tick Pause booking and repair forward.
 
 ## What's new in v7.3 - hidden months are locked in the database, no double-booking

@@ -28,7 +28,7 @@
  */
 
 const CFG = {
-  FIREBASE_API_KEY: 'AIzaSyAraFqQWYbeAf1NoRikNpyBYF98rvyxjKo',
+  FIREBASE_API_KEY: 'YOUR-OWN-KEY-STAYS-IN-GOOGLE',
   FIREBASE_PROJECT_ID: 'starpac-audio',
   REQUIRE_ACTIVE_PROFILE: true,  // also check users/{uid}.status == 'active' in Firestore
   // Host (primary Admin) signs in with a username instead of an email. Must match public/js/config.js.
@@ -99,7 +99,7 @@ const TABS = {
 
 // ------------------------------------------------------------------ web app
 function doGet() {
-  return json_({ ok: true, service: 'showbase-sheets-backup', release: RELEASE });
+  return json_({ ok: true, service: 'showbase-sheets-backup', release: CFG.FIREBASE_API_KEY === 'YOUR-OWN-KEY-STAYS-IN-GOOGLE' ? 'no settings' : RELEASE });
 }
 
 function doPost(e) {

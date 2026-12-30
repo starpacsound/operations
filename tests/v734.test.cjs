@@ -61,6 +61,18 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
     B.setStamp(true, true); check("these rules: bookings too", has("loans") && has("bookings"));
     B.setStamp(false, false); check("unknown rules: none", !has("loans") && !has("bookings"));
 
+    // ---- Send the rest: the round goes with every request, and the counts are the true ones
+    {
+        const av = read("availability.js"), i = av.indexOf("const Summary = (() => {"), code = av.slice(i, av.indexOf("\n})();", i) + 6), asked = [], said = [], box = {};
+        let bad = 43;
+        const S = new Function("settings", "localStorage", "window", "store", "fetch", "renderAvailability", "nowMs", "toast", "plural", "friendlyError", "esc", code + "\nreturn Summary;")({ availability: { emailOnBooking: true } }, { getItem: k => box[k] || null, setItem: (k, v) => { box[k] = v; } },
+            { APP_CONFIG: { showsWebAppUrl: "u" } }, { mode: "cloud", getIdToken: async () => "t" }, async (u, o) => { const b = JSON.parse(o.body); asked.push(b); const n = b.retry ? Math.min(40, bad) : 0; bad -= n;
+                return { json: async () => ({ ok: true, sent: n, more: b.retry && bad > 0, ...(bad ? { failed: Array(Math.min(20, bad)).fill("P"), failedCount: bad } : {}) }) }; }, () => {}, () => 123, t => said.push(t), (n, w) => `${n} ${w}`, e => e.message, x => x);
+        await S.send("2027-05", 5); const kept = JSON.parse(box.sb_summary_left)["2027-05"];
+        check("summary: 43 refused addresses are said and kept as 43", /43 address/.test(said[0]) && /23 more/.test(said[0]) && kept.n === 43 && /43 person/.test(S.leftHtml("2027-05", true)));
+        await S.rest("2027-05"); check("summary: Send the rest goes on until all 43 are done", bad === 0 && asked.slice(1).length === 2 && asked.slice(1).every(b => b.retry === true && b.round === 123) && !JSON.parse(box.sb_summary_left)["2027-05"]);
+    }
+
     console.log(`${pass}/${all} v7.3.4 checks passed`);
     process.exit(pass === all ? 0 : 1);
 })();

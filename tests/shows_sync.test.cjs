@@ -541,6 +541,21 @@ db.avail[`m1_${M}`] = avail0;
   start(); for (let i = 0; i < 300; i++) { const id = "person" + String(i).padStart(22, "0"); db.users[id] = who(`p${i}@x.com`, "P" + i); db.bookings[id + "_" + m] = { uid: id, month: m, soft: [], conf: ["07"], withdrawn: [], shows: {}, updatedAt: "2026-12-01T00:00:00Z" }; }
   let times = 0; do { r = sum({}, mail()); times++; scriptCache.clear(); } while (r.more && times < 20);
   ok("summary: 300 people with long names of record: one each, and no part of the list too big to keep", mails.length === 303 && new Set(mails.map(x => x.to)).size === 303 && Object.values(props).every(v => v.length < 8000));
+  // 43 addresses Google refuses: the true number, and Send the rest reaches every one of them
+  const many = n => { start(); db.users = { co: db.users.co }; db.bookings = {}; for (let i = 0; i < n; i++) { const id = "person" + String(i).padStart(22, "0"); db.users[id] = who(`p${i}@x.com`, "P" + i); db.bookings[id + "_" + m] = { uid: id, month: m, soft: [], conf: ["07"], withdrawn: [], shows: {}, updatedAt: "2026-12-01T00:00:00Z" }; } };
+  const refuse = { MailApp: { getRemainingDailyQuota: () => 1000, sendEmail: () => { throw new Error("Invalid email"); } } }, goOn = (o, c) => { let x, n = 0, all = 0; do { x = sum(o, c); all += x.sent || 0; scriptCache.clear(); } while (x.more && ++n < 10); return { ...x, all }; };
+  many(43); r = goOn({}, refuse); ok("summary: 43 refused addresses are counted as 43, the names are a short list", r.failedCount === 43 && r.failed.length === 20);
+  r = goOn({ retry: true, round: 77 }, mail()); ok("summary: trying them again reaches all 43, not only the first 40", r.all === 43 && !r.failedCount && new Set(mails.map(x => x.to)).size === 43 && mails.length === 43);
+  many(43); goOn({}, refuse); let tries = 0; r = goOn({ retry: true, round: 78 }, { MailApp: { getRemainingDailyQuota: () => 1000, sendEmail: () => { tries++; throw new Error("Invalid email"); } } });
+  ok("summary: ...each is tried once a time, and it ends when they are refused again", tries === 43 && r.failedCount === 43 && !r.more);
+  r = goOn({ retry: true, round: 79 }, mail()); ok("summary: ...and a later try reaches them again", r.all === 43 && mails.length === 43);
+  many(43); goOn({}, refuse); r = sum({ retry: true }, mail()); ok("summary: an app from before (no round) still gets the first 40", r.sent === 40 && r.failedCount === 3);
+  // a booking that is only in the month's saved copy
+  start(); db.bookingMonths[m] = { by: "chg", mark: new Date().toISOString(), rows: Object.fromEntries(["m1", "m2", "m3"].map(u => [u, { ...db.bookings[u + "_" + m] }])) }; delete db.bookings["m2_" + m];
+  db.bookings["m3_" + m] = { ...db.bookings["m3_" + m], conf: ["09"], chg: new Date(0) };
+  r = sum({}, mail()); ok("summary: someone whose booking was deleted gets no email from the saved copy", r.ok && !mails.some(x => x.to === "two@x.com") && mails.some(x => x.to === "one@x.com") && r.left === 0 && !r.failed);
+  ok("summary: ...and the days in the email are the ones saved now", /9 May|May 09|09/.test((mails.find(x => x.to === "three@x.com") || {}).htmlBody.split("<li>")[1]) && !/May 07/.test((mails.find(x => x.to === "three@x.com") || {}).htmlBody));
+  delete db.bookingMonths[m];
   db.users = users0; scriptCache.clear();
 }
 

@@ -9,6 +9,8 @@
 // Settings shows the result, "Prepare months" (once, after the rules are in) and "Pause booking".
 // =====================================================================
 const Release = (() => {
+    // rules: the version this app needs. RULES_BEFORE: earlier ones, newest first: only to say in the panel which one is published now.
+    const RULES_BEFORE = ["rules-7-3-2"];
     const NEEDS = { rules: ["rules-7-3-4"], scripts: { shows: ["7.3.4"], backup: ["7.3.4", "7.3.5"], guides: ["7.3.2"], sheetimport: ["7.3.2", "7.3.5"] } };
     const cfg = k => String((window.APP_CONFIG && window.APP_CONFIG[k]) || "").trim();
     const app = k => String((settings.app && settings.app[k]) || "").trim();
@@ -20,8 +22,9 @@ const Release = (() => {
     ];
     const cloud = () => !!store && store.mode === "cloud";
     // "ok" | "old" | "away" (no answer) | "none" (not set up) | undefined (not asked yet)
-    let state = {}, asked = {}, gen = 0;
-    let lists = null;                     // Prepare gear lists: how many got their month
+    let state = {}, asked = {}, gen = 0, found = {};      // found: the version that answered (Release check shows it beside the one needed)
+    let lists = null;                     // Prepare gear lists: the totals before and after
+    let unclear = null;                   // gear lists an Admin has to look at: [{ id, title, date, why }]
     let busy = "", report = null;         // Prepare months: what it is doing, and what it found
 
     function askRules(again) {
@@ -30,8 +33,10 @@ const Release = (() => {
         const g = gen;
         const knows = name => store.getDoc("release", name).then(() => "ok", err => (err && err.code === "permission-denied" ? "old" : "away"));
         return asked.rules = knows(NEEDS.rules[0]).then(async v => {
-            const before = v === "old" ? await knows(STAMPED[0]) : v;       // the version before knows the time too, only not on bookings
-            if (g === gen) { state.rules = v; if (v === "away") asked.rules = null; remember(v, before === "ok"); }
+            let was = v === "ok" ? NEEDS.rules[0] : "";
+            if (v === "old") for (const name of RULES_BEFORE) if (await knows(name) === "ok") { was = name; break; }
+            const before = v === "old" ? (was ? "ok" : "old") : v;           // the version before knows the time too, only not on bookings
+            if (g === gen) { state.rules = v; found.rules = v === "away" ? "" : was || "?"; if (v === "away") asked.rules = null; remember(v, before === "ok"); }
             return v;
         });
     }
@@ -73,7 +78,7 @@ const Release = (() => {
         return asked[s.key] = (async () => {
             const ctl = typeof AbortController === "function" ? new AbortController() : null, timer = ctl ? setTimeout(() => ctl.abort(), 15000) : null;
             let v = "away";
-            try { const out = await (await fetch(url, { signal: ctl ? ctl.signal : undefined })).json(); if (out && out.ok) v = NEEDS.scripts[s.key].includes(out.release) ? "ok" : "old"; }
+            try { const out = await (await fetch(url, { signal: ctl ? ctl.signal : undefined })).json(); if (out && out.ok) { v = NEEDS.scripts[s.key].includes(out.release) ? "ok" : "old"; if (g === gen) found[s.key] = String(out.release || "?").slice(0, 20); } }
             catch (e) { /* no answer: that is not a wrong version */ }
             finally { clearTimeout(timer); }
             if (g === gen) { state[s.key] = v; if (v === "away") asked[s.key] = null; else if (s.stops) checked(v === "ok"); }
@@ -117,16 +122,18 @@ const Release = (() => {
 
     // ---------- Settings panel (Admins) ----------
     const LINE = { ok: ["ok", "✓", "matches this app"], old: ["bad", "✗", "is an older version"], away: ["warn", "!", "did not answer"], none: ["muted", "–", "not set up"] };
-    const line = (name, v, more) => { const [c, i, t] = LINE[v] || ["muted", "…", "checking"]; return `<li class="rc-${c}"><span class="rc-i">${i}</span> <b>${esc(name)}</b> ${t}${more && v === "old" ? `<span class="u-sub">${more}</span>` : ""}</li>`; };
+    const ver = v => v === "?" ? "an older version" : String(v).replace(/^rules-/, "").replace(/-/g, ".");
+    const versions = (need, got) => `<span class="u-sub">needs ${esc(need.map(ver).join(" or "))}${got ? ` · found ${esc(ver(got))}` : ""}</span>`;
+    const line = (name, v, more, vers) => { const [c, i, t] = LINE[v] || ["muted", "…", "checking"]; return `<li class="rc-${c}"><span class="rc-i">${i}</span> <b>${esc(name)}</b> ${t}${v === "none" ? "" : vers}${more && v === "old" ? `<span class="u-sub">${more}</span>` : ""}</li>`; };
     function linesHtml() {
         return `<ul class="rc-list"><li class="rc-ok"><span class="rc-i">✓</span> <b>App</b> version ${esc(typeof APP_VERSION === "string" ? APP_VERSION : "?")}</li>
-            ${line("Database rules", state.rules, "Booking, Publish and Hide wait until the new rules are published in Firebase.")}
-            ${SCRIPTS.map(s => line(s.name, state[s.key], s.stops ? "Booking, Publish and Hide wait until the new script is deployed." : "Paste the new script and deploy it as a new version. The app keeps working meanwhile.")).join("")}</ul>`;
+            ${line("Database rules", state.rules, "Booking, Publish and Hide wait until the new rules are published in Firebase.", versions(NEEDS.rules, found.rules))}
+            ${SCRIPTS.map(s => line(s.name, state[s.key], s.stops ? "Booking, Publish and Hide wait until the new script is deployed." : "Paste the new script and deploy it as a new version. The app keeps working meanwhile.", versions(NEEDS.scripts[s.key], found[s.key]))).join("")}</ul>`;
     }
     const monthsAheadFrom = () => { const out = [], last = addMonths(thisMonth(), monthsAhead() - 1); for (let m = thisMonth() > PUBLISH_FROM ? thisMonth() : PUBLISH_FROM; m <= last; m = addMonths(m, 1)) out.push(m); return out; };
     function reportHtml() {
         if (busy) return `<p class="muted small" id="rc-busy">${esc(busy)}</p>`;
-        if (lists) return `<div class="rc-report"><p><b>✓ ${lists.n ? `${plural(lists.n, "gear list")} got ${lists.n === 1 ? "its" : "their"} month.` : "Every gear list already had its month."}</b> Nothing else on them was changed.</p></div>`;
+        if (lists) return `<div class="rc-report"><p><b>${lists.odd ? "!" : "✓"} ${plural(lists.all, "gear list")}: ${lists.before} had a month or need none before, ${lists.after} have now${lists.odd ? `, ${lists.odd} to look at` : ""}.</b> Nothing else on them was changed.</p></div>`;
         if (!report) return "";
         const r = report, sum = k => r.months.reduce((n, x) => n + x[k], 0), before = sum("before"), after = sum("after"), twice = r.months.flatMap(x => x.twice);
         return `<div class="rc-report"><p><b>${before === after ? "✓" : "✗"} ${plural(before, "booked day")} before, ${after} after.</b> ${before === after ? "Nothing was changed or lost." : "These should be the same unless someone booked meanwhile. Press Prepare months once more, and if they still differ, press Pause booking and ask for help."}</p>
@@ -142,19 +149,25 @@ const Release = (() => {
                 <button type="button" class="btn btn-sm ${gearMonthsOn() ? "" : "btn-primary"}" id="rc-lists" ${busy ? "disabled" : ""}>Prepare gear lists</button>
                 <button type="button" class="btn btn-sm" id="rc-prepare" ${busy ? "disabled" : ""}>Prepare months</button></div>
             ${gearMonthsOn() ? "" : `<p class="warn-tag" id="rc-lists-due">One step is left: press <b>Prepare gear lists</b>. Until then Members can't open their gear lists.</p>`}
+            <div id="rc-unclear">${unclearHtml()}</div>
             <p class="muted small">Press <b>Prepare months</b> once after an upload that says so. It counts the bookings from January 2027 on, gives every booked show its place so nobody can be put on two shows on one day, and lists anyone who already is. It changes no booking.</p>
             <div id="rc-report">${reportHtml()}</div>
             <label class="switch-row"><input type="checkbox" id="rc-pause" ${paused ? "checked" : ""}><span><b>Pause booking</b><span class="u-sub">Nobody, Admins included, can add or change shows, calls and bookings, publish or hide until this is unticked. The database keeps to it too. People can still look things up, mark their free days, withdraw and sign gear in and out.</span></span></label>
         </div>`;
     }
-    const repaint = () => { const l = $("rc-lines"), r = $("rc-report"), b = $("rc-prepare"), g = $("rc-lists"), due = $("rc-lists-due"); if (g) g.disabled = !!busy; if (due && gearMonthsOn()) due.remove(); if (l) l.innerHTML = linesHtml(); if (r) r.innerHTML = reportHtml(); if (b) b.disabled = !!busy; };
+    const repaint = () => { const u = $("rc-unclear"); if (u) u.innerHTML = unclearHtml(); const l = $("rc-lines"), r = $("rc-report"), b = $("rc-prepare"), g = $("rc-lists"), due = $("rc-lists-due"); if (g) g.disabled = !!busy; if (due && gearMonthsOn()) due.remove(); if (l) l.innerHTML = linesHtml(); if (r) r.innerHTML = reportHtml(); if (b) b.disabled = !!busy; };
     async function checkAll(again) {
         await Promise.all([askRules(again), ...SCRIPTS.map(s => askScript(s, again))].map(p => p.then(repaint, repaint)));
     }
     function bindPanel() {
         if (!$("rc-panel")) return;
-        checkAll(false);
-        $("rc-again").addEventListener("click", () => { state = {}; repaint(); checkAll(true); });
+        checkAll(false); loadUnclear();
+        $("rc-unclear").addEventListener("click", e => {
+            const b = e.target.closest("[data-rc-use],[data-rc-keep]"); if (!b) return;
+            const id = b.dataset.rcUse || b.dataset.rcKeep, box = b.closest("[data-rc-list]").querySelector("[data-rc-month]");
+            decideList(id, b.dataset.rcUse ? box.value || "-" : "");
+        });
+        $("rc-again").addEventListener("click", () => { state = {}; found = {}; repaint(); checkAll(true); });
         $("rc-prepare").addEventListener("click", () => { lists = null; prepare(); });
         $("rc-lists").addEventListener("click", prepareLists);
         $("rc-pause").addEventListener("change", async e => {
@@ -181,29 +194,84 @@ const Release = (() => {
         busy = ""; repaint();
     }
     // v7.3.4: gives every gear list its month (the show's own; "" for an ordinary sign-out), so the database can keep the lists of hidden months from
-    // Members. Changes nothing else on a list. Safe to press again: lists that have their month are left alone. Works while booking is paused.
+    // Members. Changes nothing else on a list. Safe to press again. Works while booking is paused.
+    // A month is never guessed: a list whose show is gone or has no date, and with no usable date of its own, is left exactly as it is. Its number goes on a
+    // list in settings/app (gearUnclear; numbers only, because everybody reads that record), and an Admin gives it a month or keeps it for Admins and
+    // bookers (gearKept). Only when every list is decided does the app call it finished (gearMonths).
+    const okMonth = m => typeof m === "string" && /^20\d\d-(0[1-9]|1[0-2])$/.test(m);
+    const okDay = d => typeof d === "string" && /^20\d\d-\d\d-\d\d$/.test(d) && !isNaN(Date.parse(d + "T00:00:00Z")) && new Date(d + "T00:00:00Z").toISOString().slice(0, 10) === d;
+    const listDone = s => s.jobId ? okMonth(s.month) : typeof s.month === "string";
+    // The list's month, or null when it can't be known. job: the show it belongs to (null = gone).
+    const monthOf = (s, job) => !s.jobId ? "" : job && okDay(job.date) ? job.date.slice(0, 7) : job && okMonth(job.month) ? job.month : !job && okDay(s.showDate) ? s.showDate.slice(0, 7) : null;
+    const known = k => { const l = settings.app && settings.app[k]; return Array.isArray(l) ? l : []; };
+    const MANY = 300;                      // numbers kept in the record; more than that are found again by pressing the button once more
+    // change(app) => { odd, kept, more }: worked out from the record as it is at that moment, so two Admins at once don't undo each other
+    async function saveLists(change) {
+        let data = null;
+        await commitOps([{ op: "read", reads: [["settings", "app"]], build: ([d]) => {
+            const c = change(d || {});
+            data = { gearUnclear: c.odd.slice(0, MANY), gearMore: c.more || c.odd.length > MANY, gearKept: c.kept.slice(0, 1000), gearMonths: !c.odd.length && !c.more, updatedBy: myEmail(), updatedAt: nowIso() };
+            return [{ op: "merge", col: "settings", id: "app", data }];
+        } }]);
+        settings.app = { ...(settings.app || {}), ...data };
+    }
+    const whyOdd = (s, job) => job ? "its show has no usable date" : "its show was deleted, and the list has no usable date";
+    async function describe(id) {
+        const s = await store.getDoc("shows", id);
+        if (!s || listDone(s)) return null;           // put right or deleted meanwhile
+        const job = s.jobId ? await store.getDoc("jobs", s.jobId) : null, m = monthOf(s, job);
+        return { id, title: s.title || "No name", date: okDay(s.showDate) ? fmtDate(s.showDate) : "", month: m || "", why: m === null ? whyOdd(s, job) : "the database refused to save it: something else on it is damaged" };
+    }
+    async function loadUnclear() {
+        const ids = known("gearUnclear");
+        if (!isAdmin() || !ids.length) { unclear = null; return; }
+        try { unclear = (await Bundles.inGroups(ids.slice(0, 50), describe)).filter(Boolean); } catch (er) { unclear = null; }
+        repaint();
+    }
+    function unclearHtml() {
+        const n = known("gearUnclear").length;
+        if (!n) return "";
+        return `<div class="rc-report"><p class="warn-tag">${plural(n, "gear list")} to look at. Members can't open their gear lists until each one is decided.</p>${!unclear ? `<p class="muted small">Loading them…</p>` : `<ul class="small">${unclear.map(u => `<li data-rc-list="${esc(u.id)}"><b>${esc(u.title)}</b>${u.date ? ` · ${esc(u.date)}` : ""}: ${esc(u.why)}.
+                <span class="toolbar"><input type="month" class="filter-input" data-rc-month aria-label="Month of ${esc(u.title)}" value="${esc(u.month)}"><button type="button" class="btn btn-sm" data-rc-use="${esc(u.id)}">Use this month</button>
+                <button type="button" class="btn btn-sm" data-rc-keep="${esc(u.id)}">Keep it for Admins and bookers only</button></span></li>`).join("")}</ul>${n > unclear.length ? `<p class="muted small">Press Prepare gear lists again after these to see the others.</p>` : ""}`}</div>`;
+    }
+    // month "" = it stays as it is, seen by Admins and bookers only
+    async function decideList(id, month) {
+        if (busy || !isAdmin()) return;
+        if (month && !okMonth(month)) return toast("Choose the month first.", "err");
+        try {
+            if (month) await commitOps([{ op: "read", reads: [["shows", id]], build: ([d]) => !d || listDone(d) ? [] : [{ op: "update", col: "shows", id, data: { month } }] }]);
+            const arr = l => Array.isArray(l) ? l : [];
+            await saveLists(d => ({ odd: arr(d.gearUnclear).filter(x => x !== id), kept: month ? arr(d.gearKept) : uniq([...arr(d.gearKept), id]), more: !!d.gearMore }));
+            const left = known("gearUnclear");
+            unclear = (unclear || []).filter(u => u.id !== id);
+            toast(left.length ? `Saved. ${plural(left.length, "gear list")} left.` : settings.app.gearMore ? "Saved. There were more than fit here: press Prepare gear lists again." : "Saved. All gear lists are prepared.");
+        } catch (er) { toast(friendlyError(er) + (/permission-denied/.test(String((er && er.code) || "")) ? " This list is damaged: keep it for Admins and bookers only." : ""), "err", 10000); }
+        repaint();
+    }
     async function prepareLists() {
         if (busy || !isAdmin()) return;
         if (await askRules(true) !== "ok") return toast("Publish the new database rules first (Release check shows a red line).", "err");
         busy = "Reading the gear lists…"; lists = null; repaint();
         try {
-            const todo = (await store.getAll("shows")).filter(s => typeof s.month !== "string"), days = new Map();
-            const odd = [], refused = er => /permission-denied/.test(String((er && er.code) || ""));
+            const every = await store.getAll("shows"), kept = known("gearKept").filter(id => every.some(s => s.id === id && !listDone(s)));
+            const todo = every.filter(s => !listDone(s) && !kept.includes(s.id)), jobs = new Map();
+            const refused = er => /permission-denied/.test(String((er && er.code) || "")), odd = [];
             const ids = uniq(todo.filter(s => s.jobId).map(s => s.jobId));
-            (await Bundles.inGroups(ids, id => store.getDoc("jobs", id))).forEach((j, i) => { if (j && j.date) days.set(ids[i], j.month || j.date.slice(0, 7)); });
-            for (let i = 0; i < todo.length; i += 10) {
-                const give = part => commitOps(part.map(s => ({ op: "read", reads: [["shows", s.id]], build: ([d]) => !d || typeof d.month === "string" ? []
-                    : [{ op: "update", col: "shows", id: s.id, data: { month: d.jobId ? days.get(d.jobId) || String(d.showDate || d.signedOutAt || "2026-01").slice(0, 7) : "" } }] })));
-                const part = todo.slice(i, i + 10);
-                // a list the database refuses (damaged, from long ago) never holds up the others: they go one by one, and it is named
-                try { await give(part); } catch (er) { if (!refused(er)) throw er; for (const s of part) { try { await give([s]); } catch (e) { if (!refused(e)) throw e; odd.push(`${s.title || "No name"}${s.showDate ? ` (${fmtDate(s.showDate)})` : ""}`); } } }
-                busy = `Gear lists: ${Math.min(i + 10, todo.length)} of ${todo.length}`; repaint();
+            (await Bundles.inGroups(ids, id => store.getDoc("jobs", id))).forEach((j, i) => jobs.set(ids[i], j));
+            const sure = todo.filter(s => { const m = monthOf(s, jobs.get(s.jobId)); if (m === null) odd.push(s.id); return m !== null; });
+            for (let i = 0; i < sure.length; i += 10) {
+                const give = part => commitOps(part.map(s => ({ op: "read", reads: [["shows", s.id]], build: ([d]) => { const m = d && !listDone(d) ? monthOf(d, jobs.get(d.jobId)) : null; return m === null ? [] : [{ op: "update", col: "shows", id: s.id, data: { month: m } }]; } })));
+                const part = sure.slice(i, i + 10);
+                // a list the database refuses (damaged, from long ago) never holds up the others: they go one by one
+                try { await give(part); } catch (er) { if (!refused(er)) throw er; for (const s of part) { try { await give([s]); } catch (e) { if (!refused(e)) throw e; odd.push(s.id); } } }
+                busy = `Gear lists: ${Math.min(i + 10, sure.length)} of ${sure.length}`; repaint();
             }
-            await commitOps([{ op: "merge", col: "settings", id: "app", data: { gearMonths: true, updatedBy: myEmail(), updatedAt: nowIso() } }]);
-            settings.app = { ...(settings.app || {}), gearMonths: true };
-            lists = { n: todo.length - odd.length };
-            if (odd.length) toast(`Gear lists prepared, except ${plural(odd.length, "damaged list")} that only Admins and bookers still see: ${odd.slice(0, 5).join(", ")}`, "err", 15000);
+            await saveLists(() => ({ odd, kept, more: false }));
+            lists = { all: every.length, before: every.length - todo.length, after: every.length - odd.length, odd: odd.length };
+            if (odd.length) toast(`${plural(odd.length, "gear list")} could not be given a month for certain. They are named in Release check: decide each one there.`, "err", 15000);
             else toast("Gear lists prepared");
+            busy = ""; await loadUnclear();
         } catch (er) { toast(`Stopped part-way, nothing is lost: ${friendlyError(er)} Press Prepare gear lists again to finish.`, "err", 10000); }
         busy = ""; repaint();
     }
@@ -215,6 +283,6 @@ const Release = (() => {
         }
         return open.length;
     }
-    return { start, guard, stampReady, stampRefused, copiesOn, booksStamped, panelHtml, bindPanel, checkAll, prepare, prepareLists, rulesOk: () => state.rules === "ok", states: () => ({ ...state }),
-        reset() { gen++; state = {}; asked = {}; busy = ""; report = null; lists = null; } };
+    return { start, guard, stampReady, stampRefused, copiesOn, booksStamped, panelHtml, bindPanel, checkAll, prepare, prepareLists, loadUnclear, decideList, rulesOk: () => state.rules === "ok", states: () => ({ ...state }),
+        reset() { gen++; state = {}; asked = {}; found = {}; busy = ""; report = null; lists = null; unclear = null; } };
 })();

@@ -677,9 +677,10 @@ const Summary = (() => {
         if (busy) return;
         busy = true; renderAvailability();
         let sent = 0, out = null;
+        const round = nowMs();        // one press of the button: the script tries each refused address once in it
         try {
             for (let i = 0; i < 20; i++) {          // up to 40 people a request, so the script never runs out of time
-                out = await post({ action: "summary", month: m, run, ...(retry && !i ? { retry: true } : {}) });
+                out = await post({ action: "summary", month: m, run, ...(retry ? { retry: true, round } : {}) });
                 if (!out || !out.ok) throw new Error((out && out.error) || "The Shows script did not answer.");
                 if (out.demo) { toast("Demo: no emails are sent. In the real app each booked person gets one email."); keep(m, null); break; }
                 sent += out.sent || 0;
@@ -691,8 +692,9 @@ const Summary = (() => {
                 else if (out.left) { keep(m, { run, n: out.left, names: (out.names || []).slice(0, 12) }); toast(`${plural(sent, "summary email")} sent. ${plural(out.left, "person")} not emailed: Google's daily limit is used up. Send the rest tomorrow.`, "err", 10000); }
                 else {
                     const bad = Array.isArray(out.failed) ? out.failed : [], unsure = Array.isArray(out.unsure) ? out.unsure : [];
-                    keep(m, bad.length ? { run, n: bad.length, names: bad.slice(0, 12), bad: true } : null);
-                    toast(`${plural(sent, "summary email")} sent${bad.length ? `. Google refused ${plural(bad.length, "address")}: ${bad.join(", ")}` : ""}${unsure.length ? `. Not sure about ${unsure.join(", ")}: Google stopped in the middle, so it is not sent again. Please ask them` : ""}`, bad.length || unsure.length ? "err" : undefined, bad.length || unsure.length ? 15000 : undefined);
+                    const nBad = +out.failedCount || bad.length, nUnsure = +out.unsureCount || unsure.length, who = (l, n) => l.join(", ") + (n > l.length ? ` and ${n - l.length} more` : "");      // the names are a short list, the counts are not
+                    keep(m, nBad ? { run, n: nBad, names: bad.slice(0, 12), bad: true } : null);
+                    toast(`${plural(sent, "summary email")} sent${nBad ? `. Google refused ${plural(nBad, "address")}: ${who(bad, nBad)}` : ""}${nUnsure ? `. Not sure about ${who(unsure, nUnsure)}: Google stopped in the middle, so it is not sent again. Please ask them` : ""}`, bad.length || unsure.length ? "err" : undefined, bad.length || unsure.length ? 15000 : undefined);
                 }
             }
         } catch (er) {

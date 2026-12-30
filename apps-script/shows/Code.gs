@@ -15,7 +15,7 @@
  */
 
 const CFG = {
-  FIREBASE_API_KEY: 'AIzaSyAraFqQWYbeAf1NoRikNpyBYF98rvyxjKo',
+  FIREBASE_API_KEY: 'YOUR-OWN-KEY-STAYS-IN-GOOGLE',
   FIREBASE_PROJECT_ID: 'starpac-audio',
   APP_URL: 'https://starpacsound.github.io/operations/',                       // e.g. https://<you>.github.io/<repo>/  (link in emails)
   USERNAME_DOMAIN: 'showbase.local', // username logins (host) have no real mailbox - never emailed
@@ -47,7 +47,7 @@ const SKEW_MS = 10 * 60 * 1000;          // clocks a few minutes off: re-check d
 const CHG_SKEW_MS = 12 * 60 * 1000;      // the same for bookings, whose saves carry the database's own time (chg): only the copy's mark can be off
 
 // ------------------------------------------------------------------ web app (called by the app)
-function doGet() { return json_({ ok: true, service: 'showbase-shows', release: RELEASE }); }
+function doGet() { return json_({ ok: true, service: 'showbase-shows', release: CFG.FIREBASE_API_KEY === 'YOUR-OWN-KEY-STAYS-IN-GOOGLE' ? 'no settings' : RELEASE }); }
 
 // { action: "sync", idToken, months: ["2026-11"], notices: [{ uid, month, day, now, t }] }   (t: when the app made the notice; apps before v6.6 leave it out)
 function doPost(e) {
@@ -669,11 +669,12 @@ function bookingLine_(uid, m, day, now, jobs) {
 // properties: "being sent" before the email, "sent" after it. Asking again (a lost reply, or "Send the rest" the next day) reaches only those
 // still waiting; retry also tries the addresses Google refused. Nobody can know about an email that was stopped in the middle, so it is never
 // sent again: the reply names that person.
-// Answers { ok, sent, more, left, names, failed, unsure, hidden }: more = ask again straight away; left / names = not emailed, the daily limit is
-// used up; failed / unsure = names; hidden = the month was hidden on the way, so it stopped.
+// round = one press of "Send the rest": an address refused in this round is not tried again in it, so asking again goes on with the others.
+// Answers { ok, sent, more, left, names, failed, failedCount, unsure, unsureCount, hidden }: more = ask again straight away; left / names = not emailed,
+// the daily limit is used up; failed / unsure = names (at most 20, the count is the true number); hidden = the month was hidden on the way, so it stopped.
 const SUMMARY_AT_ONCE_ = 40, SUMMARY_PARTS_ = 8;
 function summary_(me, body) {
-  const m = String(body.month || ''), run = Math.floor(+body.run) || 0, av = (me.perm && me.perm.avail) || {};
+  const m = String(body.month || ''), run = Math.floor(+body.run) || 0, round = Math.floor(+body.round) || 0, av = (me.perm && me.perm.avail) || {};
   if (!(me.role === 'Admin' || (me.role === 'Co-Admin' && av.book === true && av.publish === true))) throw new Error('Not allowed');
   if (!realMonth_(m) || !run) throw new Error('Unknown month');
   if (monthHidden_(m, fsGet_('settings/app') || {})) throw new Error('That month is hidden');
@@ -696,21 +697,25 @@ function summary_(me, body) {
     const mark = function (uid, st) { const i = partOf(uid); if (st) parts[i][uid] = st; else delete parts[i][uid]; props.setProperty(key + '_' + i, JSON.stringify({ run: run, st: parts[i] })); };
     const data = monthData_(m), now = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
     const names = function (list) { return list.slice(0, 20).map(function (x) { return nameOf_(x.u); }); };
-    const everyone = Object.keys(data.states).map(function (uid) {
-      const days = data.states[uid].split('').map(function (st, i) { return { day: i + 1, st: st }; })
+    const daysOf = function (states) {
+      return states.split('').map(function (st, i) { return { day: i + 1, st: st }; })
         .filter(function (x) { return (x.st === 'S' || x.st === 'C') && m + '-' + ('0' + x.day).slice(-2) >= now; });
-      return { uid: uid, u: data.users[uid], days: days };
+    };
+    const everyone = Object.keys(data.states).map(function (uid) {
+      return { uid: uid, u: data.users[uid], days: daysOf(data.states[uid]) };
     }).filter(function (x) {
       const mail = x.u && String(x.u.email || '');
       return x.days.length && mail && /@/.test(mail) && !mail.toLowerCase().endsWith('@' + CFG.USERNAME_DOMAIN) && x.uid !== me.uid;
     });
+    // "f" = refused; with a number: in which round of trying again
+    const refused = body.retry === true && round ? 'f' + round.toString(36) : 'f';
     // Only one run at a time gets here (the lock), so "being sent" now means that an earlier one was stopped in the middle.
     everyone.forEach(function (x) { if (stateOf(x.uid) === 's') mark(x.uid, 'u'); });
-    const due = everyone.filter(function (x) { const st = stateOf(x.uid); return !st || (st === 'f' && body.retry === true); });
+    const due = everyone.filter(function (x) { const st = stateOf(x.uid); return !st || (st.charAt(0) === 'f' && body.retry === true && !(round && st === refused)); });
     const answer = function (o) {
-      const bad = everyone.filter(function (x) { return stateOf(x.uid) === 'f'; }), un = everyone.filter(function (x) { return stateOf(x.uid) === 'u'; });
-      if (bad.length) o.failed = names(bad);
-      if (un.length) o.unsure = names(un);
+      const bad = everyone.filter(function (x) { return stateOf(x.uid).charAt(0) === 'f'; }), un = everyone.filter(function (x) { return stateOf(x.uid) === 'u'; });
+      if (bad.length) { o.failed = names(bad); o.failedCount = bad.length; }
+      if (un.length) { o.unsure = names(un); o.unsureCount = un.length; }
       return o;
     };
     if (!due.length) return answer({ ok: true, sent: 0, left: 0, names: [] });
@@ -724,20 +729,24 @@ function summary_(me, body) {
       const u = mayTell_(x.uid);
       if (!u || !/@/.test(String(u.email || ''))) { x.gone = true; continue; }
       if (MailApp.getRemainingDailyQuota() < 1) { stop = true; break; }
+      // The list of people comes from the month's saved copy, which can still hold a booking that was deleted. The days in the email are the ones
+      // saved now (2 reads for each email).
+      const days = daysOf(docStates_(monthDoc_(x.uid + '_' + m), daysIn_(m)));
+      if (!days.length) { x.gone = true; continue; }
       mark(x.uid, 's');
       try {
         MailApp.sendEmail({
           to: u.email,
-          subject: 'Your bookings for ' + title + ' (' + x.days.length + ')',
+          subject: 'Your bookings for ' + title + ' (' + days.length + ')',
           htmlBody: '<p>Hi ' + html_(u.displayName || '') + ',</p><p>' + title + ' is published. Your bookings:</p><ul>' +
-            x.days.map(function (d) { return bookingLine_(x.uid, m, d.day, d.st, jobs); }).join('') + '</ul>' +
+            days.map(function (d) { return bookingLine_(x.uid, m, d.day, d.st, jobs); }).join('') + '</ul>' +
             (CFG.APP_URL ? '<p><a href="' + html_(CFG.APP_URL) + '#availability">Open your availability</a></p>' : '') +
             '<p style="color:#888">Sent automatically by Showbase.</p>'
         });
       } catch (err) {
         console.warn('Summary email not sent: ' + ((err && err.message) || err));
         if (MailApp.getRemainingDailyQuota() < 1) { mark(x.uid, ''); stop = true; break; }
-        x.sent = true; mark(x.uid, 'f');                 // an address Google refuses: named in the reply, tried again only when asked
+        x.sent = true; mark(x.uid, refused);                 // an address Google refuses: named in the reply, tried again only when asked
         continue;
       }
       sent++; x.sent = true; mark(x.uid, '1');
