@@ -161,19 +161,40 @@ jobs:
     # cancelled, never for a pull request, and only from the main branch (W7).
     if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (needs.small.result == 'success' && needs.rules.result == 'success' && (needs.walk.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_even_if_tests_fail))) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.try1.outputs.page_url || steps.try2.outputs.page_url || steps.try3.outputs.page_url || steps.try4.outputs.page_url }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: public
-      - id: deployment
+      # GitHub sometimes can't find the package it stored a moment before ("No artifacts named github-pages were found",
+      # actions/deploy-pages issue 451). So only this last step is tried again, up to four times. The upload itself must not be
+      # repeated: two packages with the same name in one run stop the publish too.
+      - id: try1
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - if: ${{ steps.try1.outcome == 'failure' }}
+        run: sleep 10
+      - id: try2
+        if: ${{ steps.try1.outcome == 'failure' }}
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - if: ${{ steps.try1.outcome == 'failure' && steps.try2.outcome == 'failure' }}
+        run: sleep 40
+      - id: try3
+        if: ${{ steps.try1.outcome == 'failure' && steps.try2.outcome == 'failure' }}
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - if: ${{ steps.try1.outcome == 'failure' && steps.try2.outcome == 'failure' && steps.try3.outcome == 'failure' }}
+        run: sleep 120
+      - id: try4
+        if: ${{ steps.try1.outcome == 'failure' && steps.try2.outcome == 'failure' && steps.try3.outcome == 'failure' }}
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
