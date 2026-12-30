@@ -212,6 +212,7 @@ root.bin = true; run("nightlyFullBackup()"); check("the folder thrown away by mi
 if (part !== "small") {
 // ------------------------------------------------ 20,000 assets in 40 stock groups
 wipe(); drive.subs.length = 0; triggers.length = 0; Object.keys(props).forEach(k => { delete props[k]; }); says = []; logins = []; refuse = between = null; night(1);
+run("FULL_.READS = 15000; FULL_.WRITES = 12000");      // the real limits again: the first half of these checks changes them
 const at = T(-2).toISOString(), G = 40, size = g => g === 17 ? 200 : g === 1 ? 800 : 500, big = {}, list = { "invMeta/changes": { seq: 9, bundles: {}, recent: [], updatedAt: at } };
 for (let g = 1; g <= G; g++) { const items = {}; for (let i = 1; i <= size(g); i++) { const a = { category: "C" + g, model: `M${g}-${i}`, updatedAt: at }; items[`a${g}-${i}`] = a; big[`inventory/a${g}-${i}`] = a; } list["invBundles/g" + g] = { v: 3, items }; list["invMeta/changes"].bundles["g" + g] = { v: 3, n: size(g) }; }
 const groupsIn = () => Object.entries(list).forEach(([k, v]) => put({ [k]: v }));
