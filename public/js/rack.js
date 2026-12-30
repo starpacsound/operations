@@ -64,6 +64,13 @@ function curRound() {
     if (!open.length) return null;
     return open.find(r => r.id === selectedRound) || open[0];
 }
+// The round a check report about this asset belongs to. The open rounds are only on this device once Inventory Check was opened; from another
+// page they are asked for now (1 read), so the report still counts in its round. No answer: the report goes without a round.
+async function roundOf(a) {
+    if (listOn.has("audits")) return curRound();
+    try { return (await store.getAll("audits", { where: [["status", "==", "open"]] })).find(r => r.scopeType === "item" ? inItemScope(a, r.category, r.model) : inVenue(a, r.venue)) || null; }
+    catch (e) { console.warn("Open rounds:", e && e.code); return null; }
+}
 const inVenue = (a, venue) => (dv(a.itemSpace) || UNASSIGNED) === venue && !RETIRED.includes(a.condition);
 // v5.17: a round covers either one venue (Item Space) or one item: a category, or a single model inside it, wherever it is stored.
 const inItemScope = (a, cat, model) => a.category === cat && (!model || subKeyOf(a) === model) && !RETIRED.includes(a.condition);
@@ -1241,7 +1248,7 @@ function openDiscrepancy(id) {
                 }
                 if (!Object.keys(proposed).length) return err("Change at least one field, or tick “I can't find this asset”.");
                 const id = store.newId("discrepancies");
-                const r = curRound();
+                const r = await roundOf(a);
                 try {
                     await commitOps([
                         { op: "set", col: "discrepancies", id, data: {

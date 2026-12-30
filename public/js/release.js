@@ -10,8 +10,8 @@
 // =====================================================================
 const Release = (() => {
     // rules: the version this app needs. RULES_BEFORE: earlier ones, newest first: only to say in the panel which one is published now.
-    const RULES_BEFORE = ["rules-7-3-4", "rules-7-3-2"];
-    const NEEDS = { rules: ["rules-7-3-5"], scripts: { shows: ["7.3.4"], backup: ["7.3.5"], guides: ["7.3.2"], sheetimport: ["7.3.5"] } };
+    const RULES_BEFORE = ["rules-7-3-5", "rules-7-3-4", "rules-7-3-2"];
+    const NEEDS = { rules: ["rules-7-3-6"], scripts: { shows: ["7.3.4"], backup: ["7.3.5"], guides: ["7.3.2"], sheetimport: ["7.3.5"] } };
     const cfg = k => String((window.APP_CONFIG && window.APP_CONFIG[k]) || "").trim();
     const app = k => String((settings.app && settings.app[k]) || "").trim();
     const SCRIPTS = [
@@ -36,20 +36,21 @@ const Release = (() => {
             let was = v === "ok" ? NEEDS.rules[0] : "";
             if (v === "old") for (const name of RULES_BEFORE) if (await knows(name) === "ok") { was = name; break; }
             const before = v === "old" ? (was ? "ok" : "old") : v;           // earlier versions know the time too, the oldest only not on bookings
-            if (g === gen) { state.rules = v; found.rules = v === "away" ? "" : was || "?"; if (v === "away") asked.rules = null; remember(v, before === "ok", BOOKS.includes(was)); }
+            if (g === gen) { state.rules = v; found.rules = v === "away" ? "" : was || "?"; if (v === "away") asked.rules = null; remember(v, before === "ok", was); }
             return v;
         });
     }
     // Once this device has seen the new rules it remembers since when (no more asking for saves): the database's own time then goes on
     // records people keep a copy of (bundles.js watchKept), and a week later, when no older app can be about, copies are used.
-    const BOOKS = ["rules-7-3-4", ...NEEDS.rules], STAMPED = ["rules-7-3-2", ...BOOKS];      // every version of the rules that knows that time (BOOKS: on bookings too)
+    const BOOKS = ["rules-7-3-4", "rules-7-3-5", ...NEEDS.rules], STAMPED = ["rules-7-3-2", ...BOOKS];      // every version of the rules that knows that time (BOOKS: on bookings too)
     const SEEN = "sb_rules_seen", WEEK = 7 * 24 * 3600 * 1000;
     function seenSince() { try { const v = JSON.parse(localStorage.getItem(SEEN) || "null"); return v && STAMPED.includes(v.r) ? +v.at || 0 : 0; } catch (e) { return 0; } }
     const booksSeen = () => { try { const v = JSON.parse(localStorage.getItem(SEEN) || "null"); return !!v && BOOKS.includes(v.r); } catch (e) { return false; } };
-    function remember(v, stamped, books) {
+    function remember(v, stamped, was) {       // was = the rules that answered
         if (v === "away") return;
+        const books = BOOKS.includes(was);
         try {
-            if (books && !(seenSince() && booksSeen())) localStorage.setItem(SEEN, JSON.stringify({ r: v === "ok" ? NEEDS.rules[0] : "rules-7-3-4", at: seenSince() || Date.now() }));
+            if (books && !(seenSince() && booksSeen())) localStorage.setItem(SEEN, JSON.stringify({ r: was, at: seenSince() || Date.now() }));
             if (v === "old" && !stamped) localStorage.removeItem(SEEN);
         } catch (e) { /* storage blocked: asked again next time */ }
         Bundles.setStamp(stamped, books);

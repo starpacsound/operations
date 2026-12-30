@@ -4,7 +4,7 @@
 #   2. Database rules: tests/rules.test.mjs against the Firestore emulator.
 #   3. Walk-through: tests/e2e_demo.py clicks through the whole app in a real browser, in demo mode
 #      (includes the Guides pages and Import from Google Sheet), then tests/e2e_v70.py does the same for crew roles,
-#      colours, hidden months, show status and the v7.1.1 fixes, and tests/e2e_v73.py, tests/e2e_v732.py, tests/e2e_controls.py and tests/e2e_daily.py for v7.2 and v7.3.
+#      colours, hidden months, show status and the v7.1.1 fixes, and tests/e2e_v73.py, tests/e2e_v732.py, tests/e2e_v736.py, tests/e2e_controls.py and tests/e2e_daily.py for v7.2 and v7.3.
 # Every tool below is pinned to one exact version (W4), so a change made elsewhere can't alter or break a release.
 # The three run side by side. If any of them fails, the site is NOT published and the version that was live stays
 # live. The run shows a red cross under the Actions tab; the walk-through's report can be downloaded there
@@ -98,7 +98,7 @@ jobs:
   walk:
     name: Walk-through in demo mode (whole app, Guides and Sheet import included)
     runs-on: ubuntu-latest
-    timeout-minutes: 110      # more than all the tries below together (release_gate.test.cjs adds them up)
+    timeout-minutes: 125      # more than all the tries below together (release_gate.test.cjs adds them up)
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -132,6 +132,7 @@ jobs:
             if timeout 300 python tests/e2e_v70.py "http://127.0.0.1:8766/index.html?demo" > "e2e-v70-attempt-$attempt.log" 2>&1 \
               && timeout 300 python tests/e2e_v73.py "http://127.0.0.1:8766/index.html?demo" >> "e2e-v70-attempt-$attempt.log" 2>&1 \
               && timeout 300 python tests/e2e_v732.py "http://127.0.0.1:8766/index.html?demo" >> "e2e-v70-attempt-$attempt.log" 2>&1 \
+              && timeout 300 python tests/e2e_v736.py "http://127.0.0.1:8766/index.html?demo" >> "e2e-v70-attempt-$attempt.log" 2>&1 \
               && timeout 300 python tests/e2e_controls.py "http://127.0.0.1:8766/index.html?demo" >> "e2e-v70-attempt-$attempt.log" 2>&1 \
               && timeout 300 python tests/e2e_daily.py "http://127.0.0.1:8766/index.html?demo" >> "e2e-v70-attempt-$attempt.log" 2>&1; then
               tail -n 1 "e2e-v70-attempt-$attempt.log"

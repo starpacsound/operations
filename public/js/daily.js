@@ -38,13 +38,13 @@ function crewFor(j, role, people) {
     return out;
 }
 const findCrewHtml = j => {
-    if (!canBook() || j.date < today() || !monthJobsReady(j.month)) return "";
+    if (!mayBookNow(j.month) || j.date < today() || !monthJobsReady(j.month)) return "";
     const short = manpowerFill(j).filter(f => f.need > f.have);
     return short.length ? `<div class="job-find">${short.map(f => `<button type="button" class="btn btn-sm" data-find-crew="${esc(j.id)}" data-role="${esc(f.role)}">${esc(f.role)} ${num0(f.have)}/${num0(f.need)} · Find ${f.need - f.have} crew</button>`).join("")}</div>` : "";
 };
 function openCrewFinder(jobId, role) {
     const j = monthJobs.find(x => x.id === jobId);
-    if (!j || !canBook()) return;
+    if (!j || !mayBookNow(j.month)) return;
     const f = crewFor(j, role, rosterPeople().sort(rosterCmp));
     const rows = (list, title, hint) => `<section class="find-sec"><h4>${esc(title)} <span class="count">${list.length}</span></h4>${list.length ? `<ul class="find-list">${list.map(p => `<li>
         <button type="button" class="find-row" data-find-pick="${esc(p.uid)}" data-find-text="${esc(lc(`${p.name} ${p.casualId} ${p.roles.join(" ")}`))}">
@@ -98,10 +98,10 @@ function openCrewFinder(jobId, role) {
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const weekdayOf = (m, day) => new Date(`${m}-${day}T00:00:00Z`).getUTCDay();
 // What the choice would do to month m. days = the picked days for "dates"; win = hours ("" = all day).
-// Returns { add: [[day, win]], change: [[day, win]], keep: [days], booked: [days] }: booked and past days are never touched, and in a
+// Returns { add: [[day, win]], change: [[day, win]], keep: [days], booked: [days], left: [days of m nobody could copy], lost: [days of last month with no day to go to] }: booked and past days are never touched, and in a
 // hidden month booked days are not named (doc then holds only the person's own free days, or memberDayState hides them).
 function multiDayPlan(m, doc, prev, kind, opts) {
-    const o = opts || {}, want = new Map(), n = daysInMonth(m);
+    const o = opts || {}, want = new Map(), n = daysInMonth(m), left = [], lost = [];
     for (let i = 1; i <= n; i++) {
         const day = dd(i), w = weekdayOf(m, day);
         if (kind === "weekend" && (w === 0 || w === 6)) want.set(day, o.win || "");
@@ -114,8 +114,13 @@ function multiDayPlan(m, doc, prev, kind, opts) {
         const visible = d => { const s = memberDayState(prev, d, pm); return s === "A" || ((s === "S" || s === "C") && (ownDays(prev).includes(d) || !prev.own)); };
         for (let i = 1; i <= daysInMonth(pm); i++) { const d = dd(i); if (visible(d)) was.set(`${weekdayOf(pm, d)}:${nth(d)}`, dayTimes(prev, d)); }
         for (let i = 1; i <= n; i++) { const d = dd(i), k = `${weekdayOf(m, d)}:${nth(d)}`; if (was.has(k)) want.set(d, was.get(k)); }
+        // a fifth Saturday has no partner in a month with four: these days are named, so nobody thinks they were copied
+        const fifths = month => new Set(Array.from({ length: daysInMonth(month) - 28 }, (_, i) => weekdayOf(month, dd(29 + i)))), had = fifths(pm);
+        for (let i = 29; i <= n; i++) { const w = weekdayOf(m, dd(i)); if (!had.has(w) && was.has(`${w}:4`)) left.push(dd(i)); }
+        const has = fifths(m);       // and the other way round: last month's fifth Saturday has no day to go to
+        for (let i = 29; i <= daysInMonth(pm); i++) { const w = weekdayOf(pm, dd(i)); if (!has.has(w) && was.has(`${w}:5`)) lost.push(dd(i)); }
     }
-    const plan = { add: [], change: [], keep: [], booked: [] };
+    const plan = { add: [], change: [], keep: [], booked: [], left: [], lost };
     want.forEach((win, day) => {
         if (isPastDay(m, day)) return;
         const st = memberDayState(doc, day, m);
@@ -124,6 +129,7 @@ function multiDayPlan(m, doc, prev, kind, opts) {
         if (o.replace && dayTimes(doc, day) !== win && !["S", "C"].includes(dayState(doc, day))) return plan.change.push([day, win]);
         plan.keep.push(day);
     });
+    plan.left = left.filter(d => !isPastDay(m, d) && memberDayState(doc, d, m) === "");
     return plan;
 }
 function openMultiDays() {
@@ -163,7 +169,9 @@ function openMultiDays() {
                 const h = hours(), p = plan(h.win || ""), names = l => l.map(x => { const [d, w] = Array.isArray(x) ? x : [x]; return `${WEEKDAYS[weekdayOf(m, d)]} ${+d}${w ? ` (${fmtWindow(w)})` : ""}`; }).join(", ");
                 $r("#md-preview").innerHTML = [p.add.length ? `<p><b>Will be added (${p.add.length}):</b> ${esc(names(p.add))}</p>` : `<p class="muted">Nothing to add yet.</p>`,
                     p.change.length ? `<p><b>New hours (${p.change.length}):</b> ${esc(names(p.change))}</p>` : "", p.keep.length ? `<p class="muted">Already marked, stay as they are: ${esc(names(p.keep))}</p>` : "",
-                    p.booked.length ? `<p class="muted">Booked, not touched: ${esc(names(p.booked))}</p>` : ""].join("");
+                    p.booked.length ? `<p class="muted">Booked, not touched: ${esc(names(p.booked))}</p>` : "",
+                    p.left.length ? `<p><b>Not copied (last month had only four):</b> ${esc(names(p.left))}. Mark ${p.left.length === 1 ? "it" : "them"} yourself if you are free.</p>` : "",
+                    p.lost.length ? `<p><b>Not copied (this month has only four):</b> ${esc(p.lost.map(d => `${WEEKDAYS[weekdayOf(pm, d)]} ${+d} ${monthTitle(pm).slice(0, 3)}`).join(", "))}.</p>` : ""].join("");
                 $r("#md-save").disabled = !p.add.length && !p.change.length;
                 $r("#md-save").textContent = p.add.length + p.change.length ? `Save ${plural(p.add.length + p.change.length, "day")}` : "Save";
                 err("");

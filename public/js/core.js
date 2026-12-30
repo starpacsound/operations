@@ -425,6 +425,18 @@ function backToOpener() {
         if (o && o.isConnected && (!a || a === document.body)) o.focus({ preventScroll: true });
     }, 0);
 }
+// Tab goes round inside the window on top, so the keyboard never reaches the page behind it.
+const topWindow = () => { const d = $("dialog-host"), p = $("packdown"), a = $("asset-modal"), i = $("import-modal"); return (d && d.firstElementChild) || $("dyn-modal") || p || (a && !a.classList.contains("hidden") ? a : null) || (i && !i.classList.contains("hidden") ? i : null); };
+document.addEventListener("keydown", e => {
+    if (e.key !== "Tab" || e.defaultPrevented) return;
+    const box = topWindow();
+    if (!box) return;
+    const seen = Array.from(box.querySelectorAll("a[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex]")).filter(x => !x.disabled && x.tabIndex >= 0 && x.getClientRects().length
+        && (x.type !== "radio" || x.checked || !box.querySelector(`input[type=radio][name="${x.name}"]:checked`)));
+    if (!seen.length) return e.preventDefault();
+    const a = document.activeElement, first = seen[0], last = seen[seen.length - 1];
+    if (!box.contains(a) || (e.shiftKey ? a === first : a === last)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+});
 function showModal({ title, body, size, onMount, onClose }) {
     noteOpener();
     closeDynModal();
@@ -714,6 +726,7 @@ async function sendOps(ops, opts) {
     ops = left || keepUsefulLogs(ops);
     if (!ops.length) return;
     if (store.mode === "cloud" && plainlyOffline()) { if (left) unfinishedSaves.set(opts.resume, left); throw Object.assign(new Error(NO_CONNECTION), { code: "unavailable" }); }
+    for (const m of uniq(ops.filter(o => o.book).map(o => o.book))) await booksChecked(m);      // not from a list the database has not confirmed yet
     if (ops.some(o => o.book || o.sched)) await Release.guard();   // v7.3: no booking, and no new, repeated or deleted show, while booking is paused or the rules or the Shows script belong to another version
     if (ops.some(o => o.book)) ops = await Hidden.split(ops);   // v7.3: bookings of a hidden month go to their own place (availability.js)
     const keep = () => { if (left) unfinishedSaves.set(opts.resume, left); };

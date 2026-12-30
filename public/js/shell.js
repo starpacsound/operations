@@ -421,7 +421,7 @@ function watchProfile(user) {
 function restartLive() {
     if (!authUser) return;
     if (appUnsub) { try { appUnsub(); } catch (e) { /* ended */ } appUnsub = null; }
-    watchBrand();
+    if (brandUnsub) watchBrand();
     if (appRunning) { stopData(); permKey = ""; }
     watchProfile(authUser);
 }
@@ -432,7 +432,7 @@ async function checkClock() {
         const t0 = Date.now(), r = await fetch("js/version.js?clock", { method: "HEAD", cache: "no-store" }), at = Date.parse(r.headers.get("date") || "");
         if (!r.ok || !at) return;
         const off = at + (+r.headers.get("age") || 0) * 1000 - (t0 + Date.now()) / 2;
-        Bundles.clock.off = Math.abs(off) > 90000 ? Math.round(off) : 0;
+        Bundles.clock.off = Math.abs(off) > 90000 ? Math.round(off) : 0; Bundles.clock.sure = Number.isFinite(off);
         if (Bundles.clock.off && appRunning) requestRender();
     } catch (e) { /* offline: the device's clock is used */ }
 }
@@ -487,7 +487,8 @@ function watchAppSettings(then) {
     appAnswered = false;
     const go = () => { if (appAnswered) return; appAnswered = true; then(); };
     appUnsub = store.watchDoc("settings", "app", d => {
-        settings.app = d; publishedChanged(); if (appRunning) ListCrew.again(); applyBranding(); shareBrand();
+        settings.app = d; publishedChanged(); if (appRunning) ListCrew.again(); applyBranding(); if (d) { keepBrand(brandOf(d)); if (!brandUnsub) settings.brand = brandOf(d); }
+        if (!brandUnsub && ["brand", "colours", "idle"].some(coTool)) watchBrand(); else shareBrand();
         if (appRunning && profile) openApp();       // how far back this person may see was changed: the lists are asked for again
         if (currentView === "branding" && appRunning) renderBranding();
         go();
@@ -509,9 +510,20 @@ async function shareBrand() {
     brandBusy = false;
 }
 let brandRead = false, brandUnsub = null;     // brandRead: the database rules know the record
+// The sign-in screen's name, logo and colours are kept on this device for a day (nothing private: everybody sees them before signing
+// in). Once signed in, the settings themselves count, and they put the copy right for free.
+const BRAND_KEPT = "sb_brand", BRAND_MS = 24 * 3600 * 1000;
+function keepBrand(d) { if (store.mode === "cloud") try { localStorage.setItem(BRAND_KEPT, JSON.stringify({ at: Date.now(), d })); } catch (e) { /* full or blocked: read again next time */ } }
+function startBrand() {
+    let c = null;
+    if (store.mode === "cloud") try { c = JSON.parse(localStorage.getItem(BRAND_KEPT) || "null"); } catch (e) { /* damaged: read again */ }
+    const age = c && c.d && typeof c.d === "object" ? Date.now() - c.at : NaN;
+    if (!(age >= 0 && age < BRAND_MS)) return watchBrand();
+    settings.brand = brandOf(c.d);
+}
 function watchBrand() {
     if (brandUnsub) try { brandUnsub(); } catch (e) { /* ignore */ }
-    brandUnsub = store.watchDoc("settings", "brand", d => { brandRead = true; settings.brand = d; applyBranding(); shareBrand(); }, () => {
+    brandUnsub = store.watchDoc("settings", "brand", d => { brandRead = true; settings.brand = d; if (d && !settings.app) keepBrand(brandOf(d)); applyBranding(); shareBrand(); }, () => {
         // the rules before this version: the sign-in screen reads the settings as it did
         brandUnsub = null;
         if (!settings.app) store.getDoc("settings", "app").then(d => { if (d && !settings.app) { settings.brand = brandOf(d); applyBranding(); } }, () => {});
@@ -623,15 +635,15 @@ function startData() {
         if (bundlesLegacy && isAdmin() && !bundleTipShown) { bundleTipShown = true; toast("One step is left: press Build in Settings › Inventory bundles. Until then the app uses more of the free daily limit."); }
         if (store.mode === "cloud") setSync("ok");
         refreshDynamicDropdowns();
-        if (stockWaiters.length) stockWaiters.splice(0).forEach(f => f());
+        stockReady();
         if (viewUses(currentView, "inventory")) requestRender();   // F1: pages that show no stock are left alone
     }, err => { invError = true; invDone(); setSync("error"); onErr("inventory")(err); stockWaiters.splice(0).forEach(f => f()); requestRender(); }));
     });
 
     lazy("settings.roles", () => doc("settings.roles", "roles", d => { settings.roles = d; if (currentView === "users") requestRender(); }));
     lazy("settings.venues", () => doc("settings.venues", "venues", d => { settings.venues = d; if (currentView === "branding") requestRender(); }));
-    // Asset conditions: built-ins + the Admins' own (1 read).
-    lazy("settings.conditions", () => doc("settings.conditions", "conditions", d => { settings.conditions = d; applyConditions(d); fillConditionSelects(); requestRender(); }));
+    // Asset conditions: built-ins + the Admins' own (1 read), with the first page or window that shows stock.
+    lazy("settings.conditions", () => doc("settings.conditions", "conditions", d => { settings.conditions = d; applyConditions(d); fillConditionSelects(); requestRender(); setTimeout(stockReady, 0); }));
     // Maintenance: people who only submit see their own open tickets (the rules enforce this; R4: closed ones aren't fetched).
     const OPEN_STAGES = ["request", "confirmed", "repairing"];
     const allMaint = can("maintenance", "viewAll") || can("maintenance", "viewWork") || can("maintenance", "verify") || can("maintenance", "repair");
@@ -643,7 +655,8 @@ function startData() {
         });
     if (tabOn("check")) {
         // Rounds: only open ones stay live (R3). Finished ones (history) load when the History tab opens (rack.js › loadRoundHistory).
-        sub("audits", { where: [["status", "==", "open"]] }, rows => { auditsLive = rows; keepJustFinished(rows); mergeAudits(); syncTicks(); followClosing(); dataChanged(); }, "check rounds");
+        // They start with the first look at Inventory Check, the only page that shows them.
+        lazy("audits", () => live("audits", "audits", { where: [["status", "==", "open"]] }, rows => { auditsLive = rows; keepJustFinished(rows); mergeAudits(); syncTicks(); followClosing(); dataChanged(); }, "check rounds"));
         // Reporters keep their own reports of the last 90 days live (R4): pending ones mark the asset, the newest show under "My reports".
         lazy("discrepancies", () => can("check", "review")
             ? kept("discrepancies", "discrepancies", { where: [["status", "==", "pending"]] }, d => d.status === "pending", rows => { discrepancies = rows; dataChanged("discrepancies"); }, "discrepancy reports")
@@ -820,7 +833,12 @@ function startMyBooks() {
     const got = () => { if (key !== myBooksKey) return; mergeMine(); dataChanged("availMine"); maybeBookingBanner(); };
     const refused = err => console.warn("Your bookings:", err && err.code);      // the rules before this version do not know the place yet
     if (all) return void myBooksUnsubs.push(store.watchCol(Hidden.COL, { where: [["uid", "==", uid]] }, rows => { myBooksLive = new Map(rows.map(d => [d.id, d])); got(); }, refused));
-    months.forEach(m => { const id = `${uid}_${m}`; myBooksUnsubs.push(store.watchDoc(Hidden.COL, id, d => { myBooksLive.set(id, d ? { ...d, id } : null); got(); }, refused)); });
+    const each = () => months.forEach(m => { const id = `${uid}_${m}`; myBooksUnsubs.push(store.watchDoc(Hidden.COL, id, d => { myBooksLive.set(id, d ? { ...d, id } : null); got(); }, refused)); });
+    if (months.length < 2) return each();
+    // Several published months are one question instead of one per month. It names the published months, so the database can allow it.
+    // Refused (rules from before, or a month was hidden this very moment): each month is asked for on its own, as before.
+    myBooksUnsubs.push(store.watchCol(Hidden.COL, { where: [["uid", "==", uid], ["month", "in", months]] }, rows => { if (key !== myBooksKey) return; myBooksLive = new Map(rows.map(d => [d.id, d])); got(); },
+        err => { refused(err); if (key === myBooksKey) { myBooksLive = new Map(); each(); } }));
 }
 function stopMyBooks() {
     myBooksUnsubs.forEach(u => { try { u(); } catch (e) { /* ignore */ } });
@@ -865,8 +883,12 @@ function publishedChanged() {
     if (listOn.has("myJobs")) startMyJobs();
     if (listOn.has("availMine")) startMyBooks();
     mergeMine();
-    if (availGridUnsub) stopAvailGrid();     // bookers: a hidden month is put together from two places (availability.js › Hidden)
-    stopMonthJobs(); stopToday(); syncToday();
+    // Who sees hidden months anyway keeps the lists that are open: a Publish or Hide changes nothing in them. For everybody else they
+    // are stopped at once and asked for again with the months now allowed.
+    if (!seesHidden()) {
+        if (availGridUnsub) stopAvailGrid();
+        stopMonthJobs(); stopToday(); syncToday();
+    }
     requestRender();
 }
 function loadMyOldMonth(m) {
@@ -887,14 +909,14 @@ function loadMyOldMonth(m) {
 // A page lists everything it draws from, including what its pop-ups read (open tickets, loans and reports mark asset
 // rows everywhere; Today and the Calendar open a show's gear list). "app" = every page; "nav" = the menu badges.
 // Stock ("inventory") listed here says the page shows stock (R5, H9): it starts with the first such page. When unsure, list it.
-const STOCK_LISTS = ["inventory", "tickets", "loans", "discrepancies", "users"];
+const STOCK_LISTS = ["settings.conditions", "inventory", "tickets", "loans", "discrepancies", "users"];
 const VIEW_LISTS = {
-    app: ["settings.conditions", "settings.venues"],
+    app: ["settings.venues"],
     nav: ["tickets", "loans", "discrepancies", "shows", "showsOut", "availMine", "reminders", "users"],
     today: ["myJobs", "availMine", "shows", "showsOut", "loans", "tickets", "users", "crewRoleMap", "softAlerts", "prefs"],
     catalogue: STOCK_LISTS,
     rack: STOCK_LISTS,
-    check: STOCK_LISTS,
+    check: [...STOCK_LISTS, "audits"],
     ip: STOCK_LISTS,
     sw: STOCK_LISTS,
     guides: ["users"],
@@ -905,8 +927,8 @@ const VIEW_LISTS = {
     availability: ["availMine", "reminders", "myJobs", "shows", "showsOut", "users", "crewRoleMap", "settings.rosterLists", "settings.availability"],
     events: ["myJobs", "availMine", "shows", "showsOut", "crewRoleMap", "settings.rosterLists", "users"],
     logs: [],
-    users: ["inventory", "users", "settings.roles", "crewRoleMap"],
-    branding: ["inventory", "loans", "shows", "showsOut"]
+    users: ["settings.conditions", "inventory", "users", "settings.roles", "crewRoleMap"],
+    branding: ["settings.conditions", "inventory", "loans", "shows", "showsOut"]
 };
 // A few uses depend on what the viewer may do (the badges and Today list fault reports only for verifiers, for example).
 const VIEW_LIST_IF = {
@@ -960,15 +982,18 @@ function followStock(view) {
 // A window that needs the stock on a page that doesn't show it (a gear list opened from Today): it is loaded, and followed until the window
 // closes. Answers when the stock is here, or after 8 seconds.
 let stockWaiters = [], stockHeld = 0;
-function needStock() {
+const stockHere = () => invLoaded && !(listWaiting["settings.conditions"] > 0);
+function stockReady() { if (stockWaiters.length && stockHere()) stockWaiters.splice(0).forEach(f => f()); }
+function needStock(more) {
     if (!stockHeld) {
         stockHeld = 1;
         const host = $("modal-host"), mo = new MutationObserver(() => { if (host.firstChild) return; mo.disconnect(); stockHeld = 0; followStock(currentView); });
         mo.observe(host, { childList: true });
     }
-    if (!listOn.has("inventory") && listStart.inventory) { listOn.add("inventory"); listStart.inventory(); }
-    else followStock(currentView);
-    if (invLoaded) return Promise.resolve();
+    const had = listOn.has("inventory");
+    ["settings.conditions", "inventory", ...(more || [])].forEach(n => { if (!listOn.has(n) && listStart[n]) { listOn.add(n); listStart[n](); } });
+    if (had) followStock(currentView);
+    if (stockHere()) return Promise.resolve();
     return new Promise(ok => { stockWaiters.push(ok); setTimeout(ok, 8000); });
 }
 // The equipment pick list in a window on a page without stock (the gear pre-list in the calendar): the stock is fetched at the first tap.
@@ -1134,6 +1159,21 @@ if (window.MutationObserver) {
     ["asset-modal", "import-modal"].forEach(id => { const el = $(id); if (el) mo.observe(el, { attributes: true, attributeFilter: ["class"] }); });
 }
 
+// Escape and the phone's Back button close what is on top, one at a time. A form with something typed in it asks first.
+function closeTop() {
+    if ($("dialog-host").innerHTML) {
+        const b = $("dlg-cancel"), i = $("dlg-input"), say = $("dlg-err");
+        // a reason that was typed isn't dropped by one press on Back
+        if (i && say && i.value.trim() && i.value !== i.defaultValue && !i.dataset.back) { i.dataset.back = "1"; i.addEventListener("input", () => { delete i.dataset.back; }, { once: true }); say.textContent = "Press Back once more to leave without saving what you typed."; say.classList.remove("hidden"); return; }
+        if (b) b.click();
+    }
+    else if ($("dyn-modal")) leaveModal();
+    else if (Pack.isOpen()) Pack.close(true);
+    else if (!$("asset-modal").classList.contains("hidden")) leaveModal($("asset-modal"), closeModal);
+    else if (!$("import-modal").classList.contains("hidden")) closeImportModal();
+    else if ($("app-screen").classList.contains("nav-open")) { $("app-screen").classList.remove("nav-open"); $("nav-open").focus(); }
+}
+
 function requestRender(force) {
     if (!profile || !appRunning) return;
     if (!force && renderBlocked()) { pendingRender = true; renderWhenFree(); if (currentView === "catalogue") renderOpsStrip(); return; }
@@ -1207,7 +1247,7 @@ function switchView(view, silent) {
     document.querySelectorAll(".nav-item").forEach(n => n.classList.toggle("active", n.dataset.view === view));
     paintTabbar();
     if (d.placeholder) $("placeholder-title").textContent = d.placeholder;
-    if (location.hash !== "#" + view) history.replaceState(null, "", "#" + view);
+    if (location.hash !== "#" + view) history.replaceState(history.state, "", "#" + view);
     $("app-screen").classList.remove("nav-open");
     if (view === "branding") brandDraft = null;
     renderView(view);
@@ -1383,14 +1423,8 @@ function boot() {
     window.addEventListener("hashchange", () => { const v = location.hash.replace("#", ""); if (appRunning && v !== currentView && VIEWS[v]) switchView(v); });
     $("nav-open").addEventListener("click", () => $("app-screen").classList.add("nav-open"));
     $("nav-scrim").addEventListener("click", () => $("app-screen").classList.remove("nav-open"));
-    document.addEventListener("keydown", e => {
-        if (e.key !== "Escape" || $("dialog-host").innerHTML) return;
-        if ($("dyn-modal")) leaveModal();
-        else if (Pack.isOpen()) Pack.close(true);
-        else if (!$("asset-modal").classList.contains("hidden")) leaveModal($("asset-modal"), closeModal);
-        else if (!$("import-modal").classList.contains("hidden")) closeImportModal();
-        else if ($("app-screen").classList.contains("nav-open")) { $("app-screen").classList.remove("nav-open"); $("nav-open").focus(); }
-    });
+    document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("dialog-host").innerHTML) closeTop(); });
+    PhoneBack.start();
     watchTyping($("asset-modal"));
 
     if (store.mode === "demo") {
@@ -1407,7 +1441,7 @@ function boot() {
     }
 
     // Branding is readable before sign-in so the login screen shows the right name and logo.
-    watchBrand();
+    startBrand();
     applyBranding();
     checkClock();
     if ($("auth-own")) { $("auth-own").checked = ownDevice(); $("auth-own").addEventListener("change", e => lsSet(OWN_KEY, e.target.checked ? "1" : null)); }
@@ -1420,7 +1454,7 @@ function boot() {
         if (user) dayStore.keepOnly(user.uid);
         if (user) lsSet(LAST_KEY, user.uid);        // stays after a sign-out, so the next person is known to be someone else
         if (authUser !== user) return;
-        if (!user) { currentView = "today"; history.replaceState(null, "", location.pathname + location.search); showScreen("login"); return; }
+        if (!user) { currentView = "today"; history.replaceState(history.state, "", location.pathname + location.search); PhoneBack.sync(); showScreen("login"); return; }
         showScreen("loading");
         loadStep(15, "Signed in");
         watchProfile(user);

@@ -71,7 +71,7 @@ const Bundles = (() => {
     const index = new Map();
     // v7.3: a phone or laptop with a wrong clock. off = how far it is from the site's own clock (shell.js asks once at opening, no database read);
     // the times saved with bookings, copies and the log are put right by it.
-    const clock = { off: 0, ms: () => Date.now() + clock.off, iso: () => new Date(clock.ms()).toISOString() };
+    const clock = { off: 0, sure: false, ms: () => Date.now() + clock.off, iso: () => new Date(clock.ms()).toISOString() };
     const timing = { away: 60 * 1000, resume: 4000, retry: 30 * 1000 };   // v7.2: see watchInventory (the checks shorten them)
     let interest = true, resume = null;   // R5 (change 6): see watchInventory / setInterest
     let trusted = () => false;        // the app sets this to isAdmin()
@@ -727,24 +727,35 @@ const Bundles = (() => {
     function watchKept(store, o, cb, onErr) {
         if (!cache) cache = makeCache(store.mode === "cloud");
         let stopped = false, unsub = null, map = null, mark = 0, keeping = false, timer = null, fullAt = 0;
+        const KEEP_MARGIN_MS = 15 * 60 * 1000, WORTH = 3;
         const plain = r => { const c = chgOf(r), x = { ...r }; if (c) x.chg = c; else delete x.chg; return x; };
         const rowsNow = () => [...map.values()].filter(o.keep);
         const save = () => { clearTimeout(timer); timer = setTimeout(() => { if (!stopped && keeping && mark) cache.put(o.key, { rows: rowsNow(), mark, at: Date.now(), fullAt }); }, 1500); };
         const whole = () => {
             stop();
+            const shown = !!map && map.size > 0;
+            let sure = false;
             unsub = store.watchCol(o.col, o.q, (rows, fromCache) => {
                 if (stopped) return;
+                if (!fromCache) sure = true; else if (shown && !sure) return;      // the kept list stays on the screen until the server answers
                 map = new Map(rows.map(r => [r.id, plain(r)]));
-                if (!fromCache) { fullAt = Date.now(); rows.forEach(r => { mark = Math.max(mark, chgOf(r)); }); save(); }
+                if (!fromCache) {
+                    fullAt = Date.now(); rows.forEach(r => { mark = Math.max(mark, chgOf(r)); });
+                    // v7.3.6: a list of older records only, none with the database's time on it: the starting point is this answer, 15 minutes back,
+                    // and only when this device's clock was compared with the site's.
+                    if (!mark && clock.sure) mark = clock.ms() - KEEP_MARGIN_MS;
+                    save();
+                }
                 cb(rowsNow(), fromCache);
-            }, onErr);
+            }, onErr, true);
         };
         const stop = () => { if (unsub) try { unsub(); } catch (e) { /* ended */ } unsub = null; };
         const start = async () => {
             keeping = !!o.on();
             const hit = keeping ? await cache.get(o.key) : null, now = Date.now();
             if (stopped) return;
-            if (!(hit && hit.rows && hit.mark && now - hit.at >= 0 && now - hit.at < KEPT_MS)) return whole();
+            // (one or two records cost no more than asking what changed and counting them)
+            if (!(hit && hit.rows && hit.rows.length >= WORTH && hit.mark && now - hit.at >= 0 && now - hit.at < KEPT_MS)) return whole();
             fullAt = +hit.fullAt || 0;
             map = new Map(hit.rows.map(r => [r.id, r])); mark = hit.mark;
             cb(rowsNow(), true);
@@ -761,7 +772,7 @@ const Bundles = (() => {
                     if (n === null ? !(Date.now() - fullAt < WHOLE_MS) : n !== rowsNow().length) return whole();
                     save(); cb(rowsNow(), false);
                 }, () => { if (!stopped) whole(); });
-            }, err => { if (!stopped) { console.warn("Kept list:", err && err.code); whole(); } });
+            }, err => { if (!stopped) { console.warn("Kept list:", err && err.code); whole(); } }, true);
         };
         start();
         return () => { stopped = true; clearTimeout(timer); stop(); };
@@ -1002,29 +1013,33 @@ const Bundles = (() => {
     // spec.byChg (bookings, v7.3.4): what is newer is asked for by the database's own time of each save, so only the copy's own mark can be off, and
     // the rules take a mark at most 11 minutes ahead.
     const CHG_SKEW_MS = 12 * 60 * 1000;
-    const REFRESH_AFTER = 30;           // changed docs since the copy was saved -> save a fresh copy
-    const MAX_AGE_MS = 24 * 3600 * 1000;
+    const REFRESH_AFTER = 10;           // changed docs since the copy was saved -> save a fresh copy (30 before v7.3.6)
+    // A copy is good for a day after the whole list was last read; one saved again from its changes keeps that day. Bookings, whose changes carry
+    // the database's own time (byChg), up to a week, but after the first day only while the database counts as many records as the copy and its
+    // changes make together (1 read). Free days and people carry the device's time, which can be wrong, so they are read in full once a day.
+    const WEEK_MS = 7 * 24 * 3600 * 1000, SURE_MS = 24 * 3600 * 1000;
 
     // One saved copy of a whole list + only the docs changed since it was saved (availability months, people).
     // spec: { copyCol, copyId, liveCol, where: [...], canWrite, extra: {...fields stored with the copy} }
     // The copy record is watched, so when someone saves a fresh copy (or an Admin removes a deleted person
-    // from it) every open app picks that up for 1 read. cb(rows). Returns an unsubscribe function.
+    // from it) every open app picks that up for 1 read. cb(rows, checked). Returns an unsubscribe function.
+    // checked: the database itself confirmed these rows, and counted them when the copy is more than a day old. Until then they are only good to look at.
     function watchCopy(store, spec, cb, onErr) {
         const where = spec.where || [];
-        let stopped = false, inner = null, innerSince = null, base = {}, changed = [], wrote = false, fullMode = false;
+        let stopped = false, inner = null, innerSince = null, checked = false, base = {}, changed = [], wrote = false, fullMode = false;
         const stopInner = () => { if (inner) { try { inner(); } catch (e) { /* ignore */ } inner = null; } };
         const merged = () => {
             const all = { ...base };
             changed.forEach(r => { const { id, ...d } = r; all[id] = d; });
             return Object.entries(all).map(([id, d]) => ({ id, ...d }));
         };
-        const saveCopy = rows => {
+        const saveCopy = (rows, since) => {
             if (!spec.canWrite || wrote || stopped) return;
             const map = Object.fromEntries(rows.map(r => { const { id, chg, ...d } = r; return [id, d]; }));
             // mark = when the copy was taken. Docs saved since then (less a 10-minute allowance for clocks
             // that are a little off) are read on top of it.
             const now = clock.iso();
-            const data = { ...(spec.extra || {}), ...(spec.byChg ? { by: "chg" } : {}), rows: map, mark: now, builtAt: now, n: rows.length };
+            const data = { ...(spec.extra || {}), ...(spec.byChg ? { by: "chg" } : {}), rows: map, mark: now, builtAt: since || now, n: rows.length };      // builtAt = when the whole list was last read
             if (bytes(data) > MAX_BYTES) return;      // too big for one record: keep reading the live list
             wrote = true;
             store.commitPlain([{ op: "set", col: spec.copyCol, id: spec.copyId, data }])
@@ -1034,28 +1049,44 @@ const Bundles = (() => {
             if (fullMode || stopped) return;
             fullMode = true; stopInner();
             // Save only what the server confirmed: a first answer from this browser's own memory can hold just a few profiles.
-            inner = store.watchCol(spec.liveCol, where.length ? { where } : {}, (rows, fromCache) => { cb(rows); if (!fromCache) saveCopy(rows); }, onErr);
+            // And with a list on the screen already, that memory doesn't take its place (the signal dropped just now): the server's answer does.
+            const shown = Object.keys(base).length > 0;
+            let sure = false;
+            inner = store.watchCol(spec.liveCol, where.length ? { where } : {}, (rows, fromCache) => { if (!fromCache) sure = true; else if (shown && !sure) return; checked = sure; cb(rows, checked); if (!fromCache) saveCopy(rows); }, onErr, true);
         };
         const outer = store.watchDoc(spec.copyCol, spec.copyId, (copy, fromCache) => {
             if (!copy && fromCache === true) return;       // Y1: not held in memory (offline) is not "no copy": wait for the server
             if (stopped || fullMode) return;
             const age = copy && copy.builtAt ? clock.ms() - Date.parse(copy.builtAt) : NaN;      // one dated in the future is not believed (S12)
             // (byChg: a copy from before that time was kept is made again in full, once)
-            const fresh = copy && copy.rows && (!spec.byChg || copy.by === "chg") && age > -SKEW_MS && age < MAX_AGE_MS && !(Date.parse(copy.mark) > clock.ms() + SKEW_MS) && (!spec.validFrom || copy.builtAt >= spec.validFrom);
+            const fresh = copy && copy.rows && (!spec.byChg || copy.by === "chg") && age > -SKEW_MS && age < (spec.byChg ? WEEK_MS : SURE_MS) && !(Date.parse(copy.mark) > clock.ms() + SKEW_MS) && (!spec.validFrom || copy.builtAt >= spec.validFrom);
             if (!fresh) return full();
             base = copy.rows || {};
             const since = copy.mark ? new Date(Date.parse(copy.mark) - (spec.byChg ? CHG_SKEW_MS : SKEW_MS)).toISOString() : "";
-            if (since === innerSince && inner) return cb(merged());
+            if (since === innerSince && inner) return cb(merged(), checked);
             stopInner(); innerSince = since; changed = [];
-            let first = true;
+            let first = true, answered = false;         // (a newer copy from a colleague: what was confirmed stays on the screen until the database has answered again)
             inner = store.watchCol(spec.liveCol, { where: [...where, spec.byChg ? ["chg", ">", store.timeOf(Date.parse(since))] : ["updatedAt", ">", since]] }, (rows, fromCache) => {
+                if (fromCache && checked && !answered) return;
+                if (!fromCache) answered = true;
                 changed = rows;
                 const all = merged();
-                cb(all);
+                if (!fromCache && age <= SURE_MS) checked = true;
+                cb(all, checked);
                 if (fromCache) return;            // Y1: save a fresh copy only from what the server confirmed
-                if (first && rows.length > REFRESH_AFTER) saveCopy(all);
+                if (first && age > SURE_MS) {
+                    first = false;
+                    const gone = () => stopped || fullMode || since !== innerSince;
+                    return void Promise.resolve(store.count ? store.count(spec.liveCol, where.length ? { where } : {}) : null).catch(() => null).then(n => {
+                        if (gone()) return;
+                        if (n !== merged().length) return full();
+                        checked = true; cb(merged(), true);
+                        if (changed.length > REFRESH_AFTER) saveCopy(merged(), copy.builtAt);
+                    });
+                }
+                if (first && rows.length > REFRESH_AFTER) saveCopy(all, copy.builtAt);
                 first = false;
-            }, onErr);
+            }, onErr, true);
         }, () => { if (!stopped) full(); }, { cacheFlag: true });
         return () => { stopped = true; stopInner(); try { outer(); } catch (e) { /* ignore */ } };
     }

@@ -196,10 +196,14 @@ function createFirebaseStore() {
             }, onErr);
         },
         // Second argument: true while the answer comes only from what this browser already holds (not yet confirmed by the server).
-        watchCol: (col, q, cb, onErr) => {
-            let served = false;
+        // sure (v7.3.6): also told once the server confirms what was already here. Without it nothing comes when its answer is the same as this
+        // browser's memory, and a list that waits for the server would wait for ever.
+        watchCol: (col, q, cb, onErr, sure) => {
+            let served = false, waiting = true, first = true;
             if (ReadStats.rule) ReadStats.rule();
-            return query(col, q).onSnapshot(s => {
+            return query(col, q).onSnapshot({ includeMetadataChanges: !!sure }, s => {
+                if (sure && !first && !s.docChanges().length && !(waiting && !s.metadata.fromCache)) return;
+                first = false; waiting = s.metadata.fromCache;
                 if (!s.metadata.fromCache) { ReadStats.add(col, served ? s.docChanges().filter(c => !c.doc.metadata.hasPendingWrites).length : s.size || 1); served = true; }
                 cb(rows(s), s.metadata.fromCache);
             }, onErr);

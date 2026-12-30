@@ -159,7 +159,10 @@ function openLogMaintenance(preselectId, opts) {
     const selected = new Map();
     const faultQtys = new Map();   // general assets: how many units this report is about
     const mgr = canVerify();
-    const openFor = new Map(tickets.map(t => [t.assetId, t]));
+    // opened from Today, the open reports may still be on their way: always the list as it is now
+    let openList = null, openMap = new Map();
+    const openNow = () => { if (openList !== tickets) { openList = tickets; openMap = new Map(tickets.map(t => [t.assetId, t])); } return openMap; };
+    const openFor = { has: id => openNow().has(id), get: id => openNow().get(id) };
     let stoppedSig = "";
     const saveKey = "fault-report:" + Date.now();      // B6: a report over many assets that stopped part-way is finished by pressing Submit again
     Combo.register("maintAsset", () => inventory.map(a => ({
@@ -205,6 +208,13 @@ function openLogMaintenance(preselectId, opts) {
     showModal({
         title: "Log Maintenance", size: "lg", body, onClose: opts.onClose, onMount(root) {
             const search = root.querySelector("#lm-search"), tags = bindFaultTags(root);
+            // from Today: the stock, your own asset conditions and the open reports are fetched now
+            if (typeof needStock === "function") needStock(["tickets"]).then(() => {
+                const c = root.querySelector("#lm-cond");
+                if (!root.isConnected || !c) return;
+                const was = c.value; c.innerHTML = condOptions(was, "No change"); c.value = was;
+                if (document.activeElement === search && search.value.trim()) search.dispatchEvent(new Event("input", { bubbles: true }));
+            });
             const err = m => { const p = root.querySelector("#lm-error"); p.textContent = m || ""; p.classList.toggle("hidden", !m); };
             const renderSelected = () => {
                 root.querySelector("#lm-count").textContent = selected.size;

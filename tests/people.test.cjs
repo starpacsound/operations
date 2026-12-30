@@ -92,12 +92,12 @@ const iso = minsAgo => new Date(Date.now() - minsAgo * 60000).toISOString();
     check("watch: a deleted person disappears (the copy is patched)", !rows.some(r => r.id === "u7") && !st.docs.peopleCopy.all.rows.u7);
     stop();
 
-    // ---------------------------------------------------------------- more than 30 changed -> fresh copy
+    // ---------------------------------------------------------------- more than 10 changed -> fresh copy
     for (let i = 0; i < 40; i++) st.docs.users["u" + (100 + i)].updatedAt = iso(0);
-    const before = st.docs.peopleCopy.all.builtAt;
+    const before = st.docs.peopleCopy.all.mark;
     stop = P.watch(st, { all: true }, r => { rows = r; });
     await tick(); await tick();
-    check("watch: after more than 30 changes the copy is saved again", st.docs.peopleCopy.all.builtAt !== before && st.docs.peopleCopy.all.n === rows.length);
+    check("watch: after more than 10 changes the copy is saved again", st.docs.peopleCopy.all.mark !== before && st.docs.peopleCopy.all.n === rows.length);
     stop();
 
     // ---------------------------------------------------------------- a day old -> rebuilt

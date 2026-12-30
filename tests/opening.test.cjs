@@ -118,7 +118,7 @@ const names = s => s.live().map(c => c.kind === "doc" ? `${c.col}/${c.id}` : `${
     check(`R2: a Member opening on Today starts at most 9 live lists (v6.7: 13), got ${n}`, n <= 9);
     const has = (col, id) => m.live().some(c => c.col === col && (!id || c.id === id));
     check("R2: ...not the role templates, the availability settings, discrepancy reports or crew role ticks", !has("settings", "roles") && !has("settings", "availability") && !has("discrepancies") && !has("crewRoles"));
-    check("R2: ...but the menu badges' and Today's lists (loans, shows, own availability, jobs) and the conditions", has("loans") && has("shows") && has("avail") && has("jobs") && has("settings", "conditions") && has("settings", "venues"));
+    check("R2: ...but the menu badges' and Today's lists (loans, shows, own availability, jobs), and since v7.3.6 not the asset conditions and check rounds", has("loans") && has("shows") && has("avail") && has("jobs") && !has("settings", "conditions") && !has("audits") && has("settings", "venues"));
     m.go("catalogue");
     check("R2: opening the Asset Catalogue starts the reports and own tickets it marks rows with", has("discrepancies") && has("maintenance"));
     const before = listeners(m);
@@ -168,7 +168,7 @@ const names = s => s.live().map(c => c.kind === "doc" ? `${c.col}/${c.id}` : `${
     m.go("catalogue");
     check("R2: the catalogue then waits only for what it adds", m.viewWaiting("catalogue") === true);
     m.Bundles.inv.cb([], {});
-    m.live().filter(c => c.col === "maintenance" || c.col === "discrepancies").forEach(c => c.err(Object.assign(new Error("x"), { code: "unavailable" })));
+    m.live().filter(c => c.col === "maintenance" || c.col === "discrepancies" || c.id === "conditions").forEach(c => c.err(Object.assign(new Error("x"), { code: "unavailable" })));
     check("R2: ...and an error ends the wait too (never stuck on Loading)", m.viewWaiting("catalogue") === false);
 }
 {
@@ -210,6 +210,24 @@ const names = s => s.live().map(c => c.kind === "doc" ? `${c.col}/${c.id}` : `${
     check("gear lists: ...and a refusal then is one calm message", old.toasts.length === 1 && /being updated/.test(old.toasts[0]));
     old.set("settings", { app }); old.publishedChanged();
     check("gear lists: ...and they come by themselves once it was pressed", old.colQ("shows").length >= 1 && old.colQ("shows").every(c => /"month"/.test(w(c))));
+}
+
+// ===================================================================== v7.3.6: a member's own bookings of several published months in one question
+{
+    const denied = () => Object.assign(new Error("no"), { code: "permission-denied" }), docs = s => s.live().filter(c => c.kind === "doc" && c.col === "bookings").map(c => c.id).sort();
+    const app = ms => ({ gearMonths: true, publishedMonths: ms }), run = (ms, opts) => { const s = session("Member", opts || {}); s.set("settings", { app: app(ms) }); s.open("today"); s.colQ("avail").forEach(c => c.cb([], false)); return s; };
+    const m = run(["2027-01", "2027-02", "2027-03"]), q = m.colQ("bookings");
+    check("own bookings: three published months are one question, for exactly those months and this person", q.length === 1 && !docs(m).length && JSON.stringify(q[0].q.where) === JSON.stringify([["uid", "==", "me"], ["month", "in", ["2027-01", "2027-02", "2027-03"]]]));
+    q[0].cb([{ id: "me_2027-02", uid: "me", month: "2027-02", soft: ["05"], conf: [] }], false);
+    check("own bookings: what comes back is shown", m.get("availMine").some(d => d.soft && d.soft.includes("05")));
+    m.set("settings", { app: app(["2027-01", "2027-03"]) }); m.publishedChanged();
+    check("own bookings: a Hide stops the question at once, takes the month off the screen and asks without it", q[0].stopped && !m.get("availMine").some(d => (d.soft || []).includes("05")) && JSON.stringify(m.colQ("bookings")[0].q.where[1][2]) === JSON.stringify(["2027-01", "2027-03"]));
+    q[0].cb([{ id: "me_2027-02", uid: "me", month: "2027-02", soft: ["05"], conf: [] }], false);
+    check("own bookings: a late answer of the old question changes nothing", !m.get("availMine").some(d => (d.soft || []).includes("05")));
+    m.colQ("bookings")[0].err(denied());
+    check("own bookings: refused, each month is asked for on its own as before", docs(m).join() === "me_2027-01,me_2027-03");
+    const one = run(["2027-01"]); check("own bookings: one published month is asked for by name, as before", !one.colQ("bookings").length && docs(one).join() === "me_2027-01");
+    const none = run([]); check("own bookings: nothing published, nothing asked", !none.colQ("bookings").length && !docs(none).length);
 }
 
 // ===================================================================== R4: own lists are bounded; a missing index falls back once

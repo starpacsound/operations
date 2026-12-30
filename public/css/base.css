@@ -16,8 +16,8 @@
     --border-soft: #444b58;
     --text: #f1f3f6;
     --text-2: #d3d8df;
-    --muted: #a9b1bd;
-    --faint: #8f98a6;
+    --muted: #b6bdc8;
+    --faint: #a7b0bd;
     --ink: #ffffff;
     --on-solid: #14181e;
     --accent: #6cc1ea;
@@ -27,7 +27,7 @@
     --on-accent: #0d1b24;
     --ok: #55cc93;
     --warn: #ecb855;
-    --bad: #f27b7b;
+    --bad: #f79494;
     --info: #7ab3f2;
     --violet: #b197f7;
     --rose: #ee8bb5;
@@ -56,10 +56,10 @@
     :root:not([data-theme="dark"]) {
         color-scheme: light;
         --bg: #eef1f5; --sidebar: #e3e7ed; --surface: #ffffff; --surface-2: #f3f5f8; --surface-3: #e2e6ec; --input: #ffffff;
-        --border: #b9c1cc; --border-soft: #d7dce3; --text: #161b22; --text-2: #343c48; --muted: #535c69; --faint: #6b7482;
+        --border: #b9c1cc; --border-soft: #d7dce3; --text: #161b22; --text-2: #343c48; --muted: #505966; --faint: #59626f;
         --ink: #000000; --on-solid: #ffffff;
-        --accent: #1b78b0; --accent-strong: #145f8c; --accent-soft: #dcecf7; --accent-line: #8ebfdf; --on-accent: #ffffff;
-        --ok: #1b8a55; --warn: #a8670c; --bad: #c93636; --info: #2a63c4; --violet: #6d47cc; --rose: #b8326f; --cyan: #0f7d8c;
+        --accent: #15689b; --accent-strong: #145f8c; --accent-soft: #dcecf7; --accent-line: #8ebfdf; --on-accent: #ffffff;
+        --ok: #15703f; --warn: #8a5300; --bad: #b82c2c; --info: #2a63c4; --violet: #6d47cc; --rose: #b8326f; --cyan: #0c6b78;
         --neutral: #5f6978; --neutral-2: #77808e;
         --shadow: 0 1px 2px rgba(20,30,45,.08), 0 6px 18px rgba(20,30,45,.08); --shadow-lg: 0 18px 50px rgba(20,30,45,.18);
         --scrim: rgba(30, 38, 50, .45);
@@ -68,10 +68,10 @@
 :root[data-theme="light"] {
     color-scheme: light;
     --bg: #eef1f5; --sidebar: #e3e7ed; --surface: #ffffff; --surface-2: #f3f5f8; --surface-3: #e2e6ec; --input: #ffffff;
-    --border: #b9c1cc; --border-soft: #d7dce3; --text: #161b22; --text-2: #343c48; --muted: #535c69; --faint: #6b7482;
+    --border: #b9c1cc; --border-soft: #d7dce3; --text: #161b22; --text-2: #343c48; --muted: #505966; --faint: #59626f;
     --ink: #000000; --on-solid: #ffffff;
-    --accent: #1b78b0; --accent-strong: #145f8c; --accent-soft: #dcecf7; --accent-line: #8ebfdf; --on-accent: #ffffff;
-    --ok: #1b8a55; --warn: #a8670c; --bad: #c93636; --info: #2a63c4; --violet: #6d47cc; --rose: #b8326f; --cyan: #0f7d8c;
+    --accent: #15689b; --accent-strong: #145f8c; --accent-soft: #dcecf7; --accent-line: #8ebfdf; --on-accent: #ffffff;
+    --ok: #15703f; --warn: #8a5300; --bad: #b82c2c; --info: #2a63c4; --violet: #6d47cc; --rose: #b8326f; --cyan: #0c6b78;
     --neutral: #5f6978; --neutral-2: #77808e;
     --shadow: 0 1px 2px rgba(20,30,45,.08), 0 6px 18px rgba(20,30,45,.08); --shadow-lg: 0 18px 50px rgba(20,30,45,.18);
     --scrim: rgba(30, 38, 50, .45);
@@ -120,7 +120,7 @@ a { color: var(--accent); }
     border-radius: var(--r-sm); font-size: .9rem; line-height: 1;
 }
 .icon-btn:hover { color: var(--text); background: var(--surface-3); }
-.icon-btn.danger:hover { color: #fff; background: var(--bad); }
+.icon-btn.danger:hover { color: var(--on-solid); background: var(--bad); }
 .link-btn { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; font: inherit; font-size: var(--fs-xs); text-align: left; }
 .toolbar { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
 
@@ -214,7 +214,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 .nav-item:hover { background: var(--surface); color: var(--text); }
 .nav-item.active { background: var(--surface-2); color: var(--text); box-shadow: inset 3px 0 0 var(--accent); }
 .nav-item.active .ni { color: var(--accent); }
-.nav-badge { margin-left: auto; background: var(--bad); color: #fff; border-radius: 999px; font-size: max(11px, .66rem); font-weight: 700; padding: .05rem .45rem; min-width: 1.3rem; text-align: center; }
+.nav-badge { margin-left: auto; background: var(--bad); color: var(--on-solid); border-radius: 999px; font-size: max(11px, .66rem); font-weight: 700; padding: .05rem .45rem; min-width: 1.3rem; text-align: center; }
 .nav-badge.info { background: var(--accent); color: var(--on-accent); }
 .soon { margin-left: auto; font-size: max(11px, .62rem); color: var(--faint); border: 1px solid var(--border-soft); border-radius: 999px; padding: 0 .4rem; }
 .sidebar-foot { padding: .85rem 1rem 1rem; border-top: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: .5rem; }

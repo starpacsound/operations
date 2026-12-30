@@ -117,3 +117,61 @@ function inkOn(hex) {
     const v = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(x => x <= .03928 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4), l = .2126 * v[0] + .7152 * v[1] + .0722 * v[2];
     return (l + .05) / .0575 >= 1.05 / (l + .05) ? "#14181e" : "#ffffff";
 }
+
+// ---------- the phone's Back button (v7.3.6) ----------
+// While something lies on top of the page (a pop-up, a question, the pack-down list, the menu), the browser's history holds one extra step.
+// Back takes that step away and closes the top one, instead of leaving the app with what was typed. When it is closed another way, the extra
+// step is taken away again, so Back never seems to do nothing.
+const PhoneBack = (() => {
+    let held = false, dropping = false, untouched = false, timer = 0;
+    const open = () => !!($("dialog-host").innerHTML || $("dyn-modal") || Pack.isOpen() || !$("asset-modal").classList.contains("hidden") || !$("import-modal").classList.contains("hidden")
+        || $("app-screen").classList.contains("nav-open"));
+    const hold = () => { try { history.pushState({ layer: 1 }, "", location.href); held = true; } catch (e) { /* not allowed here: Back works as before */ } };
+    function sync() {
+        clearTimeout(timer); timer = 0;
+        if (dropping) return;
+        if (open()) { if (!held) hold(); return; }
+        // one pop-up often follows another at once: wait a moment before the step is taken away
+        if (held) timer = setTimeout(() => {
+            if (open() || !held || dropping) return;
+            held = false;
+            if (!(history.state && history.state.layer)) return;     // another page or the guide reader is on top by now
+            dropping = true; history.back();
+            setTimeout(() => { if (dropping) { dropping = false; sync(); } }, 1000);
+        }, 250);
+    }
+    // the address says the page that is open now, whatever it was when the step was made (none on the sign-in screen)
+    function putPage() {
+        const to = appRunning && currentView ? "#" + currentView : "";
+        if (!to && $("login-screen").classList.contains("hidden")) return;      // still opening: the address says which page is asked for
+        if (location.hash !== to) history.replaceState(history.state, "", to || location.pathname + location.search);
+    }
+    function onPop(e) {
+        if (dropping) {
+            dropping = false; e.stopImmediatePropagation();
+            putPage();
+            return sync();
+        }
+        if (!held) return;
+        held = false;
+        if (!open()) return;
+        e.stopImmediatePropagation();
+        putPage(); untouched = true;
+        closeTop();
+        setTimeout(sync, 0);      // still something open (a question, or the form that stays): Back works once more
+    }
+    function start() {
+        window.addEventListener("popstate", onPop);
+        // Back twice without touching the screen in between: some browsers skip the second extra step and leave. Then they ask first.
+        ["pointerdown", "keydown"].forEach(t => window.addEventListener(t, () => { untouched = false; }, true));
+        window.addEventListener("beforeunload", e => { if (untouched && open() && (formTyped($("dyn-modal")) || formTyped($("asset-modal")))) { e.preventDefault(); e.returnValue = ""; } });
+        // reloaded with something open: its step is still there
+        if (history.state && history.state.layer) { held = true; setTimeout(sync, 0); }
+        if (!window.MutationObserver) return;
+        const mo = new MutationObserver(sync);
+        ["modal-host", "dialog-host"].forEach(id => mo.observe($(id), { childList: true }));
+        ["asset-modal", "import-modal", "app-screen"].forEach(id => mo.observe($(id), { attributes: true, attributeFilter: ["class"] }));
+        mo.observe(document.body, { childList: true });      // the pack-down list
+    }
+    return { start, sync };
+})();

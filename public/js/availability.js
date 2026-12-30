@@ -421,9 +421,27 @@ const Hidden = (() => {
 
 // Everyone's records of one month, for bookers: one saved copy of the whole month + only the docs changed since
 // (bundles.js), instead of one read per person. From January 2027 the bookings, which have their own records, are joined in.
+// v7.3.6: until the database has confirmed a month's list (and counted an older saved copy), it is shown but nobody is booked from it.
+const bookChecks = new Map();              // month -> the lists of it that are open now: { own, apart, failed }
+const bookChecking = m => [...(bookChecks.get(m) || [])].some(s => s.failed || !(s.own && s.apart));
+const mayBookNow = m => canBook() && !bookChecking(m);
+const bookCheckNote = m => !bookChecking(m) ? "" : `<span class="av-checking muted small" role="status">${[...bookChecks.get(m)].some(s => s.failed) ? "The latest bookings couldn't be checked. Close the app and open it again." : "Checking latest bookings…"}</span>`;
+async function booksChecked(m, ms = 10000) {        // before a booking save: a press that came too early waits a moment
+    for (const end = Date.now() + ms; bookChecking(m); await new Promise(r => setTimeout(r, 50))) {
+        if ([...bookChecks.get(m)].some(s => s.failed)) throw new Error("The latest bookings couldn't be checked, so nothing was saved. Close the app and open it again.");
+        if (Date.now() > end) throw new Error("The latest bookings are still being checked. Nothing was saved. Try again in a moment.");
+    }
+}
 function watchBookMonth(m, cb, onErr) {
+    const st = { own: false, apart: m < PUBLISH_FROM, failed: false };
+    if (!bookChecks.has(m)) bookChecks.set(m, new Set());
+    bookChecks.get(m).add(st);
+    const off = watchBookRows(m, st, cb, err => { st.failed = true; if (onErr) onErr(err); });
+    return () => { bookChecks.get(m).delete(st); off(); };
+}
+function watchBookRows(m, st, cb, onErr) {
     const opts = { canWrite: canSeeAll() };
-    if (m < PUBLISH_FROM) return Bundles.watchAvailMonth(store, m, opts, cb, onErr);
+    if (m < PUBLISH_FROM) return Bundles.watchAvailMonth(store, m, opts, (rows, checked) => { st.own = !!checked; cb(rows); }, onErr);
     let own = null, apart = null, stopped = false, offApart = null;
     const send = () => {
         if (stopped || !own || !apart) return;
@@ -431,16 +449,16 @@ function watchBookMonth(m, cb, onErr) {
         cb(Hidden.isOn() ? uniq([...a.keys(), ...d.keys()]).map(id => Hidden.join(a.get(id) || null, d.get(id) || null, id)) : own);
     };
     const failed = err => { if (stopped) return; apart = apart || []; if (onErr) onErr(err); };
-    const offOwn = Bundles.watchAvailMonth(store, m, opts, rows => { own = rows; send(); }, onErr);
+    const offOwn = Bundles.watchAvailMonth(store, m, opts, (rows, checked) => { own = rows; st.own = !!checked; send(); }, onErr);
     (memberBlind(m) ? Promise.resolve(false) : Hidden.check()).then(on => {
         if (stopped) return;
-        const got = rows => { apart = rows; send(); };
-        if (!on) return got([]);
+        const got = (rows, checked) => { apart = rows; st.apart = !!checked; send(); };
+        if (!on) return got([], true);
         offApart = Bundles.watchCopy(store, { copyCol: "bookingMonths", copyId: m, liveCol: Hidden.COL, where: [["month", "==", m]], canWrite: opts.canWrite, extra: { month: m }, byChg: Release.booksStamped() }, got, err => {
             if (!err || err.code !== "failed-precondition" || stopped) return failed(err);
             // its index is not there yet: the plain question, which needs none
             const old = offApart; if (old) old();
-            offApart = store.watchCol(Hidden.COL, { where: [["month", "==", m]] }, got, failed);
+            offApart = store.watchCol(Hidden.COL, { where: [["month", "==", m]] }, (rows, fromCache) => got(rows, !fromCache || st.apart), failed, true);
         });
     }, failed);
     return () => { stopped = true; [offOwn, offApart].forEach(f => { if (f) try { f(); } catch (e) { /* ignore */ } }); };
@@ -493,7 +511,7 @@ function renderAvailability() {
         <h2 class="av-month">${esc(monthTitle(availMonth))}</h2>
         <button type="button" class="btn btn-sm" data-av-month="1" ${availMonth >= maxM ? "disabled" : ""} aria-label="Next month">›</button>
         ${availMonth !== thisMonth() ? `<button type="button" class="link-btn" data-av-month="0">This month</button>` : ""}
-        <span class="av-legend"><i class="av-lg A"></i>Available <i class="av-lg S"></i>Soft booked <i class="av-lg C"></i>Confirmed</span>
+        <span class="av-legend"><i class="av-lg A"></i>Available <i class="av-lg S"></i>Soft booked <i class="av-lg C"></i>Confirmed</span>${teamSide && canBook() ? bookCheckNote(availMonth) : ""}
     </div>`;
     host.innerHTML = `<div class="stick">${tabs}${nav}</div>` + (availTab === "team" ? teamHtml() : availTab === "shows" ? jobsHtml() : mineHtml()) + (coTool("mails") ? availSettingsHtml() : "");
     if (availTab === "mine") markBookingsSeen();
@@ -622,7 +640,7 @@ function teamHtml() {
             const tw = st ? dayTimes(r.doc, day) : "";
             const off = !monthPublished(m) && ["S", "C"].includes(st) && r.doc.apart && !r.doc.open && !ownDays(r.doc).includes(day);   // v7.3: booked in a hidden month, and not marked free by them
             const tip = wd ? "withdrew from a soft booking" : `${AV_STATE[st]}${tw ? " " + fmtWindow(tw) : ""}${js.length ? " · " + js.map(j => `${j.title} ${fmtRange(j)} as ${crewRoleOf(j, r.uid)}`).join(" + ") : ["S", "C"].includes(st) ? " · needs show details" : ""}${off ? " · ⚠ they have not marked this day free" : ""}`;
-            return `<td class="av-gc st-${st || "N"} ${wd ? "wd" : ""} ${tw ? "part" : ""} ${canBook() ? "bookable" : ""}" ${canBook() ? `data-av-book="${esc(r.uid)}" data-day="${day}" tabindex="0"` : ""}
+            return `<td class="av-gc st-${st || "N"} ${wd ? "wd" : ""} ${tw ? "part" : ""} ${mayBookNow(m) ? "bookable" : ""}" ${mayBookNow(m) ? `data-av-book="${esc(r.uid)}" data-day="${day}" tabindex="0"` : ""}
                 title="${esc(r.name)} · ${esc(fmtDay(m, day))}: ${esc(tip)}">${wd ? "!" : off ? "?" : ""}</td>`;
         }).join("")}</tr>`).join("");
     const counts = days.map(day => {
@@ -1016,7 +1034,7 @@ async function bulkMine(kind) {
 
 function openBookFor(cell) {
     const row = gridRows().find(r => r.uid === cell.dataset.avBook);
-    if (row && canBook()) openDayModal(row, cell.dataset.day);
+    if (row && mayBookNow(availMonth)) openDayModal(row, cell.dataset.day);
 }
 
 // ---------- "Please fill in your availability" reminders ----------

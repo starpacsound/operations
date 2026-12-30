@@ -106,7 +106,7 @@ function nextShowHtml() {
         ${typeof gearPlanHtml === "function" ? gearPlanHtml(j) : ""}
         <div class="today-gear">${gear}
             <span class="toolbar">${g || isAdmin() || can("shows", "shared") ? `<button type="button" class="btn ${g ? "" : "btn-primary"}" data-today-gear="${esc(j.id)}">${g ? "Open gear list" : "Sign out gear"}</button>` : ""}
-            ${monthPublished(j.month) ? `<button type="button" class="btn" data-copy-show="${esc(j.id)}">Copy my show details</button>` : ""}</span></div>
+            ${myShowText(j) ? `<button type="button" class="btn" data-copy-show="${esc(j.id)}">Copy my show details</button>` : ""}</span></div>
         ${later.length ? `<p class="muted small today-later">Then: ${later.map(x => `${esc(fmtDay(x.month, jobDay(x)))} ${esc(x.title)}`).join(" · ")}</p>` : ""}
     </div>`;
 }

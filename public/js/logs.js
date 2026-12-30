@@ -76,7 +76,7 @@ function openAssetHistory(id) {
     const draw = () => {
         const host = root.querySelector("#ah-list");
         if (!host) return;
-        host.innerHTML = (rows.length ? `<ol class="hist-list">${rows.map(l => `<li><div><span class="log-action ${actionClass(String(l.action || ""))}">${esc(l.action)}</span> <span class="muted small">${fmtDateTime(l.at)} · ${esc(l.byName || String(l.by || "").split("@")[0])}</span></div>
+        host.innerHTML = (rows.length ? `<ol class="hist-list">${rows.map(l => `<li><div><span class="log-action ${actionClass(String(l.action || ""))}">${esc(l.action)}</span> <span class="muted small">${fmtDateTime(l.at)} · ${esc(l.byName || l.by || "")}${l.byName && l.by ? ` (${esc(l.by)})` : ""}</span></div>
                 ${changesHtml(l.changes)}${l.note ? `<p class="desc">${esc(l.note)}</p>` : ""}</li>`).join("")}</ol>` : busy ? "" : failed ? "" : `<div class="empty-state">Nothing is recorded for this asset yet.</div>`)
             + (failed ? `<p class="error-msg">${esc(failed)}</p>` : "")
             + (busy ? `<p class="muted">Loading…</p>` : end && !failed ? `<p class="muted small">${rows.length ? `That is everything on record. This asset's history starts on ${fmtDateTime(rows[rows.length - 1].at)}. ` : ""}Condition, location and quantity changes, loans, repairs and check reports are recorded. Small edits such as remarks are not, and an import is recorded once for the whole file.</p>`

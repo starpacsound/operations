@@ -334,7 +334,7 @@ async function gdOpenReader(g) {
     $("gd-rtitle").textContent = g.name; $("gd-pg").textContent = ""; $("gd-pages").innerHTML = "";
     $("gd-rmeta").innerHTML = (gdCanManage() && g.lbl ? gdPill(g.lbl) : "") + `<span class="gd-pill upd">Updated ${esc(sgDate(new Date(g.updated).toISOString()))}</span>`;
     window.scrollTo(0, 0);
-    try { history.pushState({ gd: 1 }, "", location.href); gdR.pushed = true; } catch (e) { /* ignore */ }
+    try { history[history.state && history.state.layer ? "replaceState" : "pushState"]({ gd: 1 }, "", location.href); gdR.pushed = true; } catch (e) { /* ignore */ }
     const me = gdR;
     gdMsg(`<div class="gd-spin"></div>Opening “${esc(g.name)}”…`);
     try {

@@ -236,8 +236,8 @@ const lastToast = S => (S.toasts[S.toasts.length - 1] || {}).msg || "";
     // ---------------------------------------------------------------- R3: finished rounds load only on the History tab
     {
         const shell = fs.readFileSync(path.join(__dirname, "../public/js/shell.js"), "utf8");
-        const line = (shell.match(/sub\("audits",[^\n]*/) || [""])[0];
-        check("R3: at opening only open rounds are listened to, for everyone (History holders too)", /^sub\("audits", \{ where: \[\["status", "==", "open"\]\] \}/.test(line) && !/can\("check", "history"\)/.test(line));
+        const line = (shell.match(/live\("audits", "audits",[^\n]*/) || [""])[0];
+        check("R3: at opening only open rounds are listened to, for everyone (History holders too)", /^live\("audits", "audits", \{ where: \[\["status", "==", "open"\]\] \}/.test(line) && !/can\("check", "history"\)/.test(line));
     }
     {
         const S = sandbox(), R = S.ctx.R3;

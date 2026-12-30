@@ -1,4 +1,4 @@
-# Showbase / STAR Inventory - Gear, Shows & Crew (v7.3.5)
+# Showbase / STAR Inventory - Gear, Shows & Crew (v7.3.6)
 
 A live inventory app for a production / AV team. **Firebase Auth + Firestore** hold the data and logins,
 every change is also pushed **one-way to Google Sheets** as a backup, and the site is a static page hosted on **GitHub Pages**.
@@ -13,6 +13,15 @@ Browser (GitHub Pages)  ──read/write──▶  Firestore  (source of truth, 
 Try it with no setup: open `public/index.html?demo` (offline sample data, quick sign-in buttons, nothing is saved).
 
 ---
+
+## What's new in v7.3.6 - easier to use, fewer reads
+- **The phone's Back button** closes what is on top (a pop-up, a question, the pack-down list, the menu) instead of leaving the app. A form with something typed in it asks first.
+- **Tab** stays inside an open pop-up. **Tablets:** the buttons at the end of the wide tables stay in view. **Faint text** is stronger in light and dark mode.
+- **Same hours as last month** names a fifth weekday it could not copy. **Asset History** shows the e-mail address beside the name.
+- **Fewer reads:** a person's own bookings of several published months are one question; check rounds load with Inventory Check and the asset conditions with the first page that shows stock; the sign-in screen's name and logo are kept on the device for a day; the shared copy of a month's bookings is used for up to a week while the database's own count agrees with it; older loans, faults and sign-outs are kept on the device too; a Publish or Hide no longer reloads the open lists of people who see hidden months anyway.
+- **Checking latest bookings…** A month's roster can be on the screen before the database has confirmed it. Until it has, nobody can be booked, confirmed or removed from it.
+- **Set-up:** publish `firestore.rules`, then upload the app. No script and no index changes. Release check says whether these rules (7.3.6) are in.
+- **To undo:** tick Pause booking and repair forward.
 
 ## What's new in v7.3.5 - a real backup, and stock that stays right
 - **A backup of everything, every night** (backup script, 2 to 3 AM Singapore time): people, settings, shows, free days, bookings, gear lists, loans, faults, rounds, stock, the log and the list of sign-in accounts go to a private folder in the owner's Google Drive, as one moment of the database. (A copy too large for one night goes on the next nights, and says that it is not one moment.) Daily copies stay 5 weeks, weekly ones 9 weeks, one a month for a year; the log is kept for good. Not in a copy: passwords, phone addresses for notifications, alerts, the guide files in Drive and the tabs of the Google Sheets. Release check shows when the last one was made. A copy is only called complete when every stock group on the app's list is in it and together they hold as many assets as the database; otherwise the last good copy stays and Release check turns red.

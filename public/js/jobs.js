@@ -1142,7 +1142,7 @@ function jobsHtml() {
             const s = crewStatus(j, c.uid);
             return `<tr><td><b>${esc(c.name)}</b> <span class="u-sub mono">${esc(c.casualId || "")}</span></td><td><span class="role-pill">${esc(c.role)}</span></td>
                 <td><span class="chip cs-${s}">${CREW_STATUS[s]}</span></td>
-                <td class="nowrap">${canBook() ? `<button type="button" class="btn btn-sm" data-jb-day="${esc(c.uid)}" data-day="${jobDay(j)}">Booking…</button>
+                <td class="nowrap">${mayBookNow(m) ? `<button type="button" class="btn btn-sm" data-jb-day="${esc(c.uid)}" data-day="${jobDay(j)}">Booking…</button>
                 <button type="button" class="btn btn-sm btn-danger" data-jb-remove="${esc(j.id)}" data-uid="${esc(c.uid)}">Remove</button>` : ""}</td></tr>`;
         }).join("");
         const free = people.filter(r => !r.off && dayState(r.doc, jobDay(j)) === "A" && !(j.crewUids || []).includes(r.uid) && !(j.kind === "show" && jobsOfPerson(r.uid, j.date).some(x => x.kind === "show")));
@@ -1157,12 +1157,12 @@ function jobsHtml() {
             </button>
             ${j.kind === "show" ? (() => { const sc = showStatusOf(j), n = (j.crew || []).filter(c => ["S", "C"].includes(crewStatus(j, c.uid))).length;
                 return `<div class="job-status"><span class="chip cs-${sc}">${sc === "C" ? "Show confirmed" : "Not confirmed"}</span>
-                    ${mayConfirm() ? (sc === "C" ? `<button type="button" class="link-btn" data-jb-setst="S" data-jb-id="${esc(j.id)}">Set to not confirmed</button>`
+                    ${mayConfirm() && !bookChecking(m) ? (sc === "C" ? `<button type="button" class="link-btn" data-jb-setst="S" data-jb-id="${esc(j.id)}">Set to not confirmed</button>`
                         : `<button type="button" class="btn btn-sm btn-primary" data-jb-setst="C" data-jb-id="${esc(j.id)}">${n ? `Confirm all (${n})` : "Mark confirmed"}</button>`) : ""}</div>`; })() : ""}
             ${findCrewHtml(j)}
             ${open ? `<div class="job-body">
                 <table class="data-table compact"><thead><tr><th>Person</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>${crewRows || `<tr><td colspan="4" class="empty-cell">Nobody booked yet</td></tr>`}</tbody></table>
-                ${canBook() ? `<div class="job-actions">
+                ${mayBookNow(m) ? `<div class="job-actions">
                     <form class="job-add" data-jb-add="${esc(j.id)}">
                         <select data-jb-person aria-label="Person to add"><option value="">+ Add someone free that day…</option>${free.map(r => `<option value="${esc(r.uid)}">${esc(r.name)}${r.roles.length ? " (" + r.roles.map(esc).join(" ") + ")" : ""} · ${esc(fmtWindow(dayTimes(r.doc, jobDay(j))))}</option>`).join("")}</select>
                         <input type="text" data-combo="crewRole" data-jb-role placeholder="Role" aria-label="Role" autocomplete="off">
@@ -1187,7 +1187,7 @@ function jobsHtml() {
     <p class="muted small">${plural(monthJobs.filter(j => j.kind === "show").length, "show")} · ${plural(monthJobs.filter(j => j.kind === "maint").length, "maintenance call")} this month ${totals ? "· booked person-days by role: " + totals : ""}</p>
     ${loose.length ? `<div class="panel needs-details"><h4 class="dm-h">Needs details <span class="muted small">booked days not attached to a show or call (e.g. booked before the show was added)</span></h4>
         <ul class="av-book-list">${loose.map(x => `<li><span class="chip st-${x.st}">${x.st === "C" ? "Confirmed" : "Soft"}</span> ${esc(fmtDay(m, x.day))} · <b>${esc(x.d.name)}</b>
-            ${canBook() ? `<button type="button" class="link-btn" data-jb-day="${esc(x.d.uid)}" data-day="${esc(x.day)}">Add details</button>` : ""}</li>`).join("")}</ul></div>` : ""}
+            ${mayBookNow(m) ? `<button type="button" class="link-btn" data-jb-day="${esc(x.d.uid)}" data-day="${esc(x.day)}">Add details</button>` : ""}</li>`).join("")}</ul></div>` : ""}
     <div class="job-list">${groups || `<div class="empty-state">${monthJobs.length ? "Nothing matches your search." : `No shows or calls in ${esc(monthTitle(m))} yet.${mayJobs() ? " Tap a day in the Team roster, or use <b>+ New show</b>." : ""}`}</div>`}</div>`;
 }
 

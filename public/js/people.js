@@ -8,7 +8,7 @@
 //   profiles changed since it was saved, so a new sign-up still shows straight away.
 //   Every save to users/{uid} stamps updatedAt (stamp() below), except the "last seen" touch on
 //   app open, so "last seen" in the list can be up to a day old.
-//   When more than 30 people changed, or the copy is a day old, the viewer's app saves a fresh copy.
+//   When more than 10 people changed, or the whole list was last read a day ago, the viewer's app saves a fresh copy.
 //   Deleting someone (or moving them out of "active") also takes them out of the copies (afterCommit),
 //   because "changed since" can't see a profile that no longer matches.
 // =====================================================================

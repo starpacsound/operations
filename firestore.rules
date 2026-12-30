@@ -619,7 +619,9 @@ service cloud.firestore {
       // ("check" is no record: the app asks for it once to learn whether these rules are in place)
       allow get: if seesHidden() || (teamSide() && (docId == 'check' || monthOpen(docId.split('_')[1])))
         || (active() && docId.matches(uid() + '_[0-9]{4}-[0-9]{2}') && monthOpen(docId.split('_')[1]));
-      allow list: if seesHidden() || (teamSide() && monthOpen(resource.data.month));
+      allow list: if seesHidden() || (teamSide() && monthOpen(resource.data.month))
+        // v7.3.6: a person's own bookings of several published months in one question. One hidden month among them refuses all of it.
+        || (active() && resource.data.uid == uid() && monthOpen(resource.data.month));
       // p = the person's My Availability ticks
       function mayBook(p) {
         return me().role == 'Admin' || (p.get('book', false) == true
@@ -969,7 +971,7 @@ service cloud.firestore {
     }
 
     // The app asks for this one record to learn which rules are published (Settings > Release check). Nothing is stored in it.
-    match /release/{which} { allow get: if active() && which in ['rules-7-3-5', 'rules-7-3-4']; }      // the app before this version goes on with these rules
+    match /release/{which} { allow get: if active() && which in ['rules-7-3-6', 'rules-7-3-5']; }      // the app before this version goes on with these rules
 
     // Everything else is closed.
     match /{path=**} {

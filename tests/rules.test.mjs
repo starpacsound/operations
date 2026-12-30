@@ -1208,9 +1208,9 @@ await t("v7.3.2: other details of the show can be changed", assertSucceeds(updat
 await t("v7.3.2: taken off, the day is free and another show can have them", assertSucceeds((async () => { await book("P1", [], "mem", {}); await book("P2", ["mem"], "mem", { "05": "P2" }); })()));
 await t("v7.3.2: before 2027 nothing changes", assertSucceeds(updateDoc(doc(co, "jobs/PO"), crewOf(["mem2"]))));
 await t("v7.3.2: a new show with its first person", assertSucceeds((async () => { const b = writeBatch(co); b.set(doc(co, "bookings/mem2_2027-03"), draft("mem2", "2027-03", { shows: { "05": "PN" } })); b.set(doc(co, "jobs/PN"), vJob("2027-03", ["mem2"])); await b.commit(); })()));
-await t("v7.3.2: an approved person may ask for this version's rules", Promise.all([assertSucceeds(getDoc(doc(mem, "release/rules-7-3-5"))), assertSucceeds(getDoc(doc(mem, "release/rules-7-3-4")))]));       // the app before this one goes on meanwhile
+await t("v7.3.2: an approved person may ask for this version's rules", Promise.all([assertSucceeds(getDoc(doc(mem, "release/rules-7-3-6"))), assertSucceeds(getDoc(doc(mem, "release/rules-7-3-5")))]));       // the app before this one goes on meanwhile
 await t("v7.3.2: ...not for any other name", assertFails(getDoc(doc(mem, "release/rules-9"))));
-await t("v7.3.2: ...and a person with a temporary password may not", assertFails(getDoc(doc(as("tmp"), "release/rules-7-3-4"))));
+await t("v7.3.2: ...and a person with a temporary password may not", assertFails(getDoc(doc(as("tmp"), "release/rules-7-3-5"))));
 await t("v7.3: a person may ask whether they have a record for a month yet", assertSucceeds(getDoc(doc(mem2, "avail/mem2_2026-11"))));
 await t("v7.3: ...not whether someone else has", assertFails(getDoc(doc(mem2, "avail/mem_2026-11"))));
 
@@ -1307,6 +1307,23 @@ await t("v7.3.2: a kept copy asks only for what is newer", assertSucceeds(getDoc
         for (let i = 0; i < 6; i++) { const d = await raw("inventory/" + ids[i]); if (d.itemLocation !== "B" || d.category !== cats[(i + 1) % 6]) throw new Error(ids[i]); }
         await off(db => setDoc(doc(db, "users/co"), was));
     })());
+    // --- v7.3.6: own bookings of several published months in one question
+    {
+        const app = await raw("settings/app"), row = (u, m) => ({ uid: u, month: m, name: u, casualId: "", soft: ["05"], conf: [], withdrawn: [], shows: {}, updatedAt: "t", updatedBy: "x" });
+        await off(async db => { await setDoc(doc(db, "settings/app"), { ...app, publishedMonths: ["2027-01", "2027-03"] });
+            for (const [u, m] of [["mem", "2027-01"], ["mem", "2027-02"], ["mem", "2027-03"], ["mem2", "2027-01"]]) await setDoc(doc(db, `bookings/${u}_${m}`), row(u, m)); });
+        const mine = (who, u, ms) => getDocs(query(collection(who, "bookings"), ...(u ? [where("uid", "==", u)] : []), ...(ms ? [where("month", "in", ms)] : [])));
+        await t("v7.3.6 own bookings: published months in one question", (async () => { const r = await mine(mem, "mem", ["2027-01", "2027-03"]); if (r.docs.map(d => d.id).sort().join() !== "mem_2027-01,mem_2027-03") throw new Error(r.docs.map(d => d.id).join()); })());
+        await t("v7.3.6 own bookings: one hidden month among them refuses all of it", assertFails(mine(mem, "mem", ["2027-01", "2027-02"])));
+        await t("v7.3.6 own bookings: only the hidden month", assertFails(mine(mem, "mem", ["2027-02"])));
+        await t("v7.3.6 own bookings: a hidden month without any booking is refused too, so the answer tells nothing", assertFails(mine(mem, "mem", ["2027-01", "2027-06"])));
+        await t("v7.3.6 own bookings: without the months", assertFails(mine(mem, "mem", null)));
+        await t("v7.3.6 own bookings: somebody else's", assertFails(mine(mem, "mem2", ["2027-01"])));
+        await t("v7.3.6 own bookings: everybody's of a published month", assertFails(mine(mem, null, ["2027-01"])));
+        await off(async db => { await setDoc(doc(db, "settings/app"), { ...app, publishedMonths: ["2027-01"] }); });
+        await t("v7.3.6 own bookings: hidden again, refused at once", assertFails(mine(mem, "mem", ["2027-01", "2027-03"])));
+        await off(async db => { await setDoc(doc(db, "settings/app"), app); for (const id of ["mem_2027-01", "mem_2027-02", "mem_2027-03", "mem2_2027-01"]) await deleteDoc(doc(db, "bookings/" + id)); });
+    }
     // --- Pause booking: everyone, by the database
     const J = (id, over = {}) => ({ ...vJob("2027-01", []), id: undefined, ...over });
     await off(async db => { await setDoc(doc(db, "jobs/P1"), vJob("2027-01", ["mem"])); await setDoc(doc(db, "bookings/mem_2027-01"), draft("mem", "2027-01", { soft: ["05"], shows: { "05": "P1" } })); await setDoc(doc(db, "avail/mem_2026-12"), { uid: "mem", month: "2026-12", name: "mem", avail: ["05"], soft: [], conf: [], withdrawn: [], updatedAt: "now" }); });

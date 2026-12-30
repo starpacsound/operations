@@ -162,3 +162,13 @@ body.pd-on { overflow: hidden; }
     .maint-head { padding-right: 0; }
 }
 @media (min-width: 701px) { .ev-below, .acc-back { display: none; } }
+
+/* ---------- tablets: the buttons at the end of a wide table stay in view, the rest scrolls under them (v7.3.6) ---------- */
+@media (min-width: 701px) and (max-width: 1180px) {
+    .table-scroll > .leaf-table > tbody > tr > td.actions-cell, .table-scroll > .maint-table > tbody > tr > td:last-child:not([colspan]), .table-scroll > .data-table > tbody > tr > td.nowrap:last-child:not([colspan]) {
+        position: sticky; right: 0; z-index: 2; box-shadow: -8px 0 8px -8px rgba(0, 0, 0, .45);
+    }
+    :where(.leaf-table, .data-table) :where(td:last-child) { background: var(--surface); }
+    .table-scroll > .maint-table > thead > tr > th:last-child, .table-scroll > .leaf-table:has(> tbody > tr > td.actions-cell) > thead > tr > th:last-child { position: sticky; right: 0; z-index: 2; background: var(--surface-2); }
+    .maint-table td:last-child { white-space: normal; min-width: 9.5rem; } .maint-table td:last-child .btn { margin: 0 .3rem .3rem 0; } .maint-table td:last-child .btn + .btn { margin-left: 0; }
+}

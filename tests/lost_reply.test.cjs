@@ -44,7 +44,7 @@ function world(docs) {
     const ctx = vm.createContext({ console, Promise, Map, Set, JSON, Date, setTimeout: f => setTimeout(f, 0), clearTimeout, TextEncoder, URLSearchParams,
         location: { origin: "", pathname: "", search: "" }, window: { APP_CONFIG: { firebase: {} } }, navigator: { onLine: true },
         firebase: { initializeApp() {}, auth: () => ({}), firestore }, nowIso: () => new Date(clock += 1000).toISOString(), myEmail: () => "me@x", toast() {}, uniq: a => [...new Set(a)],
-        Backup: { fromOps: o => o.filter(x => x.col && x.col !== "invBundles"), push: i => w2.backup.push(...i), snapshotDue() {}, snapshot() {} },
+        Backup: { fromOps: o => o.filter(x => x.col && x.col !== "invBundles"), push: i => w2.backup.push(...i), snapshotDue() {}, snapshot() {} }, booksChecked: async () => {},
         Roster: { push: m => w2.pushed.push(m), note: x => w2.notes.push(x) }, Release: { guard: async () => {}, stampReady: async () => {}, stampRefused: async () => false }, Hidden: { split: async o => o },
         showSaving: () => () => {}, busyForm: null, clone: x => x === undefined ? undefined : JSON.parse(JSON.stringify(x)) });
     let clock = Date.parse("2026-12-28T10:00:00Z");

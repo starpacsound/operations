@@ -69,7 +69,7 @@ check("a pull request's checks have their own queue, so they cannot cancel a pub
     /\nconcurrency:\n\s+group:\s*\$\{\{ github\.event_name == 'pull_request' && format\('checks-\{0\}', github\.ref\) \|\| 'pages' \}\}\n/.test(head));
 check("publish: the manual box is off unless ticked", /publish_even_if_tests_fail:\n(?:\s+.*\n)*?\s+default:\s*false/.test(head));
 // v7.3: the newest walk-throughs are part of the gate, every tool is one exact version, and the tries fit in the time limit.
-["e2e_v73", "e2e_v732"].forEach(f => check(`walk-through: also runs tests/${f}.py, which fails when a check fails`,
+["e2e_v73", "e2e_v732", "e2e_v736"].forEach(f => check(`walk-through: also runs tests/${f}.py, which fails when a check fails`,
     new RegExp(`&& timeout \\d+ python tests/${f}\\.py "http`).test(J("walk")) && has(`tests/${f}.py`) && /sys\.exit\(/.test(read(`tests/${f}.py`))));
 const uses = [...code.matchAll(/uses:\s*(\S+)/g)].map(m => m[1]);
 check("every GitHub tool is pinned to one exact version", uses.length >= 8 && uses.every(u => /@[0-9a-f]{40}$/.test(u)), uses.filter(u => !/@[0-9a-f]{40}$/.test(u)).join(", "));

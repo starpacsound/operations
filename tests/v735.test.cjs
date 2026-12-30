@@ -169,7 +169,7 @@ const slice = (f, a, b) => { const t = read(f), i = t.indexOf(a); return t.slice
         const o = { col: "loans", key: "k", q: { where: [["status", "==", "x"]] }, keep: r => r.status === "x", on: () => true };
         let got = []; const stop = B.watchKept(st, o, r => { got = r; }, () => {}); await tick(1600); stop();
         const c = await B.keptPeek("k"); if (!c) return { whole: -1 };
-        c.fullAt = Date.now() - days * 86400000; c.rows = [...c.rows, { id: "deleted", chg: T - 9000, status: "x" }]; await B.keptPoke("k", c);
+        c.fullAt = Date.now() - days * 86400000; c.rows = [...c.rows, { id: "deleted", chg: T - 9000, status: "x" }, { id: "gone2", chg: T - 9000, status: "x" }]; await B.keptPoke("k", c);
         whole = 0; const stop2 = B.watchKept(st, o, r => { got = r; }, () => {}); await tick(60); stop2();
         return { whole, n: got.length };
     };
