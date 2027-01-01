@@ -78,7 +78,7 @@ function session(role, opts = {}) {
         const netReset = () => {}, gdPeopleReset = () => {}; const maybeAskToast = () => {}; const maybeBookingBanner = () => {}; var availGridUnsub = null; const syncToday = () => {}; const monthPublished = m => m < "2027-01" || ((settings.app && settings.app.publishedMonths) || []).includes(m); const memberBlind = m => m >= "2027-01" && !((settings.app && settings.app.publishedMonths) || []).includes(m) && !seesHidden(); let softAlerts = [], myPrefs = {};
         const resetLogPages = () => {}, onLiveLogs = () => {}, renderLogs = () => {};
         var auditsLive = []; const keepJustFinished = () => {}, mergeAudits = () => {};
-        const syncTicks = () => {}, followClosing = () => {}, stopTicks = () => {}, stopToday = () => {}, stopAvailGrid = () => {}, stopMonthJobs = () => {};
+        const syncTicks = () => {}, followClosing = () => {}, stopTicks = () => {}, stopToday = () => {}, publishArrived = () => {}, stopAvailGrid = () => {}, stopMonthJobs = () => {};
         const renderNavBadges = () => { badges++; };
         const resetSearchCache = () => {};
         const requestRender = () => { renders++; };

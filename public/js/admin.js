@@ -143,7 +143,7 @@ function accessPaneHtml() {
             <select id="acc-role" class="role-select" ${roleLocked ? "disabled" : ""}>${ROLES.map(r => `<option ${d.role === r ? "selected" : ""}>${r}</option>`).join("")}</select>
             ${roleLocked ? `<span class="u-sub">${u.isPrimary ? "Primary admin" : "Your own role"} can't be changed</span>` : ""}</div>` : ""}
     </div>
-    ${u && d.role !== "Admin" && (isAdmin() || u.accessUntil) ? `<div class="acc-until">${isAdmin() ? `<label for="acc-until">Last day of access</label> <input type="date" id="acc-until" value="${esc(d.until || "")}">
+    ${u && d.role !== "Admin" && (isAdmin() || u.accessUntil) ? `<div class="acc-until">${isAdmin() ? `<label for="acc-until">Last day of access</label> <input type="date" id="acc-until" min="2020-01-01" max="2099-12-31" value="${esc(d.until || "")}">
         <span class="muted small">Empty = no end. After this day (Singapore time) the database shuts them out. Bookings they still have stay until someone takes them off.</span>`
         : `<span class="muted small">Last day of access: <b>${esc(fmtDate(u.accessUntil))}</b> (set by an Admin)</span>`}</div>` : ""}`;
 
@@ -289,6 +289,11 @@ async function saveAccess() {
     const d = accessDraft;
     if (d.viewCats.length > 30) return toast("Pick 30 categories or fewer (or none for all).", "err");
     if (d.viewCats.length) d.editCats = d.editCats.filter(c => d.viewCats.includes(c));
+    // a mistyped year would shut them out at once (0002) or never (20277)
+    if (src.user && d.role !== "Admin" && d.until && d.until !== (src.user.accessUntil || "")) {
+        if (!/^20[2-9]\d-\d{2}-\d{2}$/.test(d.until)) return toast("Check the year of the last day of access.", "err");
+        if (d.until < today() && !(await uiConfirm({ title: "That day has passed", danger: true, confirmText: "Shut them out now", message: `${personName(src.user)} can't use the app once you save.` }))) return;
+    }
     const changes = accessChanges();
     const note = changes.slice(0, 6).join("; ") + (changes.length > 6 ? `; +${changes.length - 6} more` : "");
     const btn = $("acc-save");
@@ -421,7 +426,7 @@ function renderPwResetPanel() {
     const list = pwResetTargets().filter(u => !q || lc(`${personName(u)} ${u.email} ${u.casualId || ""}`).includes(q));
     const had = document.activeElement && document.activeElement.id === "pw-search";
     host.innerHTML = `<div class="panel form-stack pw-panel">
-        <p class="muted small">Pick the person, then <b>Reset password</b>. You get a temporary password to give them privately; at their next sign-in they must choose their own. Admins' passwords can only be reset by an Admin.</p>
+        <p class="muted small">Pick the person, then <b>Reset password</b>. You get a temporary password to give them privately; at their next sign-in they must choose their own. Admins' passwords can only be reset by the Primary Admin; the Primary Admin's own password only by the host, from the backup Sheet.</p>
         <input type="search" id="pw-search" class="filter-input" placeholder="Search name, email or Casual ID…" value="${esc(pwQuery)}" aria-label="Search people">
         <div class="table-scroll"><table class="data-table compact"><thead><tr><th>Person</th><th>Role</th><th></th></tr></thead><tbody>
         ${list.slice(0, 100).map(u => `<tr><td><b>${esc(personName(u))}</b> <span class="u-sub">${esc(u.email)} · ${esc(u.casualId || "Full-time")}</span>${u.mustChangePassword ? ` <span class="custom-badge">temp password</span>` : ""}</td>
@@ -689,7 +694,7 @@ function renderBranding() {
             <p class="preview-label">Sign-in screen</p>
             <div class="preview-login">${mark("lg")}<b>${esc(brandDraft.appName || "Untitled")}</b><span class="muted small">Gear, Shows &amp; Crew</span></div>
         </div></div>` : ""}
-        ${isAdmin() ? Release.panelHtml() : ""}
+        ${isAdmin() ? Upkeep.panelHtml() + Release.panelHtml() : ""}
         ${isAdmin() ? backPanelHtml() : ""}
         ${on("idle") ? idlePanelHtml() : ""}
         ${on("crewRoles") ? crewRolesPanelHtml() : ""}
@@ -702,7 +707,7 @@ function renderBranding() {
         ${on("reads") ? readsPanelHtml() : ""}
         ${appVersionHtml()}`;
     if (parts.length > 1) foldSections();
-    if (isAdmin()) { Release.bindPanel(); bindSheetPanel(); bindBackPanel(); $("bd-build").addEventListener("click", buildBundles); }
+    if (isAdmin()) { Upkeep.bindPanel(); Release.bindPanel(); bindSheetPanel(); bindBackPanel(); $("bd-build").addEventListener("click", buildBundles); }
     if (on("venues")) bindVenuesPanel();
     if (on("conditions")) bindConditionsPanel();
     if (on("crewRoles")) bindCrewRolesPanel();
@@ -878,9 +883,9 @@ function sheetPanelHtml() {
     return `<h2 class="section-title">Shows Google Sheet</h2>
     <div class="panel form-stack">
         <p class="muted small">The Google Sheet the crew schedule is written to (new month tabs from Jan 2027; existing tabs are never touched). Paste its link. The Google account that owns the Shows script needs edit access to it. Leave empty to use the Sheet the script is attached to.</p>
-        <div class="field"><label for="shs-url">Sheet link</label><input type="text" id="shs-url" class="mono" autocomplete="off" placeholder="https://docs.google.com/spreadsheets/d/…/edit" value="${id ? esc("https://docs.google.com/spreadsheets/d/" + id + "/edit") : ""}"></div>
+        <div class="field"><label for="shs-url">Sheet link</label><input type="text" id="shs-url" class="mono" autocomplete="off" placeholder="https://docs.google.com/spreadsheets/d/…/edit" value="${id ? esc("https://docs.google.com/spreadsheets/d/" + id + "/edit") : ""}" ${isPrimary() ? "" : "disabled"}></div>
         <p id="shs-error" class="error-msg hidden"></p>
-        <div class="form-actions"><button type="button" class="btn btn-primary" id="shs-save">Save Sheet</button></div>
+        <div class="form-actions">${isPrimary() ? "" : `<span class="muted small">Only the Primary Admin can change this.</span>`}<button type="button" class="btn btn-primary" id="shs-save" ${isPrimary() ? "" : "disabled"}>Save Sheet</button></div>
     </div>`;
 }
 function bindSheetPanel() {

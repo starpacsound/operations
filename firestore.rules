@@ -45,6 +45,12 @@ service cloud.firestore {
     function teamSide()       { return active() && (me().role == 'Admin' || ticks('avail').get('viewAll', false) == true || ticks('avail').get('book', false) == true); }
     // Sees months that are not published yet: bookers, and Co-Admins with "See everyone's availability". A Member with only that tick doesn't.
     function seesHidden()     { return active() && (me().role == 'Admin' || ticks('avail').get('book', false) == true || (me().role != 'Member' && ticks('avail').get('viewAll', false) == true)); }
+    // The name and address a new record carries are the writer's own (screens show the name, so nobody can sign for somebody else).
+    function mine2(by, name) {
+      let d = request.resource.data;
+      return d.get(by, request.auth.token.email).lower() == request.auth.token.email.lower()
+        && (me().get('displayName', '') == '' || d.get(name, me().displayName) == me().displayName);
+    }
     // v5.4: Admin tools an Admin hands to chosen Co-Admins. Never Members.
     function coTool(f)    { return active() && (me().role == 'Admin' || (me().role == 'Co-Admin' && tick('admin', f, false))); }
 
@@ -426,7 +432,9 @@ service cloud.firestore {
       }
       allow read: if isAdmin() || (active() && canSeeCat(resource.data.cat));
       allow create: if isAdmin()
-        || (active() && nb().cat is string && nb().cat.size() <= 200 && nb().keys().hasOnly(['cat', 'v', 'items', 'last']) && nb().items.keys().hasOnly(nb().last) && entriesOk());
+        || (active() && nb().cat is string && nb().cat.size() <= 200 && nb().keys().hasOnly(['cat', 'v', 'items', 'last']) && nb().items.keys().hasOnly(nb().last) && listed() && entriesOk());
+      // a new group is one the list of groups names in this same save
+      function listed() { return nb().v is int && getAfter(/databases/$(db)/documents/invMeta/changes).data.bundles.get(bid, {}).get('v', -1) == nb().v; }
       allow update: if isAdmin()
         || (active() && changed().hasOnly(['items', 'v', 'last']) && nb().v is int && nb().items != resource.data.items
             && nb().items.diff(resource.data.items).affectedKeys().hasOnly(nb().last)
@@ -481,6 +489,7 @@ service cloud.firestore {
       allow read: if active() && (resource.data.requestedByUid == uid() || me().role == 'Admin' || seesTickets(ticks('maintenance')));
       allow create: if can('maintenance', 'submit')
         && request.resource.data.requestedByUid == uid()
+        && mine2('requestedBy', 'requestedByName')
         && okTicket()
         && (request.resource.data.stage == 'request'
             || (can('maintenance', 'verify') && request.resource.data.stage in ['confirmed', 'closed']));
@@ -503,6 +512,7 @@ service cloud.firestore {
       allow read: if active() && (resource.data.requestedByUid == uid() || me().role == 'Admin' || seesLoans(ticks('loans')));
       // A request from the Loans tab, or a loan created straight from the catalogue ("On Loan").
       allow create: if okLoan() && active() && request.resource.data.requestedByUid == uid()
+        && mine2('requestedBy', 'requestedByName')
         && ((can('loans', 'request') && request.resource.data.status == 'requested' && request.resource.data.assigned.size() == 0)
             || (can('loans', 'catalogue') && request.resource.data.assetIds is list && request.resource.data.source == 'catalogue' && request.resource.data.status == 'collected'));
       // Managers run the workflow. Borrowers can only cancel a request, confirm collection, and start a return.
@@ -573,7 +583,14 @@ service cloud.firestore {
           ? d.get('soft', []).size() == 0 && d.get('conf', []).size() == 0 && d.get('withdrawn', []).size() == 0
           : resource.data.get('soft', []).hasAll(d.get('soft', [])) && resource.data.get('conf', []).hasAll(d.get('conf', [])));
       }
-      function okLists() { let d = request.resource.data; return d.get('avail', []) is list && d.get('soft', []) is list && d.get('conf', []) is list && d.get('withdrawn', []) is list && d.get('times', {}) is map && d.get('avail', []).size() <= 31 && d.get('times', {}).size() <= 31; }
+      // ...and small: day lists, hours and stamps are a few letters each, so one record can't make the team grid dear or unsaveable.
+      function short() {
+        let d = request.resource.data;
+        return d.get('avail', []).join(',').size() <= 200 && d.get('soft', []).join(',').size() <= 200 && d.get('conf', []).join(',').size() <= 200
+          && d.get('withdrawn', []).join(',').size() <= 200 && d.get('times', {}).keys().join(',').size() <= 200 && d.get('times', {}).values().join(',').size() <= 800
+          && d.get('noAvail', false) is bool && d.get('updatedAt', '').size() <= 40 && d.get('updatedBy', '').size() <= 320 && d.get('name', '').size() <= 320 && d.get('casualId', '').size() <= 30;
+      }
+      function okLists() { let d = request.resource.data; return short() && d.get('avail', []) is list && d.get('soft', []) is list && d.get('conf', []) is list && d.get('withdrawn', []) is list && d.get('times', {}) is map && d.get('avail', []).size() <= 31 && d.get('times', {}).size() <= 31; }
       function newMonth(p) {
         return (me().role == 'Admin' || p.get('edit', false) == true)
             && request.resource.data.uid == uid()
@@ -582,7 +599,7 @@ service cloud.firestore {
             && request.resource.data.soft.size() == 0 && request.resource.data.conf.size() == 0
             && ownLabel();
       }
-      allow create: if active() && okLists() && noNewBookings()
+      allow create: if active() && okLists() && noNewBookings() && request.resource.data.month.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])$')
         && (newMonth(ticks('avail')) || (docId == request.resource.data.uid + '_' + request.resource.data.month && books(ticks('avail'))));
       // Member: change own free days; confirmed days stay; may only REMOVE soft days (withdraw) and ADD to withdrawn.
       function ownMonth(p) {
@@ -608,7 +625,7 @@ service cloud.firestore {
         return bk().keys().hasOnly(['uid', 'month', 'name', 'casualId', 'soft', 'conf', 'withdrawn', 'shows', 'updatedAt', 'updatedBy', 'chg'])
           // v7.3.4: the database's own time of this save. The shared copies and the Shows Sheet ask for what is newer by it, so a phone with a wrong
           // clock (or somebody writing an old time) can't make a booking go unnoticed.
-          && bk().chg == request.time && bk().updatedAt is string && bk().updatedAt.size() <= 40
+          && bk().chg == request.time && bk().updatedAt is string && bk().updatedAt.size() <= 40 && bk().get('updatedBy', '').size() <= 320
           && bk().month is string && bk().month.matches('^20(2[7-9]|3[0-5])-(0[1-9]|1[0-2])$')
           && docId == bk().uid + '_' + bk().month
           && bk().soft is list && bk().soft.size() <= 31 && bk().conf is list && bk().conf.size() <= 31 && bk().withdrawn is list && bk().withdrawn.size() <= 31
@@ -626,8 +643,14 @@ service cloud.firestore {
       function mayBook(p) {
         return me().role == 'Admin' || (p.get('book', false) == true
           // v7.3: without "Confirm bookings" a booker leaves the confirmed days as they are
-          && (p.get('confirm', true) == true || bk().conf.toSet() == (resource == null ? [] : resource.data.conf).toSet()));
+          && (p.get('confirm', true) == true || (bk().conf.toSet() == (resource == null ? [] : resource.data.conf).toSet() && placeKept())));
       }
+      // ...and a confirmed day's show place is given up only when they come off that show in the same save
+      function placeKept() {
+        let gone = resource == null ? [] : resource.data.shows.keys().removeAll(bk().shows.keys());
+        return gone.size() == 0 || (gone.size() == 1 && (!(gone[0] in resource.data.conf) || offShow(resource.data.shows[gone[0]])));
+      }
+      function offShow(j) { let p = /databases/$(db)/documents/jobs/$(j); return !existsAfter(p) || !(resource.data.uid in getAfter(p).data.crewUids); }
       // The person may only withdraw from a soft booking, and only while they can see the month.
       function withdraws(p) {
         return resource != null && resource.data.uid == uid() && p.get('edit', false) == true && p.get('withdraw', true) == true && monthOpen(resource.data.month)
@@ -647,16 +670,16 @@ service cloud.firestore {
     // Saved copy of everyone's bookings of one month, for the team grid: { month, rows, mark, builtAt, n }.
     match /bookingMonths/{month} {
       allow read: if seesHidden() || (teamSide() && monthOpen(month));
-      allow create, update: if (seesHidden() || (teamSide() && monthOpen(month)))
+      allow create, update: if seesHidden()
         && request.resource.data.keys().hasOnly(['month', 'rows', 'mark', 'builtAt', 'n', 'by']) && request.resource.data.get('by', 'chg') == 'chg'
         && request.resource.data.month == month && okCopy(1500);
       allow delete: if isAdmin();
     }
     // One saved copy of a whole month for the team grid (public/js/bundles.js): { month, rows, mark, builtAt, n }.
-    // Only people who can already read every avail doc of the month may read or save it.
+    // Only people who can already read every avail doc of the month may read it. Bookers and staff save it, a Member who may only look does not.
     match /availMonths/{month} {
       allow read: if teamSide();
-      allow create, update: if (teamSide())
+      allow create, update: if seesHidden()
         && request.resource.data.keys().hasOnly(['month', 'rows', 'mark', 'builtAt', 'n'])
         && request.resource.data.month == month && okCopy(1500);
       allow delete: if isAdmin();
@@ -720,8 +743,10 @@ service cloud.firestore {
           && int(d.date[8:10]) <= (int(d.date[5:7]) in [4, 6, 9, 11] ? 30 : int(d.date[5:7]) != 2 ? 31 : int(d.date[0:4]) % 4 == 0 ? 29 : 28);
       }
       function dayOk() { return (resource != null && !changed().hasAny(['date', 'month'])) || realDay(request.resource.data); }
+      // Without "Confirm bookings" a booker neither marks a show Confirmed nor takes that mark off.
+      function marksKept() { let was = resource == null ? '' : resource.data.get('showSt', ''); let now = request.resource.data.get('showSt', ''); return now == was || (now != 'C' && was != 'C'); }
       // v7.3: without "Create and edit shows" a booker only puts people on a show and takes them off
-      allow create, update: if active() && (me().role == 'Admin' || ticks('avail').get('book', false) == true) && (me().role == 'Admin' || ticks('avail').get('jobs', true) == true || (resource != null && changed().hasOnly(['crew', 'crewUids', 'showSt', 'updatedBy', 'updatedAt']))) && notPaused() && dayOk() && onePlace() && sameDay() && request.resource.data.kind in ['show', 'maint'] && request.resource.data.crew is list && !request.resource.data.crew.hasAny([null]) && request.resource.data.crewUids is list && request.resource.data.title is string && request.resource.data.title.size() <= 200;
+      allow create, update: if active() && (me().role == 'Admin' || ticks('avail').get('book', false) == true) && (me().role == 'Admin' || ticks('avail').get('jobs', true) == true || (resource != null && changed().hasOnly(['crew', 'crewUids', 'showSt', 'updatedBy', 'updatedAt']))) && notPaused() && dayOk() && onePlace() && sameDay() && (me().role == 'Admin' || ticks('avail').get('confirm', true) == true || marksKept()) && request.resource.data.kind in ['show', 'maint'] && request.resource.data.crew is list && !request.resource.data.crew.hasAny([null]) && request.resource.data.crewUids is list && request.resource.data.title is string && request.resource.data.title.size() <= 200;
     }
     // Remembered show names / roles / times for type-and-select.
     match /settings/rosterLists {
@@ -800,6 +825,7 @@ service cloud.firestore {
         && (resource.data.status == 'out' || farOk(resource.data.showDate) || (resource.data.month != '' && farOk(resource.data.month)))));
       allow create: if active() && okShow()
         && request.resource.data.createdByUid == uid()
+        && mine2('createdBy', 'createdByName')
         && request.resource.data.status == 'out'
         && request.resource.data.venue is string
         && request.resource.data.venue.size() > 0
@@ -877,10 +903,10 @@ service cloud.firestore {
     // v7.3: or the 2 to 10 ticks it names in `many` (made within a moment of each other), each as the person saving them.
     match /checkTicks/{tickDoc} {
       function round(rid) { return get(/databases/$(db)/documents/audits/$(rid)).data; }
-      function okTick(t) {
-        return t.keys().hasOnly(['checked', 'at', 'by', 'byName', 'byUid'])
-          && t.checked is bool && t.byUid == uid();
-      }
+      // A tick is small and in the writer's own name: w = what their tick says about them; only `checked` and `at` may differ from it.
+      // (One comparison for all of that, because ten ticks have to fit the database's limit of small steps.)
+      function who(e, n) { return {'checked': true, 'at': '', 'by': e, 'byName': n == '' ? e.split('@')[0] : n, 'byUid': request.auth.uid}; }
+      function okOne(t, w) { return t.diff(w).affectedKeys().hasOnly(['checked', 'at']) && t.checked is bool && t.at is string && t.at.size() <= 40; }
       function okShard() {
         let d = request.resource.data;
         let rid = d.roundId;
@@ -890,20 +916,19 @@ service cloud.firestore {
           && exists(/databases/$(db)/documents/audits/$(rid))
           && round(rid).status == 'open'
           && d.shard >= 0 && d.shard < round(rid).get('shards', 1)
-          && d.last in d.ticks && okTick(d.ticks[d.last]);
+          && d.last in d.ticks && okOne(d.ticks[d.last], who(request.auth.token.email.lower(), me().get('displayName', '')));
       }
       // The ticks this save names. `many` counts only in the save that writes it (it stays in the record afterwards).
-      function okOne(t, u) { return t.keys().hasOnly(['checked', 'at', 'by', 'byName', 'byUid']) && t.checked is bool && t.byUid == u; }
       function okMany() {
         let d = request.resource.data;
         let ids = d.many;
         let t = d.ticks;
         let n = ids.size();
-        let u = uid();
-        return ids is list && n >= 2 && n <= 10 && d.last in ids && okOne(t[ids[0]], u) && okOne(t[ids[1]], u)
-          && (n < 3 || okOne(t[ids[2]], u)) && (n < 4 || okOne(t[ids[3]], u)) && (n < 5 || okOne(t[ids[4]], u))
-          && (n < 6 || okOne(t[ids[5]], u)) && (n < 7 || okOne(t[ids[6]], u)) && (n < 8 || okOne(t[ids[7]], u))
-          && (n < 9 || okOne(t[ids[8]], u)) && (n < 10 || okOne(t[ids[9]], u));
+        let w = who(request.auth.token.email.lower(), me().get('displayName', ''));
+        return ids is list && n >= 2 && n <= 10 && d.last in ids && okOne(t[ids[0]], w) && okOne(t[ids[1]], w)
+          && (n < 3 || okOne(t[ids[2]], w)) && (n < 4 || okOne(t[ids[3]], w)) && (n < 5 || okOne(t[ids[4]], w))
+          && (n < 6 || okOne(t[ids[5]], w)) && (n < 7 || okOne(t[ids[6]], w)) && (n < 8 || okOne(t[ids[7]], w))
+          && (n < 9 || okOne(t[ids[8]], w)) && (n < 10 || okOne(t[ids[9]], w));
       }
       function onlyNamed(keys, group) {
         return group ? keys.hasOnly(request.resource.data.many) && okMany() : keys.hasOnly([request.resource.data.last]);
@@ -913,7 +938,8 @@ service cloud.firestore {
         && onlyNamed(request.resource.data.ticks.keys(), 'many' in request.resource.data);
       allow update: if can('check', 'view') && okShard()
         && request.resource.data.roundId == resource.data.roundId
-        && onlyNamed(request.resource.data.ticks.diff(resource.data.ticks).affectedKeys(), changed().hasAny(['many']));
+        && onlyNamed(request.resource.data.ticks.diff(resource.data.ticks).affectedKeys(), 'many' in request.resource.data
+             && !request.resource.data.ticks.diff(resource.data.ticks).affectedKeys().hasOnly([request.resource.data.last]));
       allow delete: if can('check', 'rounds');
     }
 
@@ -922,6 +948,7 @@ service cloud.firestore {
       allow read: if can('check', 'review') || (active() && resource.data.byUid == uid());
       allow create: if can('check', 'report')
         && request.resource.data.byUid == uid()
+        && mine2('by', 'byName')
         && request.resource.data.status == 'pending' && okReport() && okChg();
       // v7.3.2: the report is about one asset and carries only the boxes a count can change; it is answered once, and answering can't rewrite it.
       function okReport() {
@@ -971,7 +998,7 @@ service cloud.firestore {
     }
 
     // The app asks for this one record to learn which rules are published (Settings > Release check). Nothing is stored in it.
-    match /release/{which} { allow get: if active() && which in ['rules-7-3-6', 'rules-7-3-5']; }      // the app before this version goes on with these rules
+    match /release/{which} { allow get: if active() && which in ['rules-7-3-7', 'rules-7-3-6']; }      // the app before this version goes on with these rules
 
     // Everything else is closed.
     match /{path=**} {

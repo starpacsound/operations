@@ -72,7 +72,7 @@ const Bundles = (() => {
     // v7.3: a phone or laptop with a wrong clock. off = how far it is from the site's own clock (shell.js asks once at opening, no database read);
     // the times saved with bookings, copies and the log are put right by it.
     const clock = { off: 0, sure: false, ms: () => Date.now() + clock.off, iso: () => new Date(clock.ms()).toISOString() };
-    const timing = { away: 60 * 1000, resume: 4000, retry: 30 * 1000 };   // v7.2: see watchInventory (the checks shorten them)
+    const timing = { away: 60 * 1000, resume: 4000, retry: 30 * 1000, gather: 5000, busy: 20 * 1000 };   // v7.2: see watchInventory (the checks shorten them)
     let interest = true, resume = null;   // R5 (change 6): see watchInventory / setInterest
     let trusted = () => false;        // the app sets this to isAdmin()
     // What the index above stands for: the change number it is up to date with, the bundles it holds, and whether those
@@ -322,6 +322,7 @@ const Bundles = (() => {
     // This browser's own saved changes (seq + the full assets written). When invMeta/changes reports them, the app applies
     // them from here instead of reading the same assets back from the database.
     const ownTx = [];
+    let hurry = null;                 // the notice of an own save can come in before the save's own answer: then it is not held back any longer
     // Y2: which assets each of those saves put in which bundle (ids only, no data), kept for as long as the change list can
     // still mention the save (it holds at most RECENT_KEEP entries), so a long import's later parts still know its first
     // parts as this browser's own and don't read every new asset back.
@@ -329,6 +330,7 @@ const Bundles = (() => {
     function noteOwn(applied) {
         ownTx.push(applied);
         if (ownTx.length > 30) ownTx.shift();
+        if (hurry) hurry();
         ownIds.set(applied.seq, applied.ops.map(b => ({ bid: b.bid, sets: Object.fromEntries(Object.keys(b.sets).map(id => [id, 1])), dels: b.dels })));
         if (ownIds.size > RECENT_KEEP) ownIds.delete(ownIds.keys().next().value);
     }
@@ -512,8 +514,20 @@ const Bundles = (() => {
         let done = 0, all = [];
         for (let p = 0; p < parts.length; p++) {
             let applied = null, built = [], sent = null;
-            try {
-                await db.runTransaction(async t => {
+            // v7.3.7: when somebody else saves stock in the same instant, the database judges a non-Admin's save against their newer list of
+            // changes before it notices the clash, and answers "not allowed". The save is then worked out again from the newer records, a few
+            // times with a short pause; a real refusal is refused each time and reported as before. (As commitReadTx in store.js does.)
+            const attempt = async () => {
+                for (let tries = 1; ; tries++) {
+                    try { return await run(); }
+                    catch (err) {
+                        if (tries > 3 || !sent || !denied(err)) throw err;
+                        sent = null;
+                        await new Promise(r => setTimeout(r, tries * (150 + Math.random() * 300)));
+                    }
+                }
+            };
+            const run = async () => db.runTransaction(async t => {
                     // The connection to the database runs a save again by itself when no answer came: not when the first one is there (v7.3.5)
                     if (sent && await ranBefore(t, db, sent.probes)) { applied = sent.applied; built = sent.built; return; }
                     applied = null; sent = null;
@@ -565,7 +579,9 @@ const Bundles = (() => {
                     });
                     t.set(metaRef, meta);
                     sent = { probes: probesOf(part), applied, built };
-                });
+            });
+            try {
+                await attempt();
             } catch (e) {
                 let err = e;
                 try { await orThrow(err, sent && sent.probes, serverGet(db), parts[p].length, parts.length, sent && sent.built); err = null; applied = sent.applied; built = sent.built; } catch (x) { err = x; }
@@ -770,6 +786,9 @@ const Bundles = (() => {
                     if (stopped) return;
                     // v7.3.5: no count to be had: the whole list is loaded again when the last time is more than a day ago
                     if (n === null ? !(Date.now() - fullAt < WHOLE_MS) : n !== rowsNow().length) return whole();
+                    // The answer is complete up to now, so the next opening asks only from here: many records saved in the same minute
+                    // (a bulk step) are otherwise read again at every opening until something newer is saved.
+                    if (n !== null && clock.sure) mark = Math.max(mark, clock.ms() - KEEP_MARGIN_MS);
                     save(); cb(rowsNow(), false);
                 }, () => { if (!stopped) whole(); });
             }, err => { if (!stopped) { console.warn("Kept list:", err && err.code); whole(); } }, true);
@@ -976,11 +995,28 @@ const Bundles = (() => {
         // (at most timing.resume: without a connection the stock already here is shown).
         let unsub = null, awayTimer = null, waiting = [];
         const answered = () => { const w = waiting; waiting = []; w.forEach(f => f()); };
+        // A long run of other people's saves (a Co-Admin's import, a shelf numbered in order): the first three are fetched at once as
+        // always, those that follow a few seconds' worth together, so many edits of one group become one download of it instead of a read each.
+        // This person's own saves are never held up (they come from memory).
+        let runs = [], soon = null, soonMeta = null;
+        const ran = () => { runs.push(Date.now()); };
+        const gather = meta => {
+            runs = runs.filter(t => Date.now() - t < timing.busy);
+            const wait = runs.length < 3 || store.mode === "demo" ? 0 : timing.gather - (Date.now() - runs[runs.length - 1]);
+            if (wait > 0 && st && meta && !legacyUnsub && !waiting.length && meta.seq > st.seq && !ownTx.some(x => x.seq > st.seq && x.seq <= meta.seq)) {
+                soonMeta = meta;
+                if (!soon) soon = setTimeout(() => { soon = null; if (stopped) return; if (interest) { ran(); run(soonMeta); } else held = soonMeta; }, wait);
+                return null;
+            }
+            clearTimeout(soon); soon = null; ran();
+            return run(meta);
+        };
+        hurry = () => { if (soon && interest) gather(soonMeta); };
         const listen = () => {
             unsub = store.watchDoc("invMeta", "changes", (meta, fromCache) => {
                 if (!meta && fromCache === true) return;
-                if (!interest && meta && st && !legacyUnsub) { held = meta; return; }
-                held = null; run(meta).then(answered);
+                if (!interest && meta && st && !legacyUnsub) { clearTimeout(soon); soon = null; held = meta; return; }      // (one still waiting is older: it must not come after this one)
+                held = null; const now = gather(meta); if (now) now.then(answered);
             }, err => { fail(err); answered(); }, { cacheFlag: true });
         };
         const stopListening = () => { const u = unsub; unsub = null; if (u) try { u(); } catch (e) { /* ignore */ } };
@@ -1002,7 +1038,7 @@ const Bundles = (() => {
         };
         resume = mine;
         return () => {
-            stopped = true; held = null; clearTimeout(awayTimer); clearTimeout(retryTimer); answered(); if (resume === mine) resume = null; stopLegacy(); stopListening(); clearTimeout(saveTimer); if (st) cache.put(key, st);
+            stopped = true; held = null; clearTimeout(soon); clearTimeout(awayTimer); clearTimeout(retryTimer); answered(); if (resume === mine) resume = null; hurry = null; stopLegacy(); stopListening(); clearTimeout(saveTimer); if (st) cache.put(key, st);
             // The next person to sign in on this tab starts from the browser copy, not from this session's memory.
             synced.seq = -1; synced.bids = new Set(); synced.complete = false; ownTx.length = 0; ownIds.clear();
         };
@@ -1017,6 +1053,7 @@ const Bundles = (() => {
     // A copy is good for a day after the whole list was last read; one saved again from its changes keeps that day. Bookings, whose changes carry
     // the database's own time (byChg), up to a week, but after the first day only while the database counts as many records as the copy and its
     // changes make together (1 read). Free days and people carry the device's time, which can be wrong, so they are read in full once a day.
+    // Who may not save a copy (canWrite) uses it for up to a week, counted in the same way: they would read the whole list again at every opening.
     const WEEK_MS = 7 * 24 * 3600 * 1000, SURE_MS = 24 * 3600 * 1000;
 
     // One saved copy of a whole list + only the docs changed since it was saved (availability months, people).
@@ -1059,7 +1096,7 @@ const Bundles = (() => {
             if (stopped || fullMode) return;
             const age = copy && copy.builtAt ? clock.ms() - Date.parse(copy.builtAt) : NaN;      // one dated in the future is not believed (S12)
             // (byChg: a copy from before that time was kept is made again in full, once)
-            const fresh = copy && copy.rows && (!spec.byChg || copy.by === "chg") && age > -SKEW_MS && age < (spec.byChg ? WEEK_MS : SURE_MS) && !(Date.parse(copy.mark) > clock.ms() + SKEW_MS) && (!spec.validFrom || copy.builtAt >= spec.validFrom);
+            const fresh = copy && copy.rows && (!spec.byChg || copy.by === "chg") && age > -SKEW_MS && age < (spec.byChg || !spec.canWrite ? WEEK_MS : SURE_MS) && !(Date.parse(copy.mark) > clock.ms() + SKEW_MS) && (!spec.validFrom || copy.builtAt >= spec.validFrom);
             if (!fresh) return full();
             base = copy.rows || {};
             const since = copy.mark ? new Date(Date.parse(copy.mark) - (spec.byChg ? CHG_SKEW_MS : SKEW_MS)).toISOString() : "";

@@ -41,7 +41,7 @@ const dayState = (doc, day) => !doc ? "" : (doc.conf || []).includes(day) ? "C" 
 const memberDayState = (doc, day, m) => { const s = dayState(doc, day); return (s === "S" || s === "C") && memberBlind(m) ? ((doc.avail || []).includes(day) ? "A" : "") : s; };
 const myAvailDoc = m => availMine.find(d => d.month === m);
 // Availability time window for a day ("" = all day)
-const dayTimes = (doc, day) => (doc && doc.times && doc.times[day]) || "";
+const dayTimes = (doc, day) => { const w = doc && doc.times && doc.times[day]; return typeof w === "string" ? w : ""; };      // (anything but text would stop the whole roster from drawing)
 const fmtWindow = w => { if (!w) return "All day"; const [a, b] = w.split("-"); return `${fmtTime(a)}–${fmtTime(b)}`; };
 
 const canBook = () => can("avail", "book");
@@ -143,7 +143,7 @@ const Roster = (() => {
         tellOld(old, "the app was closed");
     }
     function splitOld(all) {
-        const now = Date.now(), fresh = all.filter(n => typeof n.t === "number" && now - n.t <= NOTICE_MAX_AGE);
+        const now = nowMs(), fresh = all.filter(n => typeof n.t === "number" && now - n.t <= NOTICE_MAX_AGE);
         return { fresh, old: all.length - fresh.length };
     }
     const tellOld = (old, why) => { if (old) toast(`${old} booking ${old === 1 ? "change was" : "changes were"} not emailed: ${why} before ${old === 1 ? "it" : "they"} went out. Please tell the crew yourself.`, "err", Infinity); };
@@ -152,7 +152,7 @@ const Roster = (() => {
     function note(n) {
         if (!enabled() || !claim()) return;
         if (typeof monthPublished === "function" && !monthPublished(n.month)) return;   // v7.1.1: a booking made while the month is hidden is never emailed, not even at Publish
-        notices = merge(notices, [{ ...n, t: Date.now() }]);
+        notices = merge(notices, [{ ...n, t: nowMs() }]);
         remember();
     }
     function schedule(ms) { clearTimeout(timer); timer = setTimeout(flush, ms); }
@@ -425,22 +425,34 @@ const Hidden = (() => {
 const bookChecks = new Map();              // month -> the lists of it that are open now: { own, apart, failed }
 const bookChecking = m => [...(bookChecks.get(m) || [])].some(s => s.failed || !(s.own && s.apart));
 const mayBookNow = m => canBook() && !bookChecking(m);
-const bookCheckNote = m => !bookChecking(m) ? "" : `<span class="av-checking muted small" role="status">${[...bookChecks.get(m)].some(s => s.failed) ? "The latest bookings couldn't be checked. Close the app and open it again." : "Checking latest bookings…"}</span>`;
+const bookCheckNote = m => !bookChecking(m) ? "" : `<span class="av-checking muted small" role="status">${[...bookChecks.get(m)].some(s => s.failed) ? "The latest bookings couldn't be checked. Trying again…" : "Checking latest bookings…"}</span>`;
 async function booksChecked(m, ms = 10000) {        // before a booking save: a press that came too early waits a moment
     for (const end = Date.now() + ms; bookChecking(m); await new Promise(r => setTimeout(r, 50))) {
-        if ([...bookChecks.get(m)].some(s => s.failed)) throw new Error("The latest bookings couldn't be checked, so nothing was saved. Close the app and open it again.");
+        if ([...bookChecks.get(m)].some(s => s.failed)) throw new Error("The latest bookings couldn't be checked, so nothing was saved. Try again in a minute.");
         if (Date.now() > end) throw new Error("The latest bookings are still being checked. Nothing was saved. Try again in a moment.");
     }
 }
+// A check that failed (the signal dropped just then, the database refused for a moment) is asked again after a wait. Until it is answered nobody is booked.
+const BOOK_RETRY_MS = [5000, 15000, 30000, 60000, 120000];
 function watchBookMonth(m, cb, onErr) {
     const st = { own: false, apart: m < PUBLISH_FROM, failed: false };
     if (!bookChecks.has(m)) bookChecks.set(m, new Set());
     bookChecks.get(m).add(st);
-    const off = watchBookRows(m, st, cb, err => { st.failed = true; if (onErr) onErr(err); });
-    return () => { bookChecks.get(m).delete(st); off(); };
+    let off = null, timer = null, tries = 0, told = false;
+    const start = () => {
+        off = watchBookRows(m, st, rows => { if (st.own && st.apart && !st.failed) { tries = 0; told = false; } cb(rows); }, err => {
+            st.failed = true;
+            if (timer) return;                 // both lists of the month can fail together
+            timer = setTimeout(() => { timer = null; off(); Object.assign(st, { own: false, apart: m < PUBLISH_FROM, failed: false }); start(); }, BOOK_RETRY_MS[Math.min(tries++, BOOK_RETRY_MS.length - 1)]);
+            if (!told && onErr) onErr(err);
+            told = true; requestRender();
+        });
+    };
+    start();
+    return () => { clearTimeout(timer); bookChecks.get(m).delete(st); off(); };
 }
 function watchBookRows(m, st, cb, onErr) {
-    const opts = { canWrite: canSeeAll() };
+    const opts = { canWrite: seesHidden() };      // a Member who may only look uses the saved copies, and does not save them
     if (m < PUBLISH_FROM) return Bundles.watchAvailMonth(store, m, opts, (rows, checked) => { st.own = !!checked; cb(rows); }, onErr);
     let own = null, apart = null, stopped = false, offApart = null;
     const send = () => {
@@ -747,7 +759,9 @@ async function setMonthPublished(m, on) {
     try { await Release.guard(); } catch (er) { return toast(friendlyError(er), "err", 10000); }
     monthMoving = true; renderAvailability();
     const mail = on && Summary.take();
+    publishUnsure = null;
     try { await setMonthPublishedNow(m, on); } finally { monthMoving = false; renderAvailability(); }
+    if (publishUnsure) { publishUnsure.mail = mail; return publishArrived(); }      // (it sends the summary itself: never two runs)
     if (mail && monthPublished(m)) await Summary.send(m, nowMs());
 }
 // Gear lists already started for that month's shows: Hide takes the crew off them (they could still read them), Publish puts them back.
@@ -771,10 +785,26 @@ async function setMonthPublishedNow(m, on) {
         // Only this month is added to / taken off the stored list, so two Admins changing different months both keep theirs.
         await commitOps([{ op: "merge", col: "settings", id: "app", data: { publishedMonths: on ? Fv.union(m) : Fv.remove(m), updatedBy: myEmail(), updatedAt: nowIso() } },
             makeLog(on ? "Month published" : "Month hidden", { label: monthTitle(m) }, [], on ? "Members can now see it" : "Members no longer see it")]);
-    } catch (er) { return toast(friendlyError(er), "err"); }
+    } catch (er) {
+        if (er && er.unsure) publishUnsure = { m, on };
+        return toast(friendlyError(er), "err");
+    }
     const cur = (settings.app && settings.app.publishedMonths) || [];      // (as it is now: another month may have been changed meanwhile)
     settings.app = { ...(settings.app || {}), publishedMonths: on ? uniq([...cur, m]).sort() : cur.filter(x => x !== m) };   // at once, so the send below never judges the month by the old list
     publishedChanged();
+    await monthMoved(m, on);
+}
+// A Publish or Hide whose answer got lost with the signal: when the settings say it went through after all, the rest is done then (publishedChanged).
+let publishUnsure = null;          // { m, on, mail }
+async function publishArrived() {
+    const x = publishUnsure;
+    if (!x || monthMoving || monthPublished(x.m) !== x.on) return;
+    publishUnsure = null;
+    if ((settings.app || {}).updatedBy !== myEmail()) return;       // somebody else published or hid it since: their device does the rest (and sends the one summary)
+    await monthMoved(x.m, x.on);
+    if (x.mail && monthPublished(x.m)) await Summary.send(x.m, nowMs());
+}
+async function monthMoved(m, on) {
     // v7.1.1: Publish sends the whole month once; Hide cancels anything still waiting for it and only hides its tab.
     if (on) Roster.push(m); else Roster.hide(m);
     toast(on ? `${monthTitle(m)} published` : `${monthTitle(m)} hidden from members`);
@@ -906,6 +936,7 @@ async function saveMine(m, next, logs, base) {
             // read inside the save: the day's place on the show is given back too, and a day a booker added meanwhile stays
             bkOps.push({ op: "read", key: ["withdraw", doc.bkAt || "", ...gone], reads: [["bookings", doc.id]], build: ([d]) => {
                 if (!d) return [];
+                if (gone.some(day => (d.conf || []).includes(day))) throw new Error("You were just confirmed for that day, so you can't withdraw any more. Please ask an Admin or Co-Admin.");
                 const shows = { ...(d.shows || {}) }; gone.forEach(day => { delete shows[day]; });
                 return [{ op: "update", col: "bookings", id: doc.id, data: { soft: (d.soft || []).filter(x => !gone.includes(x)), withdrawn: uniq([...(d.withdrawn || []), ...gone.filter(x => (d.soft || []).includes(x))]).sort(), shows, updatedAt: stamp.updatedAt, updatedBy: stamp.updatedBy } }];
             } });
@@ -1087,7 +1118,7 @@ function maybeAskToast() {
 function remindPanelHtml() {
     if (!can("avail", "remind")) return "";
     const m = availMonth;
-    if (m < thisMonth()) return "";
+    if (m < thisMonth() || bookChecking(m)) return "";      // before the list is there everybody would seem "not filled"
     const people = rosterPeople().sort(rosterCmp);
     const sent = reminders.filter(r => r.month === m);
     const info = p => {
@@ -1116,6 +1147,7 @@ function remindPanelHtml() {
 
 // m / grid: another month than the one on screen (the Today page reminds for next month).
 async function remindNow(kind, m = availMonth, grid = availGrid) {
+    if (bookChecking(m)) return toast("The list of who has filled it in is still loading. Nobody was reminded. Try again in a moment.", "err");
     const people = rosterPeople(grid);
     const missing = people.filter(p => !monthFilled(p.doc) && !availOptional(p.uid));
     const uids = kind === "all" ? missing.map(p => p.uid) : [...document.querySelectorAll("[data-rm-uid]:checked")].map(c => c.dataset.rmUid);

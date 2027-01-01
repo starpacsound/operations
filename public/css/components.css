@@ -421,7 +421,7 @@ input[data-combo]:not([readonly]):not(:disabled) { background-image: linear-grad
 .qty-input { min-width: 60px; text-align: right; }
 
 /* Sub tabs (Inventory Check) */
-.sub-tabs { display: flex; gap: .25rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; }
+.sub-tabs { display: flex; flex-wrap: wrap; gap: .25rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; }
 .sub-tab { background: none; border: none; border-bottom: 2px solid transparent; color: var(--muted); padding: .55rem .9rem; font: 600 var(--fs-sm) var(--font); cursor: pointer; margin-bottom: -1px; }
 .sub-tab.active { color: var(--text); border-bottom-color: var(--accent); }
 .round-picker { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: .8rem; }
@@ -1015,3 +1015,4 @@ html.gd-lock, html.gd-lock body { overflow: hidden; }
 .rc-list .rc-warn .rc-i { color: var(--warn); }
 .rc-list .rc-muted { color: var(--text-2); }
 .rc-list .u-sub { display: block; padding-left: 1.4em; }
+.empty-cell .btn { max-width: 100%; white-space: normal; }

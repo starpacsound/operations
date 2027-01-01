@@ -58,7 +58,7 @@ function siRender() {
         const admin = isAdmin();
         box.innerHTML = siMaySource() ? `
             ${admin ? `<p class="muted small" style="margin:0 0 .6rem">One-time setup. The script address is shared by both imports; each kind has its own Sheet. See <b>docs/how-sheet-import-works.md</b> for the steps.</p>
-            <div class="field"><label for="si-url">Import script address <span class="hint">from Deploy &gt; Manage deployments, ends in /exec</span></label><input type="text" id="si-url" value="${esc(siUrl())}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off"></div>` : `<p class="muted small" style="margin:0 0 .6rem">Which Google Sheet ${L.toLowerCase()} assets are imported from, for everyone.</p>`}
+            <div class="field"><label for="si-url">Import script address <span class="hint">from Deploy &gt; Manage deployments, ends in /exec</span></label><input type="text" id="si-url" value="${esc(siUrl())}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" ${isPrimary() ? "" : "disabled title=\"Only the Primary Admin can change this\""}></div>` : `<p class="muted small" style="margin:0 0 .6rem">Which Google Sheet ${L.toLowerCase()} assets are imported from, for everyone.</p>`}
             <div class="field"><label for="si-sheet">${L} assets Sheet link</label><input type="text" id="si-sheet" value="${esc(siSheet(k))}" placeholder="https://docs.google.com/spreadsheets/d/…/edit" autocomplete="off"></div>
             ${err}<div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="button" class="btn btn-primary" id="si-save">Save and check the Sheet</button></div>`
             : `<div class="empty-state">Import from Google Sheet has not been set up yet. Ask an Admin.</div>`;
@@ -102,9 +102,9 @@ function siRender() {
 
 async function siSaveSetup() {
     if (!siMaySource() || si.busy) return;
-    const admin = isAdmin(), url = admin ? ($("si-url").value || "").trim() : siUrl(), sheet = ($("si-sheet").value || "").trim();
+    const admin = isPrimary(), url = admin ? ($("si-url").value || "").trim() : siUrl(), sheet = ($("si-sheet").value || "").trim();
     si.err = "";
-    if (!url && !admin) { si.err = "The import script has not been set up yet. Ask an Admin."; return siRender(); }
+    if (!url && !admin) { si.err = "The import script has not been set up yet. Ask the Primary Admin."; return siRender(); }
     if (admin && !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { si.err = "The script address should look like https://script.google.com/macros/s/…/exec"; return siRender(); }
     if (!/\/spreadsheets\/d\/[\w-]{20,}/.test(sheet)) { si.err = "That does not look like a Google Sheet link."; return siRender(); }
     si.busy = true;

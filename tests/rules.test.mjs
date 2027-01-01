@@ -57,6 +57,7 @@ await env.withSecurityRulesDisabled(async ctx => {
     await put("users/mem", prof("mem@x.com", "Member", { displayName: "M", casualId: "C1" }));
     await put("users/mem2", prof("mem2@x.com", "Member"));
     await put("users/memAll", prof("memall@x.com", "Member", { perm: permWith(MEM, { shows: { viewAll: true } }) }));
+    await put("users/avAll", prof("avall@x.com", "Member", { perm: permWith(MEM, { avail: { view: true, edit: true, viewAll: true } }) }));
     await put("users/evAll", prof("evall@x.com", "Member", { perm: permWith(MEM, { events: { view: true, viewAll: true } }) }));
     await put("users/condMem", prof("cond@x.com", "Member", { editCols: ["condition"] }));
     await put("users/crew", prof("crew@x.com", "Member", {
@@ -401,6 +402,7 @@ await t("unit fault report: a verifier confirms 1 of the 2 units", assertSucceed
     await t("this month only: this month opens", assertSucceeds(J("m1", 0))); await t("...last month doesn't", assertFails(J("m1", -1)));
     await limit(-1, -1);
     await t("back to no limit", assertSucceeds(J("m1", -3)));
+    await seed(db => updateDoc(doc(db, "settings/app"), { publishedMonths: [] }));       // the months just published are real ones (this month and before): the checks below have hidden months of their own
     await t("a Co-Admin can't lift the limit", assertFails(S("co_brand", { backCo: 12 })));
     // ---- a last day of access
     await t("access end date: the day after it the database is shut", assertFails(getDoc(doc(as("ended"), "settings/app")))); await t("...on the last day itself it is open", assertSucceeds(getDoc(doc(as("lastDay"), "settings/app"))));
@@ -561,18 +563,18 @@ await t("member can't read check history", assertFails(getDoc(doc(mem, "audits/R
 await t("member can't start a round", assertFails(setDoc(doc(mem, "audits/R2"), { status: "open", venue: "Warehouse" })));
 await t("co-admin starts a round", assertSucceeds(setDoc(doc(co, "audits/R2"), { status: "open", venue: "Warehouse", name: "Oct" })));
 const tickSet = (who, id, data) => setDoc(doc(who, "checkTicks/" + id), data, { merge: true });
-await t("member ticks an asset in an open round", assertSucceeds(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "wired1", ticks: { wired1: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "mem" } } })));
-await t("another member ticks a different asset in the same record", assertSucceeds(tickSet(mem2, "R1_0", { roundId: "R1", shard: 0, last: "wl1", ticks: { wl1: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "mem2" } } })));
+await t("member ticks an asset in an open round", assertSucceeds(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "wired1", ticks: { wired1: { checked: true, at: "t", by: "mem@x.com", byName: "M", byUid: "mem" } } })));
+await t("another member ticks a different asset in the same record", assertSucceeds(tickSet(mem2, "R1_0", { roundId: "R1", shard: 0, last: "wl1", ticks: { wl1: { checked: true, at: "t", by: "mem2@x.com", byName: "mem2", byUid: "mem2" } } })));
 await t("both ticks are kept", assertSucceeds(getDoc(doc(mem, "checkTicks/R1_0")).then(d => { if (!d.data().ticks.wired1 || !d.data().ticks.wl1) throw new Error("lost a tick"); })));
-await t("member unticks their asset", assertSucceeds(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "wired1", ticks: { wired1: { checked: false, at: "t2", by: "x@x.com", byName: "X", byUid: "mem" } } })));
-await t("anyone with the tab can re-tick someone else's asset (as themselves)", assertSucceeds(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "wl1", ticks: { wl1: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "mem" } } })));
-await t("a save can't change a tick other than `last`", assertFails(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "wired1", ticks: { wired1: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "mem" }, zz9: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "mem" } } })));
-await t("can't tick as someone else", assertFails(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "x9", ticks: { x9: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "co" } } })));
-await t("record id must match round + shard", assertFails(tickSet(mem, "R1_7", { roundId: "R1", shard: 0, last: "x9", ticks: { x9: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "mem" } } })));
-await t("shard must be below the round's record count", assertFails(tickSet(mem, "R1_1", { roundId: "R1", shard: 1, last: "x9", ticks: { x9: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "mem" } } })));
+await t("member unticks their asset", assertSucceeds(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "wired1", ticks: { wired1: { checked: false, at: "t2", by: "mem@x.com", byName: "M", byUid: "mem" } } })));
+await t("anyone with the tab can re-tick someone else's asset (as themselves)", assertSucceeds(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "wl1", ticks: { wl1: { checked: true, at: "t", by: "mem@x.com", byName: "M", byUid: "mem" } } })));
+await t("a save can't change a tick other than `last`", assertFails(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "wired1", ticks: { wired1: { checked: true, at: "t", by: "mem@x.com", byName: "M", byUid: "mem" }, zz9: { checked: true, at: "t", by: "mem@x.com", byName: "M", byUid: "mem" } } })));
+await t("can't tick as someone else", assertFails(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "x9", ticks: { x9: { checked: true, at: "t", by: "co@x.com", byName: "X", byUid: "co" } } })));
+await t("record id must match round + shard", assertFails(tickSet(mem, "R1_7", { roundId: "R1", shard: 0, last: "x9", ticks: { x9: { checked: true, at: "t", by: "mem@x.com", byName: "M", byUid: "mem" } } })));
+await t("shard must be below the round's record count", assertFails(tickSet(mem, "R1_1", { roundId: "R1", shard: 1, last: "x9", ticks: { x9: { checked: true, at: "t", by: "mem@x.com", byName: "M", byUid: "mem" } } })));
 await t("no extra fields in a tick", assertFails(tickSet(mem, "R1_0", { roundId: "R1", shard: 0, last: "x9", ticks: { x9: { checked: true, byUid: "mem", note: "hi" } } })));
-await t("can't tick a finished round", assertFails(tickSet(mem, "R0_0", { roundId: "R0", shard: 0, last: "wired1", ticks: { wired1: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "mem" } } })));
-await t("user without the Check tab can't tick", assertFails(tickSet(as("crew"), "R1_0", { roundId: "R1", shard: 0, last: "wl2", ticks: { wl2: { checked: true, at: "t", by: "x@x.com", byName: "X", byUid: "crew" } } })));
+await t("can't tick a finished round", assertFails(tickSet(mem, "R0_0", { roundId: "R0", shard: 0, last: "wired1", ticks: { wired1: { checked: true, at: "t", by: "mem@x.com", byName: "M", byUid: "mem" } } })));
+await t("user without the Check tab can't tick", assertFails(tickSet(as("crew"), "R1_0", { roundId: "R1", shard: 0, last: "wl2", ticks: { wl2: { checked: true, at: "t", by: "crew@x.com", byName: "X", byUid: "crew" } } })));
 await t("member reads a round's tick records", assertSucceeds(getDocs(query(collection(mem, "checkTicks"), where("roundId", "in", ["R1"])))));
 await t("member can't clear a round's ticks", assertFails(deleteDoc(doc(mem, "checkTicks/R1_0"))));
 await t("co-admin clears a round's ticks when finishing", assertSucceeds(deleteDoc(doc(co, "checkTicks/R1_0"))));
@@ -689,6 +691,9 @@ await t("v7.3.2: month copy: ...one with a wrong count", assertFails(mCopy({ n: 
 await t("v7.3.2: month copy: ...and one with a date that isn't one", assertFails(mCopy({ builtAt: "soon" })));
 await t("v7.3.2: the change record can't lose the bundles", (async () => { const m = await raw("invMeta/changes"); await assertFails(setDoc(doc(mem, "invMeta/changes"), { ...m, seq: m.seq + 1, bundles: {} })); })());
 await t("month copy: member can't read it", assertFails(getDoc(doc(mem, "availMonths/2026-11"))));
+await t("month copy: a Member who may only look (See everyone's availability) reads it, and can't overwrite it", assertSucceeds(getDoc(doc(as("avAll"), "availMonths/2026-11"))));
+await t("...nor by hand", assertFails(setDoc(doc(as("avAll"), "availMonths/2026-11"), { month: "2026-11", rows: {}, mark: nowT(), builtAt: nowT(), n: 0 })));
+await t("...nor the copy of a published month's bookings", assertFails(setDoc(doc(as("avAll"), "bookingMonths/2027-01"), { month: "2027-01", rows: {}, mark: nowT(), builtAt: nowT(), n: 0, by: "chg" })));
 await t("month copy: member can't write it", assertFails(setDoc(doc(mem, "availMonths/2026-12"), { month: "2026-12", rows: {}, mark: "", builtAt: "", n: 0 })));
 await t("month copy: id must match the month", assertFails(setDoc(doc(co, "availMonths/2026-12"), { month: "2026-11", rows: {}, mark: "", builtAt: "", n: 0 })));
 await t("month copy: booker queries only changed avail docs",
@@ -1208,14 +1213,14 @@ await t("v7.3.2: other details of the show can be changed", assertSucceeds(updat
 await t("v7.3.2: taken off, the day is free and another show can have them", assertSucceeds((async () => { await book("P1", [], "mem", {}); await book("P2", ["mem"], "mem", { "05": "P2" }); })()));
 await t("v7.3.2: before 2027 nothing changes", assertSucceeds(updateDoc(doc(co, "jobs/PO"), crewOf(["mem2"]))));
 await t("v7.3.2: a new show with its first person", assertSucceeds((async () => { const b = writeBatch(co); b.set(doc(co, "bookings/mem2_2027-03"), draft("mem2", "2027-03", { shows: { "05": "PN" } })); b.set(doc(co, "jobs/PN"), vJob("2027-03", ["mem2"])); await b.commit(); })()));
-await t("v7.3.2: an approved person may ask for this version's rules", Promise.all([assertSucceeds(getDoc(doc(mem, "release/rules-7-3-6"))), assertSucceeds(getDoc(doc(mem, "release/rules-7-3-5")))]));       // the app before this one goes on meanwhile
+await t("v7.3.2: an approved person may ask for this version's rules", Promise.all([assertSucceeds(getDoc(doc(mem, "release/rules-7-3-7"))), assertSucceeds(getDoc(doc(mem, "release/rules-7-3-6")))]));       // the app before this one goes on meanwhile
 await t("v7.3.2: ...not for any other name", assertFails(getDoc(doc(mem, "release/rules-9"))));
-await t("v7.3.2: ...and a person with a temporary password may not", assertFails(getDoc(doc(as("tmp"), "release/rules-7-3-5"))));
+await t("v7.3.2: ...and a person with a temporary password may not", assertFails(getDoc(doc(as("tmp"), "release/rules-7-3-7"))));
 await t("v7.3: a person may ask whether they have a record for a month yet", assertSucceeds(getDoc(doc(mem2, "avail/mem2_2026-11"))));
 await t("v7.3: ...not whether someone else has", assertFails(getDoc(doc(mem2, "avail/mem_2026-11"))));
 
 await env.withSecurityRulesDisabled(c => setDoc(doc(c.firestore(), "audits/R73"), { status: "open", venue: "Warehouse", name: "v7.3", shards: 2 }));
-const tk = (uid, more = {}) => ({ checked: true, at: "t", by: uid + "@x.com", byName: uid, byUid: uid, ...more });
+const tk = (uid, more = {}) => ({ checked: true, at: "t", by: uid + "@x.com", byName: ({ mem: "M" })[uid] || uid, byUid: uid, ...more });
 const group = (uid, ids, more = {}) => ({ roundId: "R73", shard: 0, last: ids[ids.length - 1], many: ids, ticks: Object.fromEntries(ids.map(i => [i, tk(uid)])), ...more });
 const ten = Array.from({ length: 10 }, (_, i) => "g" + i);
 await t("v7.3: ten ticks saved together, new record", assertSucceeds(tickSet(mem, "R73_0", group("mem", ten))));

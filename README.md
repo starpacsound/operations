@@ -1,4 +1,4 @@
-# Showbase / STAR Inventory - Gear, Shows & Crew (v7.3.6)
+# Showbase / STAR Inventory - Gear, Shows & Crew (v7.3.7)
 
 A live inventory app for a production / AV team. **Firebase Auth + Firestore** hold the data and logins,
 every change is also pushed **one-way to Google Sheets** as a backup, and the site is a static page hosted on **GitHub Pages**.
@@ -13,6 +13,17 @@ Browser (GitHub Pages)  ──read/write──▶  Firestore  (source of truth, 
 Try it with no setup: open `public/index.html?demo` (offline sample data, quick sign-in buttons, nothing is saved).
 
 ---
+
+## What's new in v7.3.7 - the audit fixes, and a maintenance button
+- **Maintenance in progress** (Settings, Admins only): press it before an upload. Everybody else sees a message, booking is paused, and open pages load the new version when it is finished. Ends by itself after 12 hours if it is forgotten. Kept in `settings/app.maint`; the database itself keeps to the booking pause only.
+- **A lent item stays lent.** Reported faulty and repaired while it is out, it goes back to On Loan, never to Available. An item lent meanwhile can't be deleted, one item can't be on two open loans, and an item returned from the catalogue is marked back on its loan.
+- **Weak signal:** pages no longer stay on "Loading…", and a month's bookings that could not be checked are asked for again by themselves.
+- **Stock saves** refused only because somebody else saved in the same second are tried again. A run of other people's saves is fetched together.
+- **Typed text** is kept a while longer at the idle sign-out, and Reload asks first. **CSV imports** with unknown column names ask first. **PDFs** keep the plain letter of Vietnamese names.
+- **Database rules:** ticks, new requests and reports are small and in the writer's own name; free-day records stay small; only bookers write the shared month copies; without "Confirm bookings" a show's Confirmed mark stays as it is.
+- **Restore** (backup script): a show that comes back leaves off crew who are on another show and names who to check; booking is paused first when the settings are gone; a restore cut off after changing the Primary Admin goes on; no nightly copy of stock groups that still have to be rebuilt; daily copies stay as long as a later one needs them.
+- **Set-up:** publish `firestore.rules`, upload the app, paste `apps-script/Code.gs` and `apps-script/guides/Code.gs` (keep your own settings at the top) as a **new version**. The Shows and Sheet import scripts and the indexes stay as they are. The app of 7.3.6 goes on working with these rules, and this app with the rules of 7.3.6 (it says booking is paused until the new ones are in).
+- **To undo:** tick Pause booking and repair forward.
 
 ## What's new in v7.3.6 - easier to use, fewer reads
 - **The phone's Back button** closes what is on top (a pop-up, a question, the pack-down list, the menu) instead of leaving the app. A form with something typed in it asks first.
@@ -546,7 +557,7 @@ To change the host username, edit `HOST_USERNAME` in `apps-script/Code.gs` (the 
 - The extra scopes in `appsscript.json` (`identitytoolkit`, `cloud-platform`) will show up on the authorise screen - that's expected.
 - If a reset says *Firebase refused the change (403)*, the deploying account isn't an Owner/Editor of the Firebase project.
 
-"Anyone" only makes the URL reachable. Every request must carry a valid Firebase sign-in token for an **active** user or Apps Script rejects it. Share the Sheet with Admins only.
+"Anyone" only makes the URL reachable. Every request must carry a valid Firebase sign-in token for an **active** user or Apps Script rejects it. Keep yourself the only Editor of the Sheet; share it with other Admins as Viewer only (an Editor can change the script, which runs with your Google rights).
 
 ### 4. GitHub
 ```bash
@@ -622,7 +633,7 @@ GitHub runs all three groups on every upload and publishes the site only when th
 ## Security checklist (before go-live)
 1. `npm run test:rules` passes, then `npm run deploy:rules`.
 2. Strong host password (set via the backup Sheet's **Showbase admin** menu).
-3. Sheet sharing: **backup** = Admins only · **shows** = view-only.
+3. Sheet sharing: **backup** = you are the only Editor, other Admins Viewer · **shows** = view-only.
 4. Firebase › Authentication › Settings › **Authorized domains**: only your GitHub Pages address (plus localhost for testing).
 5. Google Cloud › APIs & Services › Credentials: restrict the **browser API key** to your site (HTTP referrers) and to the Identity Toolkit + Cloud Firestore APIs. The two Apps Scripts can't use that key (Apps Script sends no referrer, so backups, password resets and the Shows sync would stop): create a **second API key** restricted to the **Identity Toolkit API** only, with no application restriction, and paste it into `CFG.FIREBASE_API_KEY` in both `Code.gs` files **in the Apps Script editor only**. Don't commit that key to the GitHub Pages repo.
 6. Optional: Firebase **App Check** (reCAPTCHA) to stop scripted sign-up spam.

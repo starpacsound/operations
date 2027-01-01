@@ -7,9 +7,10 @@ const dayStore = {
     get(k) { try { return JSON.parse(localStorage.getItem(k) || "null"); } catch (e) { return null; } },
     set(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage blocked: it lasts until the page closes */ } },
     key: name => `sb_${name}_${authUser ? authUser.uid : ""}`,
-    // Someone else signed in on this device: what was kept here for others goes.
+    // Someone else signed in on this device: what was kept here for others goes. Pack-down ticks and check places are work in progress
+    // (X7.1), so they stay for their own person; favourites and venue memory go.
     keepOnly(uid) {
-        try { Object.keys(localStorage).filter(k => /^sb_(fav|chk|pack|venue)_/.test(k) && !k.endsWith("_" + uid)).forEach(k => localStorage.removeItem(k)); } catch (e) { /* ignore */ }
+        try { Object.keys(localStorage).filter(k => /^sb_(fav|venue)_/.test(k) && !k.endsWith("_" + uid)).forEach(k => localStorage.removeItem(k)); } catch (e) { /* ignore */ }
     }
 };
 

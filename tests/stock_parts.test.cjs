@@ -11,6 +11,7 @@ const ctx = { console, setTimeout, clearTimeout, Promise, Map, Set, JSON, Date }
 vm.createContext(ctx);
 vm.runInContext(src + "\nthis.Bundles = Bundles; this.ReadStats = ReadStats;", ctx);
 const B = ctx.Bundles;
+B.timing.gather = 0;      // these checks save many times within a second: each notice is fetched at once
 
 let pass = 0, fail = 0;
 const check = (name, ok) => { ok ? pass++ : fail++; console.log((ok ? "PASS " : "FAIL ") + name); };

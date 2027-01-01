@@ -190,7 +190,7 @@ check("other people share the crew-role read: one profile read each, no second c
   ctx.bigSet_("CN", cn);
   check("v7.3.2: long Chinese names fit the 9 KB pieces and come back whole", Object.keys(props).filter(k => /^CN_\d+$/.test(k)).every(k => Buffer.byteLength(props[k]) <= 9000) && JSON.stringify(ctx.bigGet_("CN")) === JSON.stringify(cn));
   check("v7.3.2: technical errors are not sent to the caller", (() => { const o = ctx.list_; ctx.list_ = () => { throw new TypeError("x is undefined"); }; const r = L("tAdmin"); ctx.list_ = o; return /had a problem/.test(r.error) && !/undefined/.test(r.error); })());
-  check("v7.3.2: the script says which release it is", JSON.parse(ctx.doGet().s).release === "7.3.2");
+  check("v7.3.2: the script says which release it is", JSON.parse(ctx.doGet().s).release === "7.3.7");
 }
 // storage in chunks
 const big = { sections: Array.from({ length: 50 }, (_, i) => ({ id: "s" + i, path: ["Section " + i], parent: "", guides: Array.from({ length: 20 }, (_, j) => ({ id: "g" + i + "_" + j, name: "Guide number " + j, updated: NOW, size: 1000 })) })), at: NOW };

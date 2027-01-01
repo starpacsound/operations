@@ -95,7 +95,7 @@ const slice = (f, a, b) => { const t = read(f), i = t.indexOf(a); return t.slice
     // ------------------------------------------------ dates (round 4, 10)
     set("settings", { app: {} });
     const bad = d => run("d => jobDateProblem([d])")(d), doubt = (d, a, b) => run("(d, a, b) => jobDoubts([d], a, b)")(d, a, b).length;
-    vm.runInContext("var addMonths = (m, k) => { const [y, n] = m.split(\"-\").map(Number), t = y * 12 + n - 1 + k; return `${Math.floor(t / 12)}-${String(t % 12 + 1).padStart(2, \"0\")}`; };", ctx); try { run("thisMonth()"); } catch (x) { vm.runInContext("var thisMonth = () => today().slice(0, 7);", ctx); }
+    vm.runInContext("var monthsAhead = () => 6, monthTitle = m => m; var addMonths = (m, k) => { const [y, n] = m.split(\"-\").map(Number), t = y * 12 + n - 1 + k; return `${Math.floor(t / 12)}-${String(t % 12 + 1).padStart(2, \"0\")}`; };", ctx); try { run("thisMonth()"); } catch (x) { vm.runInContext("var thisMonth = () => today().slice(0, 7);", ctx); }
     vm.runInContext(slice("jobs.js", "const JOB_YEARS", "// true = go on") + "\n" + slice("jobs.js", "function fmtTime(", "// Minutes from the start"), ctx);
     const soon = run("today()");
     check("dates: the year 0203, 2062 and 31 February are refused", !!bad("0203-01-05") && !!bad("2062-01-05") && !!bad("2027-02-31") && !bad("2028-02-29") && !bad(soon));

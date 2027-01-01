@@ -1,4 +1,4 @@
-"""Browser checks for v7.3.6 in demo mode: the phone's Back button, Tab inside pop-ups, tablet tables, the fifth weekday.
+"""Browser checks for v7.3.6 in demo mode: the phone's Back button, Tab inside pop-ups, tablet tables, the fifth weekday; for v7.3.7: a lent item stays lent, Maintenance in progress.
 Run: python3 tests/e2e_v736.py "http://127.0.0.1:8766/index.html?demo"   (needs CHROME or Playwright's own browser)"""
 import os, sys
 from playwright.sync_api import sync_playwright
@@ -76,7 +76,7 @@ with sync_playwright() as p:
     check("signed out with a pop-up open: no step and no page name left for the next person", page.evaluate("location.hash === '' && !(history.state && history.state.layer)"))
     login(page, "member"); check("...who starts on Today", page.evaluate("currentView") == "today")
     page.evaluate("openLogMaintenance()"); page.wait_for_selector("#lm-form"); page.wait_for_timeout(700)
-    check("Report a fault from Today: the stock can be searched and the conditions are there", page.evaluate("invLoaded && inventory.length > 0 && document.querySelectorAll('#lm-cond option').length === CONDITIONS.length + 1 && document.querySelector('#lm-cond').value === 'Faulty'"))
+    check("Report a fault from Today: the stock can be searched and the conditions are there", page.evaluate("invLoaded && inventory.length > 0 && document.querySelectorAll('#lm-cond option').length === CONDITIONS.length && document.querySelector('#lm-cond').value === 'Faulty'"))
     ctx.close()
 
     # ---------- Tab stays inside ----------
@@ -106,15 +106,16 @@ with sync_playwright() as p:
     ctx.close()
 
     # ---------- the fifth weekday ----------
+    # (the months of 2038, which has 2027's calendar: days that are past are never planned, so months of 2027 would fail this from February 2027)
     ctx, page = fresh(browser)
     login(page, "member", "availability")
-    r = page.evaluate("""(() => { const prev = { month: '2027-02', avail: ['06', '13', '20', '27', '01'], times: { '27': '14:00-23:00' }, own: true };
-        const a = multiDayPlan('2027-05', null, prev, 'last'), b = multiDayPlan('2027-03', null, prev, 'last'), c = multiDayPlan('2027-08', null, { ...prev, month: '2027-05', avail: ['29', '22'] }, 'last');
+    r = page.evaluate("""(() => { const prev = { month: '2038-02', avail: ['06', '13', '20', '27', '01'], times: { '27': '14:00-23:00' }, own: true };
+        const a = multiDayPlan('2038-05', null, prev, 'last'), b = multiDayPlan('2038-03', null, prev, 'last'), c = multiDayPlan('2038-08', null, { ...prev, month: '2038-05', avail: ['29', '22'] }, 'last');
         return [a.left, a.add.map(x => x[0]), b.left, c.left]; })()""")
     check("a fifth Saturday that last month didn't have is named, not dropped in silence", r[0] == ["29"] and "22" in r[1] and "29" not in r[1])
     check("...only for weekdays that were marked, and not when last month had a fifth one", r[2] == [] and r[3] == [])
-    r = page.evaluate("""(() => { const prev = { month: '2027-01', avail: ['02', '09', '16', '23', '30', '31'], times: {}, own: true };
-        const a = multiDayPlan('2027-02', null, prev, 'last'), b = multiDayPlan('2027-05', null, { ...prev, month: '2027-01', avail: ['30', '29'] }, 'last');
+    r = page.evaluate("""(() => { const prev = { month: '2038-01', avail: ['02', '09', '16', '23', '30', '31'], times: {}, own: true };
+        const a = multiDayPlan('2038-02', null, prev, 'last'), b = multiDayPlan('2038-05', null, { ...prev, month: '2038-01', avail: ['30', '29'] }, 'last');
         return [a.lost, a.add.map(x => x[0]), b.lost]; })()""")
     check("last month's fifth Saturday that this month doesn't have is named too", r[0] == ["30", "31"] and r[1] == ["06", "13", "20", "27"])
     check("...and only the weekday that has no fifth one", r[2] == ["29"])
@@ -137,10 +138,45 @@ with sync_playwright() as p:
     check("...the second Back leaves it", page.evaluate("window._q") is False and page.locator("#dlg-input").count() == 0)
     ctx.close()
 
+    # ---------- v7.3.7: a lent item reported and repaired stays lent ----------
+    ctx, page = fresh(browser)
+    login(page, "admin", "maintenance"); page.wait_for_timeout(500)
+    on = page.evaluate("(inventory.find(a => !isGeneral(a) && a.condition === 'Available' && !a.faultStatus) || {}).id")
+    page.evaluate("id => openCatalogueLoan(assetById(id), () => {})", on); page.fill("#cl-who", "Wei Ling"); page.click("#cl-form button[type=submit]"); page.wait_for_timeout(500)
+    lent = page.evaluate("id => [assetById(id).condition, !!openLoanFor(id)]", on)
+    page.evaluate("id => openLogMaintenance(id)", on); page.wait_for_selector("#lm-form")
+    check("a fault form doesn't offer On Loan: only a loan makes an item lent", "On Loan" not in page.evaluate("[...document.querySelectorAll('#lm-cond option')].map(o => o.value)"))
+    page.fill("#lm-desc", "Crackles"); page.check("input[name=lm-mode][value=confirm]"); page.click("#lm-form button[type=submit]"); page.wait_for_timeout(500)
+    bad = page.evaluate("id => assetById(id).condition", on)
+    page.evaluate("id => openResolveModal(tickets.find(t => t.assetId === id && t.stage === 'confirmed'))", on); page.wait_for_selector("#rs-form"); page.click("#rs-form button[type=submit]"); page.wait_for_timeout(500)
+    if page.locator("#rs-form").count() and page.locator("#rs-notes").count(): page.fill("#rs-notes", "Soldered"); page.click("#rs-form button[type=submit]"); page.wait_for_timeout(500)
+    check("a lent item that is reported and repaired goes back to On Loan, not to Available", lent == ["On Loan", True] and bad == "Faulty" and page.evaluate("id => [assetById(id).condition, !!openLoanFor(id)]", on) == ["On Loan", True])
+
+    # "Set back to On Loan" left on the screen while the loan is received: nothing is saved (the unit would be On Loan with no loan)
+    on2 = page.evaluate("(inventory.find(a => !isGeneral(a) && a.condition === 'Available' && !a.faultStatus && !openLoanFor(a.id)) || {}).id")
+    page.evaluate("id => openCatalogueLoan(assetById(id), () => {})", on2); page.fill("#cl-who", "Jun"); page.click("#cl-form button[type=submit]"); page.wait_for_timeout(500)
+    page.evaluate("id => updateAsset(id, { condition: 'Available' })", on2); page.wait_for_timeout(300)
+    page.evaluate("id => openCatalogueLoan(assetById(id), () => {})", on2); page.wait_for_selector("#dlg-ok")
+    page.evaluate("id => openLoanReceive(openLoanFor(id))", on2); page.wait_for_selector("#rc-form"); page.evaluate("document.querySelector('#rc-form button[type=submit]').click()"); page.wait_for_timeout(500)
+    page.click("#dlg-ok"); page.wait_for_timeout(500)
+    check("...and 'Set back to On Loan' pressed after the loan was received changes nothing", page.evaluate("id => !openLoanFor(id) && assetById(id).condition === 'Available'", on2))
+
+    # ---------- v7.3.7: Settings > Maintenance ----------
+    page.evaluate("switchView('branding')"); page.wait_for_selector("#upkeep-panel")
+    page.fill("#upkeep-back", "3:30 PM"); page.click("[data-upkeep=now]"); page.click("#dlg-ok"); page.wait_for_timeout(500)
+    check("Maintenance: an Admin goes on working, with a bar, and booking is paused", page.is_visible("#upkeep-bar") and page.locator("#upkeep-screen").count() == 0 and page.evaluate("settings.app.bookingPaused === true"))
+    cover = page.evaluate("""(() => { const was = profile.role; profile.role = 'Member'; Upkeep.sync(); const el = document.getElementById('upkeep-screen');
+        const r = [!!el, el ? el.innerText : '', document.getElementById('app-screen').inert]; profile.role = was; Upkeep.sync(); return [...r, !!document.getElementById('upkeep-screen'), document.getElementById('app-screen').inert]; })()""")
+    check("...everybody else sees the message with the time, and the page under it can't be used", cover[0] and "Maintenance in progress" in cover[1] and "3:30 PM" in cover[1] and cover[2])
+    check("...and nothing stays locked for an Admin", cover[3] is False and cover[4] is False)
+    page.click("#upkeep-off"); page.wait_for_selector("#dlg-ok"); page.click("#dlg-ok"); page.wait_for_timeout(500)
+    check("Finish: the bar goes and booking is open again", page.locator("#upkeep-bar").count() == 0 and page.evaluate("!settings.app.bookingPaused && settings.app.maint.on === false"))
+    ctx.close()
+
     check("no errors on the pages", not errors)
     if errors: print("\n".join(errors[:6]))
     browser.close()
 
 passed = sum(1 for _, ok in results if ok)
-print(f"\n{passed}/{len(results)} v7.3.6 checks passed")
+print(f"\n{passed}/{len(results)} v7.3.6 and v7.3.7 checks passed")
 sys.exit(0 if passed == len(results) else 1)

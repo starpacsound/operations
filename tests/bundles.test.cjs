@@ -9,6 +9,7 @@ const ctx = { console, setTimeout, clearTimeout, Promise, Map, Set, JSON, Date }
 vm.createContext(ctx);
 vm.runInContext(src + "\nthis.Bundles = Bundles;", ctx);
 const B = ctx.Bundles;
+B.timing.gather = 0;      // these checks save many times within a second: each notice is fetched at once
 
 let pass = 0, fail = 0;
 const check = (name, ok) => { ok ? pass++ : fail++; console.log((ok ? "PASS " : "FAIL ") + name); };
@@ -144,6 +145,20 @@ function fakeStore(docs) {
     save([{ op: "delete", col: "inventory", id: "a2" }]);
     await tick();
     check("watch: a deleted asset disappears", !rows.some(r => r.id === "a2") && rows.length === 2);
+    // a long run of someone else's saves: the first few at once, the rest together
+    B.timing.gather = 300; st.reads = 0; st.mode = "cloud";
+    for (let i = 0; i < 12; i++) { save([{ op: "update", col: "inventory", id: "a1", data: { remarks: "run " + i } }]); await tick(); }
+    check("watch: a run of saves by someone else is fetched together", st.reads < 6);
+    await new Promise(r => setTimeout(r, 400));
+    check("...and the last of them is on the screen a moment later", rows.find(r => r.id === "a1").remarks === "run 11");
+    save([{ op: "update", col: "inventory", id: "a1", data: { remarks: "theirs again" } }]); save([{ op: "update", col: "inventory", id: "a1", data: { remarks: "my own" } }], true); await tick();
+    check("...while an edit of this browser shows at once", rows.find(r => r.id === "a1").remarks === "my own");
+    // leaving the stock page while such a run is waiting: the older notice never comes after a newer one
+    for (let i = 0; i < 6; i++) { save([{ op: "update", col: "inventory", id: "a1", data: { remarks: "again " + i } }]); await tick(); }
+    B.setInterest(false); save([{ op: "update", col: "inventory", id: "m1", data: { remarks: "the last" } }]); st.reads = 0;
+    await B.setInterest(true); await new Promise(r => setTimeout(r, 400));
+    check("...nor is the stock downloaded again when a page is opened while one waits", rows.find(r => r.id === "m1").remarks === "the last" && st.reads <= 2);
+    B.timing.gather = 0;
     stop();
     await tick(); await new Promise(r => setTimeout(r, 900));
 

@@ -22,7 +22,7 @@ const CFG = {
   REVIEW_MONTHS: 6          // "review by" reminder: every guide is due for a look this many months after its last update / review
 };
 
-const RELEASE = '7.3.2';    // the app compares this with its own number (Settings > Release check)
+const RELEASE = '7.3.7';    // the app compares this with its own number (Settings > Release check)
 const MODES = ['all', 'roles', 'people', 'except', 'hidden'];   // who may see: everyone, chosen crew roles (SE, ST, ...), chosen people, nobody (editors only)
 const CHUNK = 8000;           // letters per stored piece; everything stored is plain letters (see bigSet_), so this is bytes too
 
@@ -34,6 +34,7 @@ function doPost(e) {
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     const me = verifyUser_(body.idToken);
+    askedTooOften_(me.uid);
     return json_(handle_(me, body));
   } catch (err) {
     console.error(err && err.stack ? err.stack : err);
@@ -61,6 +62,17 @@ function handle_(me, body) {
     });
   }
   throw new Error('Unknown action');
+}
+
+// One person's requests in ten minutes: far above normal use, so nobody can use up the script's daily time by asking again and again.
+function askedTooOften_(uid) {
+  let n = 0;
+  try {
+    const cache = CacheService.getScriptCache(), key = 'ask_' + uid + '_' + Math.floor(Date.now() / 600000);
+    n = (+cache.get(key) || 0) + 1;
+    cache.put(key, String(n), 700);
+  } catch (e) { /* no cache: nothing is counted */ }
+  if (n > 400) throw new Error('Too many requests in a short time. Try again in a few minutes.');
 }
 
 // ------------------------------------------------------------------ who may do what

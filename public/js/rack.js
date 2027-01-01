@@ -140,7 +140,7 @@ function rackExpandAll(mode, open) {
         rackState[mode].set(`L|${s}|${l}`, open);
         if (cats) { rackState[mode].set(`C|${s}|${l}|${c}`, open); rackState[mode].set(`S|${s}|${l}|${c}|${subKeyOf(a)}`, open); }
     });
-    if (!cats) toast(`${items.length.toLocaleString()} assets is too many to open at once, so only the locations are open. Pick a space or category, or search, then Expand all.`);
+    if (!cats) toast(`${items.length.toLocaleString()} assets are too many to open at once, so only the locations are open. Pick a space or category, or search, then Expand all.`);
     mode === "rack" ? renderRack() : renderCheck();
 }
 
@@ -784,6 +784,7 @@ function followClosing() {                       // called when the open rounds 
 // ticks it names, so people ticking the same record at once don't clash. The database rules before v7.3 accept one tick per
 // write: a refused group is saved tick by tick, as before.
 const TICK_WAIT = 700, TICK_MAX_WAIT = 2500, TICK_GROUP = 6;     // the rules take up to 10; 6 stays well inside their work limit per save
+const TICK_SLOW = 6000;
 const tickWaiting = new Map();   // `${roundId}_${assetId}` -> a tick not saved yet
 const tickSaving = new Map();    // ... being saved now
 const ticksUnsaved = () => new Set([...tickWaiting.keys(), ...tickSaving.keys()]).size;
@@ -810,13 +811,23 @@ function flushTicks() {
             try { await store.commit([tickOp(r, n, part)]); return; }
             catch (err) { if (!err || err.code !== "permission-denied") throw err; tickRefused++; }
         }
-        for (const x of part) await store.commit([tickOp(r, n, [x])]);
+        for (const x of part) {
+            try { await store.commit([tickOp(r, n, [x])]); }
+            catch (err) {
+                // renamed by an Admin while this tick waited for a signal: the database takes only the current name, so it is sent once more with that
+                if (!err || err.code !== "permission-denied" || x.t.byName === myName()) throw err;
+                await store.commit([tickOp(r, n, [{ ...x, t: { ...x.t, by: myEmail(), byName: myName() } }])]);
+            }
+        }
     };
     const go = async () => {
         let failed = null;       // the answer: null when every tick was saved, else the reason
+        // without a signal the save doesn't fail, it waits, and only as long as this page stays open: say so once
+        const slow = setTimeout(() => toast(`No answer from the database yet: ${plural(ticksUnsaved(), "tick")} ${ticksUnsaved() === 1 ? "is" : "are"} not saved. Keep this page open; they are sent as soon as the signal is back.`, "err", 15000), TICK_SLOW);
         for (const g of shards.values()) for (let i = 0; i < g.list.length; i += TICK_GROUP) {
             try { await save(g.r, g.n, g.list.slice(i, i + TICK_GROUP)); } catch (err) { failed = err; }
         }
+        clearTimeout(slow);
         list.forEach(([k, x]) => { if (tickSaving.get(k) === x) tickSaving.delete(k); });
         if (failed) { toast(lateTicks(failed, list), "err", 12000); if (typeof reloadTicks === "function") reloadTicks(); }   // show what is really stored
         return failed;
@@ -825,7 +836,10 @@ function flushTicks() {
     return tickBusy = tickBusy.then(go);
 }
 document.addEventListener("visibilitychange", () => { if (document.hidden) flushTicks(); });
-if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("pagehide", () => flushTicks());
+if (typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("pagehide", () => flushTicks());
+    window.addEventListener("beforeunload", e => { if (tickSaving.size) { e.preventDefault(); e.returnValue = ""; } });      // (still waiting for a signal: closing now loses them)
+}
 
 // v7.2: ticks that came in (own or others'): only those rows and the progress bars around them are redrawn.
 const PAINT_MAX = 60;
@@ -939,13 +953,14 @@ function startCheckRound() {
                 // someone may have started one while this window was open (this person's own, after a lost answer, is recognised by the save itself)
                 const prev = openBy.get(v), still = prev && openRounds().some(r => r.id === prev.id), now = openRounds().find(r => r.venue === v && !had.has(r.id));
                 if (now && !(now.startedBy === myEmail() && now.name === name)) return err(`${now.startedByName || now.startedBy || "Someone"} has just started “${now.name}” for ${v}. Close this window and use that round.`);
+                if (still && !can("check", "roundFinish")) return err(`“${prev.name}” is still open for ${v}, and only someone who may finish rounds can replace it. Ask them to finish it first.`);
                 try {
-                    if (still) await finishRound(prev, true);
-                    const id = store.newId("audits");
-                    await commitOps([
+                    const id = store.newId("audits"), start = [
                         { op: "set", col: "audits", id, data: { name, venue: v, ...(item ? { scopeType: "item", category: cat.value, model: model.value } : {}), status: "open", shards: tickRecords(total), ...(total ? { scopeIds } : {}), startedBy: myEmail(), startedByName: myName(), startedAt: nowIso() } },
                         makeLog("Check round started", { label: `${v} · ${name}` }, [], `${plural(total, "record")} to check`)
-                    ]);
+                    ];
+                    // the old round closes and the new one opens in one save, so a venue is never left without its round
+                    if (!still || !(await finishRound(prev, true, start))) await commitOps(start);
                     selectedRound = id;
                     checkTab = "current";
                     closeDynModal();
@@ -1008,7 +1023,8 @@ function roundResult(r, ticks) {
         moved: gone.filter(a => !tick(a)).map(a => line(a, { moved: RETIRED.includes(a.condition) ? a.condition : `now in ${dv(a.itemSpace) || UNASSIGNED}` })).sort(order) };
 }
 // Freeze the round's results into its audit record (History), then clear its ticks.
-async function finishRound(round, silent) {
+// also = more to write in the very same save (the round that takes its place). Answers true when that save went through.
+async function finishRound(round, silent, also) {
     const r = round || curRound();
     if (!r || !can("check", "roundFinish")) return;
     // P6: before the stock list has loaded (or when it failed to load) the round's scope is empty: a finish would freeze
@@ -1042,7 +1058,7 @@ async function finishRound(round, silent) {
     } catch (er) { if (silent) throw er; toast(friendlyError(er), "err", 8000); return; }
     const reopen = () => store.commitPlain([{ op: "read", reads: [["audits", r.id]], build: ([d]) => d && d.status === "open" && d.closing ? [{ op: "update", col: "audits", id: r.id, data: { closing: "" } }] : [] }]).catch(() => { /* it opens by itself after 2 minutes */ });
     const closing = { status: "closed", closing: "", closedBy: myEmail(), closedByName: myName(), closedAt: nowIso(), updatedAt: nowIso(), updatedBy: myEmail() };
-    const tail = [makeLog("Check round finished", { label: `${r.venue} · ${r.name}` }, [], `${seen.done}/${seen.items.length} verified${left ? `, ${left} not found` : ""}`)];
+    const tail = [makeLog("Check round finished", { label: `${r.venue} · ${r.name}` }, [], `${seen.done}/${seen.items.length} verified${left ? `, ${left} not found` : ""}`), ...(also || [])];
     const tickIds = Array.from({ length: r.shards || 1 }, (_, n) => `${r.id}_${n}`);
     // Codex 21: the round and its ticks are read inside the save that closes it, so a tick that lands while this window is open is
     // counted, and one that comes later is refused, never lost in between. 1 read for the round and 1 per 200 assets.
@@ -1081,13 +1097,13 @@ async function finishRound(round, silent) {
             // B5: the round is still open, so the database rules from before v6.8 refused the part records. Nothing was saved.
             // Lines that may still fit one record are saved the v6.7 way (one more try, this path only).
             if (!inline && last && last.size <= ROUND_LINES.oldMax) {
-                try { await commitOps([finish(true), ...tail]); saved(); return; }
+                try { await commitOps([finish(true), ...tail]); saved(); return true; }
                 catch (e2) { /* too big for one record after all: say what to do */ }
             }
             if (!inline) throw new Error("This round is too big to save until the new database rules are published. Ask the Admin to publish them, then finish the round again. Nothing is lost: the ticks are kept.");
             throw er;
         }
-        saved();
+        saved(); return true;
     } catch (er) { reopen(); if (silent) throw er; toast(friendlyError(er), "err", 10000); }
 }
 
@@ -1335,7 +1351,7 @@ $("check-review").addEventListener("click", async e => {
         if (note === false) return;
         const m = wfAssetOps(assetById(d.assetId) || seen, ck.p, "discrepancies", d.id, "approved");
         // saved only while the asset still holds what the reviewer was shown, and while nobody else has answered this report
-        m.ops.forEach(o => { o.must = Object.fromEntries(Object.keys(ck.p).map(k => [k, seen[k] === undefined ? "" : seen[k]])); o.mustSay = assetLabel(seen); });
+        m.ops.forEach(o => { o.must = Object.fromEntries(Object.keys(ck.p).map(k => [k, seen[k] === undefined ? "" : seen[k]])); o.mustSay = assetLabel(seen); o.make = cur => (qtyFits(cur, ck.p.qty), o.data); });
         try {
             await commitOps([
                 { op: "update", col: "discrepancies", id: d.id, must: { status: "pending" }, mustSay: "This report", data: { status: "approved", reviewedBy: myEmail(), reviewedAt: nowIso(), reviewNote: note || "" } },

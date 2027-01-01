@@ -14,7 +14,7 @@ const LOAN_STATUS = {
     returned: "Returned", rejected: "Rejected", cancelled: "Cancelled"
 };
 const LOAN_FLOW = ["requested", "approved", "collected", "returnRequested", "returned"];
-const piecesOut = l => (l.assigned || []).reduce((n, u) => n + (u.lent && !u.back ? rawN(u.qty) : 0), 0);
+const piecesOut = l => (l.assigned || []).reduce((n, u) => n + (u.back ? 0 : u.lent ? rawN(u.qty) : 1), 0);
 const cameBackInPart = l => OPEN_LOAN.includes(l.status) && (l.assigned || []).some(u => u.back || (u.lent && rawN(u.qty) < u.lent));
 const loanItemsText = l => (l.items || []).map(i => `${i.qty} × ${i.name}`).join(", ") + (cameBackInPart(l) ? ` (${piecesOut(l)} still out)` : "");
 const unitPieces = u => !u.lent ? "" : [`${plural(rawN(u.lent), "piece")}`, u.lost && `${u.lost} lost`, !u.back && rawN(u.qty) < u.lent && `${u.qty} still out`].filter(Boolean).join(" · ");
@@ -780,11 +780,15 @@ async function voidLoan(l) {
     const reason = await uiConfirm({ title: "Cancel this approved loan?", confirmText: "Cancel loan", danger: true,
         message: "Assigned units go back to the condition they had before approval, and pieces count as available again.", input: { label: "Reason", required: true } });
     if (!reason) return;
+    // a unit this screen doesn't hold would stay On Loan for good: stop, or let an Admin say what happened to it (as for a return)
+    const gone = await missingUnits([l], m => toast(m, "err", 9000));
+    if (!gone) return;
     const ops = [{ op: "update", col: "loans", id: l.id, ...loanMust(l, "approved"), data: { status: "cancelled", cancelledAt: nowIso(), cancelledBy: myEmail(), rejectReason: reason, history: loanHist(l, "cancelled", reason) } }];
     (l.assigned || []).forEach(u => {
         const a = assetById(u.assetId);
         if (a && u.lent) return void (lentHere(a, l.id) && ops.push(...wfAssetOps(a, {}, "loans", l.id, "cancelled", loanPieces(l.id, 0)).ops, makeLog("Approved loan cancelled", a, [], `${plural(u.lent, "piece")} · ${reason}`, { ticketId: l.id })));
-        if (!a || loanStepDone(a, l.id, "cancelled")) return;   // H1: done by a save that stopped part-way
+        if (!a) return void ops.push(makeLog("Approved loan cancelled", { label: u.label || "" }, [], ["not in the inventory any more, no stock changed", gone.get(u), reason].filter(Boolean).join(" · "), { ticketId: l.id }));
+        if (loanStepDone(a, l.id, "cancelled")) return;   // H1: done by a save that stopped part-way
         const m = wfAssetOps(a, { condition: u.prevCondition || "Available" }, "loans", l.id, "cancelled", unitBack(l, u.prevCondition || "Available"));
         if (unitNotOut(a, l)) { ops.push(...m.ops); return; }
         ops.push(...m.ops, makeLog("Approved loan cancelled", a, m.changes, reason, { ticketId: l.id }));
@@ -796,9 +800,26 @@ async function voidLoan(l) {
 // Lending straight from the catalogue (condition set to "On Loan")
 // Creates a linked loan that's already out ("On loan"), so it shows in Equipment Loans.
 // =====================================================================
+// One unit is on one loan at a time. "On Loan" picked for a unit whose loan is still open (its condition was changed by hand, or it was
+// reported faulty meanwhile) never makes a second loan: it goes back On Loan on the loan it has, or Maintenance has to finish first.
+async function backOnLoan(a, l) {
+    const t = openTicketFor(a.id), who = loanWho(l) || "someone";
+    if (t || a.condition === "On Loan") return toast(`${assetLabel(a)} is already on loan to ${who}. ${t ? "Close its repair ticket in Maintenance, then it is On Loan again" : "Receive it in Equipment Loans before lending it again"}.`, "err", 8000);
+    if (await uiConfirm({ title: `${assetLabel(a)} is still on loan to ${who}`, confirmText: "Set back to On Loan", message: "That loan is still open, so no new one is made. To lend it to someone else, receive it in Equipment Loans first." }))
+    {
+        // received or voided while the question was on the screen: the loan here says so, or else the stored unit does
+        const gone = `${assetLabel(a)} was just taken off that loan by someone else, so nothing was saved. Close this and check again.`;
+        if ((openLoanFor(a.id) || {}).id !== l.id) return toast(gone, "err", 8000);
+        await updateAsset(a.id, { condition: "On Loan" }, undefined, undefined, false, cur => {
+            if (loanStepDone(cur, l.id, "returned") || loanStepDone(cur, l.id, "cancelled")) throw new Error(gone);
+        });
+    }
+}
 function openCatalogueLoan(a, onCancel) {
     if (!can("loans", "catalogue")) return onCancel && onCancel();
     const bulk = isGeneral(a), free = usableUnits(a);
+    const had = !bulk && openLoanFor(a.id);
+    if (had) return void backOnLoan(a, had).finally(() => onCancel && onCancel());
     if (bulk && free < 1) { toast(`${assetLabel(a)} has no pieces left to lend`, "err"); return onCancel && onCancel(); }
     let done = false;
     const root = showModal({
@@ -866,13 +887,19 @@ function openCatalogueLoan(a, onCancel) {
 
 // Condition changed away from On Loan in the catalogue: close the linked loan as returned.
 async function closeLoanFromCatalogue(a, l, nextCondition) {
-    const others = (l.assigned || []).filter(u => u.assetId !== a.id && !u.back && (u.lent || (assetById(u.assetId) || {}).condition === "On Loan"));
+    // What else is still out: also a unit reported faulty while it is lent, and one this screen doesn't hold. (Units closed from the
+    // catalogue before this mark was kept carry no "back" mark: their asset says so.)
+    const isOut = x => !x || (x.condBefore ? x.condBefore === "On Loan" : x.condition === "On Loan" ? outOn(x, l) : faultMeanwhile(x));
+    const others = (l.assigned || []).filter(u => u.assetId !== a.id && !u.back && (u.lent || isOut(assetById(u.assetId))));
+    // This unit is marked back on the loan, and each check-in counts one up: of two people closing two units at once, the second is told.
+    const must = loanMust(l, OPEN_LOAN), back = { assigned: (l.assigned || []).map(u => u.assetId === a.id ? { ...u, back: true } : u), ...(loanMay("receive") || !others.length ? { recv: rawN(l.recv) + 1 } : {}) };
+    must.must.recv = l.recv === undefined ? "" : l.recv;
     const m = wfAssetOps(a, { condition: nextCondition }, "loans", l.id, "returned");
     m.ops.forEach(o => { o.must = { condition: "On Loan" }; o.mustSay = assetLabel(a); });
     const ops = [...m.ops, makeLog("Loan returned", a, m.changes, `${loanWho(l)} · closed from the catalogue`, { ticketId: l.id })];
-    if (!others.length) ops.unshift({ op: "update", col: "loans", id: l.id, ...loanMust(l, OPEN_LOAN), data: {
-        status: "returned", returnedAt: nowIso(), receivedBy: myEmail(), receiveNote: "Closed from the catalogue", history: loanHist(l, "returned", "Closed from the catalogue") } });
-    else ops.unshift({ op: "update", col: "loans", id: l.id, ...loanMust(l, OPEN_LOAN), data: { history: loanHist(l, l.status, `${assetLabel(a)} returned via the catalogue`) } });
+    if (!others.length) ops.unshift({ op: "update", col: "loans", id: l.id, ...must, data: {
+        ...back, status: "returned", returnedAt: nowIso(), receivedBy: myEmail(), receiveNote: "Closed from the catalogue", history: loanHist(l, "returned", "Closed from the catalogue") } });
+    else ops.unshift({ op: "update", col: "loans", id: l.id, ...must, data: { ...back, history: loanHist(l, l.status, `${assetLabel(a)} returned via the catalogue`) } });
     try {
         await commitOps(ops);
         toast(others.length ? `${assetLabel(a)} returned - ${plural(others.length, "unit")} still out on this loan` : `Loan to ${loanWho(l)} closed`);

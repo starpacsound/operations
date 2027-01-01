@@ -37,7 +37,7 @@ const CFG = {
 };
 
 // Settings > Release check in the app reads this number.
-const RELEASE = '7.3.5';
+const RELEASE = '7.3.7';
 
 // Calls made with YOUR Google login. X-Goog-User-Project bills them to the Firebase project; without it
 // Google uses the script's hidden default project, where the Identity Toolkit / Firestore APIs are off.
@@ -115,8 +115,8 @@ function doPost(e) {
       catch (err) { console.error(err); return json_({ ok: false, password: true, error: sayError_(err) }); }
     }
     const user = verifyUser_(body.idToken);
-    askedTooOften_(user.uid);
     const sent = Array.isArray(body.items) ? body.items.slice(0, 200) : [];
+    askedTooOften_(user.uid, user.role, sent.length);
     // v6.7: the lock is taken BEFORE Firestore is read, so requests are written in the order they were read (an
     // older copy can't land last) and a full snapshot never overlaps another request's load-and-save of a tab.
     // The sign-in check above stays outside: it reads nothing the Sheet depends on.
@@ -159,12 +159,18 @@ function dbFailed_(res) {
   return new Error('Firestore read failed (' + res.getResponseCode() + ')');
 }
 // One person's requests in ten minutes: far above normal use, so nobody can use up the day's reads by asking again and again.
-const ASK_MAX_ = 90;
-function askedTooOften_(uid) {
+const ASK_MAX_ = 90, MEMBER_RECORDS_ = 1500;      // the second: records a Member may have read in six hours (each is one database read)
+function askedTooOften_(uid, role, records) {
   try {
     const cache = CacheService.getScriptCache(), key = 'ask_' + uid + '_' + Math.floor(Date.now() / 600000), n = (+cache.get(key) || 0) + 1;
     cache.put(key, String(n), 700);
-    if (n > ASK_MAX_) { const e = new Error('Too many backup requests in a short time. It will try again later.'); e.tooMany = true; throw e; }
+    let much = n > ASK_MAX_;
+    if (!much && role === 'Member') {
+      const six = 'rec_' + uid + '_' + Math.floor(Date.now() / 21600000), k = (+cache.get(six) || 0) + records;
+      much = k > MEMBER_RECORDS_;
+      if (!much) cache.put(six, String(k), 21600);
+    }
+    if (much) { const e = new Error('Too many backup requests in a short time. It will try again later.'); e.tooMany = true; throw e; }
   } catch (e) { if (e && e.tooMany) throw e; /* no cache: nothing is counted */ }
 }
 
@@ -653,6 +659,7 @@ function cell_(v) {
   if (v === undefined || v === null) return '';
   if (typeof v === 'object') v = JSON.stringify(v);
   v = String(v);
+  if (v.length > 49900) v = v.slice(0, 49900) + ' ...';      // a longer text would make the whole write fail (capCell_'s "and N more" still fits)
   return /^[=+\-@]/.test(v) && v !== '-' ? "'" + v : v;
 }
 
@@ -738,6 +745,12 @@ function hostUpsert_(email, pw) {
     { method: 'patch', contentType: 'application/json', muteHttpExceptions: true,
       headers: ownerAuth_(), payload: JSON.stringify({ fields: fields }) });
   if (res.getResponseCode() !== 200) throw new Error('Login is ready, but the app profile could not be saved: ' + res.getContentText());
+  // there is one Primary Admin: whoever else held the mark (after "change primary admin" in a restore) stays an Admin without it
+  for (let left = 5, other = primaryNow_(uid); other.id && left; other = primaryNow_(uid), left--) {
+    const off = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/' + DB_() + '/users/' + other.id + '?updateMask.fieldPaths=isPrimary&updateMask.fieldPaths=updatedAt',
+      { method: 'patch', contentType: 'application/json', muteHttpExceptions: true, headers: ownerAuth_(), payload: JSON.stringify({ fields: { isPrimary: b(false), updatedAt: s(now) } }) });
+    if (off.getResponseCode() !== 200) throw new Error('The host account is ready, but ' + other.name + ' still has the Primary Admin mark too: ' + off.getContentText());
+  }
   console.log((created ? 'Created' : 'Recovered') + ' host account ' + email);
   return created ? 'Host account created and set as primary Admin.' : 'Host password reset. The account is active and still the primary Admin.';
 }
@@ -1005,10 +1018,10 @@ function setUpFullBackup() {
   ScriptApp.getProjectTriggers().filter(function (t) { return ['nightlyFullBackup', 'continueFullBackup'].indexOf(t.getHandlerFunction()) >= 0; }).forEach(function (t) { ScriptApp.deleteTrigger(t); });
   ScriptApp.newTrigger('nightlyFullBackup').timeBased().everyDays(1).atHour(2).inTimezone('Asia/Singapore').create();
   const s = runFull_();
-  say_(s.done ? 'The nightly backup of everything is on (between 2 and 3 AM, Singapore time), and the first copy is made:\n\n' + countText_(s.n)
+  say_((s.done ? 'The nightly backup of everything is on (between 2 and 3 AM, Singapore time), and the first copy is made:\n\n' + countText_(s.n)
     : s.why === 'reads' ? 'The nightly backup of everything is on. The first copy is large and has used its share of today\'s free reads, so it goes on tonight.'
     : s.why === 'busy' ? 'The nightly backup of everything is on. A copy is being made right now.'
-    : 'The nightly backup of everything is on. The first copy is large, so it goes on by itself in the background. Look again in 15 minutes with Showbase admin > "Backup of everything: how is it?".');
+    : 'The nightly backup of everything is on. The first copy is large, so it goes on by itself in the background. Look again in 15 minutes with Showbase admin > "Backup of everything: how is it?".') + editors_());
 }
 function nightlyFullBackup() { runFull_(); }
 function continueFullBackup() {
@@ -1121,6 +1134,13 @@ function runFull_() {
     const meta = s.files.filter(function (f) { return f[0].indexOf('invMeta-') === 0; })[0], use = meta ? readFile_(out, meta[0]).filter(function (r) { return r.name === 'invMeta/changes'; })[0] : null;
     if (use && use.fields.bundles && Object.keys(fromValue_(use.fields.bundles)).length && !(s.n.invBundles > 0)) throw bad('The database has no stock groups. In the app: Settings > Rebuild inventory bundles.');
     if (!(s.n.invBundles > 0) && s.assets > 0) throw bad('There are assets, but no stock groups to copy them from. In the app: Settings > Rebuild inventory bundles.');
+    const restored = props_().getProperty('stockRestored');
+    if (restored) {
+      const b = docNow_('work/rebuild');
+      // a finished rebuild other than the one (finished or running) that was noted when the assets were put back. No clocks: a phone's can be wrong.
+      if (!(b && b.v.done === true && b.v.id && b.v.id !== restored)) throw bad('Assets were restored from a backup and the stock groups have not been rebuilt since, so this copy was not kept. The last good copy stays. In the app: Settings > Rebuild inventory bundles.');
+      props_().deleteProperty('stockRestored');
+    }
     const groups = {}, assets = {};
     s.files.forEach(function (f) {                            // read back what was written: a file that can't be opened or is short is no backup
       const rows = readFile_(out, f[0]);
@@ -1152,7 +1172,9 @@ function runFull_() {
 function countAssets_(s) {
   const q = { structuredAggregationQuery: { structuredQuery: { from: [{ collectionId: 'inventory' }] }, aggregations: [{ alias: 'n', count: {} }] } };
   if (!s.loose) q.readTime = s.at;
-  const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/' + DB_() + ':runAggregationQuery', { method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: ownerAuth_(), payload: JSON.stringify(q) });
+  const ask = function () { return UrlFetchApp.fetch('https://firestore.googleapis.com/v1/' + DB_() + ':runAggregationQuery', { method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: ownerAuth_(), payload: JSON.stringify(q) }); };
+  let res = ask();
+  if (res.getResponseCode() === 400 && q.readTime) { delete q.readTime; res = ask(); if (res.getResponseCode() === 200) s.loose = true; }      // the same fall-back as docsPage_
   if (res.getResponseCode() !== 200) throw dbFailed_(res);
   const hit = JSON.parse(res.getContentText()).filter(function (x) { return x.result; })[0];
   if (!hit) throw new Error('The database did not say how many assets there are.');
@@ -1207,10 +1229,11 @@ function readFile_(folder, name) {
 }
 // Old copies go to Drive's bin (Google empties it after 30 days). The newest full copy always stays.
 function tidyFull_() {
-  let full = false;
+  let full = false, young = false;      // young: a newer daily copy of the same full one is still kept, and it needs this one
   copies_().forEach(function (c) {
-    const old = dayAge_(c.day), keep = !c.m ? old < 11 : c.kind === 'daily' ? old <= FULL_.DAYS : !full || old <= (c.kind === 'monthly' ? FULL_.MONTHS : FULL_.WEEKS);
+    const old = dayAge_(c.day), keep = !c.m ? old < 11 : c.kind === 'daily' ? young || old <= FULL_.DAYS : !full || old <= (c.kind === 'monthly' ? FULL_.MONTHS : FULL_.WEEKS);
     if (c.m && c.kind !== 'daily') full = true;
+    if (c.m) young = c.kind === 'daily' && keep;
     if (!keep) c.folder.setTrashed(true);
   });
 }
@@ -1219,7 +1242,15 @@ function fullBackupStatus() {
   say_((bad ? 'WARNING: the last try did NOT make a good copy (' + bad + ')\n' + (last ? 'The copy below is the last good one and was not touched.' : '') + '\n\n' : '') + (on ? 'The nightly backup of everything is ON.' : 'The nightly backup of everything is OFF. Choose "Backup of everything: set up".') + '\n\n' +
     (last ? 'Last copy: ' + sgt_(last.at) + ' SGT (' + last.name + ')\n' + countText_(last.n) : 'No copy has been finished yet.') +
     (props_().getProperty('fullRun') ? '\n\nA copy is being made right now, or goes on tonight.' : '')  +
-    '\n\nIn the copy: ' + COPIED_ + '\n\nNOT in the copy: ' + NOT_COPIED_ + '\n\nFolder in your Google Drive: ' + FULL_.FOLDER + '. Do not share it: it holds everybody\'s details.');
+    '\n\nIn the copy: ' + COPIED_ + '\n\nNOT in the copy: ' + NOT_COPIED_ + '\n\nFolder in your Google Drive: ' + FULL_.FOLDER + '. Do not share it: it holds everybody\'s details.' + editors_());
+}
+// Whoever may edit this Sheet may edit this script, and the nightly timers run it with the owner's Google rights.
+function editors_() {
+  const text = '\n\nKeep yourself the only Editor of this Sheet (Share: everybody else Viewer). An Editor can change this script, and it runs with your Google rights.';
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet(), owner = ss.getOwner(), others = ss.getEditors().filter(function (u) { return !owner || u.getEmail() !== owner.getEmail(); });
+    return others.length ? '\n\nWARNING: ' + others.length + ' other ' + (others.length === 1 ? 'person can' : 'people can') + ' edit this Sheet.' + text : text;
+  } catch (e) { return text; }
 }
 
 // ------------------------------------------------------------------ putting it back
@@ -1231,6 +1262,9 @@ function recordsAt_(name, groups) {
   const all = copies_().filter(function (c) { return c.m && c.name <= name; }), at = all.findIndex(function (c) { return c.kind !== 'daily'; });
   if (at < 0) throw new Error('There is no full copy from before ' + name + '.');
   const chain = all.slice(0, at + 1).reverse();
+  // A daily copy holds what changed since the copy before it: that one has to be here too.
+  if (chain.some(function (c) { return c.kind === 'daily' && c.m.since && !chain.some(function (p) { return p.m.began === c.m.since; }); }))
+    throw new Error('A daily copy between the last full copy and ' + name + ' is missing, so it would leave changes out. Choose the weekly or monthly copy from before it, or a later full one.');
   const byCol = {}, out = {};
   ALL_.forEach(function (a) { if (groups.indexOf(a.group) >= 0) byCol[a.col] = a; });
   let listed = null;                                          // the stock groups in use, by the newest of these copies
@@ -1322,14 +1356,14 @@ function noteUse_() {
 }
 
 // ---- the comparison
-const newPlan_ = () => ({ n: {}, todo: [], before: [], power: [], back: [], choice: [] });
-// Who is Primary Admin now: their number, or ''. (1 read)
-function primaryNow_() {
+const newPlan_ = () => ({ n: {}, todo: [], before: [], power: [], back: [], choice: [], gone: [] });
+// Who is Primary Admin now: their number, or ''. (1 read) but = anybody else who holds the mark, switched off or not.
+function primaryNow_(but) {
   const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/' + DB_() + ':runQuery', { method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: ownerAuth_(),
     payload: JSON.stringify({ structuredQuery: { from: [{ collectionId: 'users' }], where: { fieldFilter: { field: { fieldPath: 'isPrimary' }, op: 'EQUAL', value: { booleanValue: true } } }, limit: 5 } }) });
   if (res.getResponseCode() !== 200) throw dbFailed_(res);
   const d = JSON.parse(res.getContentText()).filter(function (x) { return x.document; }).map(function (x) { return x.document; })
-    .filter(function (x) { return fsStr_(x.fields, 'role') === 'Admin' && fsStr_(x.fields, 'status') === 'active'; })[0];
+    .filter(function (x) { return but ? x.name.split('/').pop() !== but : fsStr_(x.fields, 'role') === 'Admin' && fsStr_(x.fields, 'status') === 'active'; })[0];
   return d ? { id: d.name.split('/').pop(), name: fsStr_(d.fields, 'displayName') || fsStr_(d.fields, 'email') } : { id: '', name: '' };
 }
 const TITLES_ = { jobs: 'Shows and calls', loans: 'Loans', shows: 'Gear lists' };
@@ -1346,14 +1380,22 @@ function compareSome_(q, back, paths, mode, prime) {
   const count = function (p, k) { const c = p.split('/')[0]; q.n[c] = q.n[c] || { missing: 0, different: 0, same: 0 }; q.n[c][k]++; };
   const role = f => fsStr_(f, 'status') === 'active' ? ({ Admin: 2, 'Co-Admin': 1 })[fsStr_(f, 'role')] || 0 : -1;
   // the ticks only an Admin gives, and a Co-Admin's Admin tools
-  const BIG = [['avail', 'book', 'Book people'], ['catalogue', 'delete', 'Delete assets'], ['logs', 'view', 'Activity Log']];
-  const has = f => { const q = f && f.perm ? fromValue_(f.perm) : {}, on = {}; BIG.forEach(function (b) { if (q[b[0]] && q[b[0]][b[1]] === true) on[b[2]] = 1; }); Object.keys(q.admin || {}).forEach(function (k) { if (q.admin[k] === true) on['Admin tool: ' + k] = 1; }); return on; };
+  const BIG = [['avail', 'book', 'Book people'], ['catalogue', 'delete', 'Delete assets'], ['logs', 'view', 'Activity Log'], ['avail', 'publish', 'Publish months']];
+  const has = f => { const q = f && f.perm ? fromValue_(f.perm) : {}, on = {}; BIG.forEach(function (b) { if (q[b[0]] && q[b[0]][b[1]] === true) on[b[2]] = 1; }); if (on['Book people'] && q.avail.confirm === true) on['Confirm bookings'] = 1; Object.keys(q.admin || {}).forEach(function (k) { if (q.admin[k] === true) on['Admin tool: ' + k] = 1; }); return on; };
+  // the crew's days of every show that would come back, in one go (one request per show would not fit in a script's six minutes)
+  const days = {};
+  if (mode !== 'replace') paths.forEach(function (p) { const d = p.indexOf('jobs/') === 0 && !now[p] && dueShow_(back[p]); if (d) crewDays_(d).forEach(function (x) { days[x] = 1; }); });
+  const booked = Object.keys(days).length ? readNow_(Object.keys(days)) : {};
   paths.forEach(function (p) {
-    const cur = now[p], k = !cur ? 'missing' : sameDoc_(cur.f, back[p]) ? 'same' : 'different', col = p.split('/')[0];
+    // "Maintenance in progress" is a switch of this moment, never something to put back: it stays as it is now.
+    if (p === 'settings/app') { const b = Object.assign({}, back[p]); delete b.maint; if (now[p] && now[p].f.maint) b.maint = now[p].f.maint; back[p] = b; }
+    // (a record that holds only the pause, or the pause and that switch, counts as gone: see pauseIfGone_)
+    const held = now[p], cur = p === 'settings/app' && held && Object.keys(held.f).every(function (k) { return ['bookingPaused', 'maint', 'updatedAt', 'updatedBy'].indexOf(k) >= 0; }) ? undefined : held;
+    const k = !cur ? 'missing' : sameDoc_(cur.f, back[p]) ? 'same' : 'different', col = p.split('/')[0];
     count(p, k);
     if (k === 'same' || (k === 'different' && mode !== 'replace')) return;
     if (prime.id && p === 'users/' + prime.id) return;         // today's Primary Admin keeps their own record as it is
-    const t = { p: p, t: cur ? cur.t : '', f: back[p] };
+    const t = { p: p, t: held ? held.t : '', f: back[p] };
     if (col === 'users') {
       const who = fsStr_(back[p], 'displayName') || fsStr_(back[p], 'email');
       if (prime.id && fsBool_(back[p], 'isPrimary')) { t.c = { k: 'primary', f: back[p] }; t.f = Object.assign({}, back[p], { isPrimary: { booleanValue: false } }); q.choice.push({ k: 'primary', was: who }); }
@@ -1371,10 +1413,41 @@ function compareSome_(q, back, paths, mode, prime) {
       }
     }
     if (k === 'missing' && TITLES_[col]) q.back.push({ c: col, t: called_(p, back[p]) });
+    if (col === 'jobs' && !cur && mode !== 'replace') t.f = stillBooked_(q, p, t.f, booked);
     if (cur) q.before.push(JSON.stringify({ name: p, fields: cur.f }));
     q.todo.push(t);
   });
 }
+// A show that was deleted and comes back. Deleting it gave its crew's days back, so they stay on its list (that list is what the owner books
+// them again from) and are named. Only whoever is on ANOTHER show that day by now is left off: nobody is on two shows.
+// (A booking record that is missing too comes back from the same copy.) 1 read for each person on such a show, from today on.
+function dueShow_(f) {
+  const d = fromValue_({ mapValue: { fields: f } }), month = String(d.month || '');
+  return month < HIDE_FROM_ || String(d.date || '') < sgDay_() || !Array.isArray(d.crewUids) || !d.crewUids.length ? null : d;
+}
+const crewDays_ = d => d.crewUids.map(function (u) { return 'bookings/' + u + '_' + d.month; });
+function stillBooked_(q, p, f, now) {
+  const d = dueShow_(f);
+  if (!d) return f;
+  const day = String(d.date).slice(8, 10), off = {}, left = [], loose = [];
+  d.crewUids.forEach(function (u) {
+    const rec = now['bookings/' + u + '_' + d.month];
+    if (!rec) return;
+    const b = fromValue_({ mapValue: { fields: rec.f } }), held = (b.shows || {})[day];
+    const other = d.kind !== 'maint' && held && held !== p.split('/')[1];
+    if (!other && (b.soft || []).concat(b.conf || []).indexOf(day) >= 0) return;
+    const c = (d.crew || []).filter(function (x) { return x && x.uid === u; })[0], who = (c && c.name) || b.name || u;
+    if (other) { off[u] = 1; left.push(who); } else loose.push(who);
+  });
+  if (!left.length && !loose.length) return f;
+  q.gone.push(called_(p, f) + ': ' + [left.length ? 'LEFT OFF, on another show: ' + left.join(', ') : '', loose.length ? 'on the list but NOT booked: ' + loose.join(', ') : ''].filter(Boolean).join('; '));
+  if (!left.length) return f;
+  const out = Object.assign({}, f), values = function (k) { return (f[k] && f[k].arrayValue && f[k].arrayValue.values) || []; };
+  out.crewUids = { arrayValue: { values: values('crewUids').filter(function (v) { return !off[v.stringValue]; }) } };
+  out.crew = { arrayValue: { values: values('crew').filter(function (v) { return !off[fsStr_(v.mapValue && v.mapValue.fields, 'uid')]; }) } };
+  return out;
+}
+const goneText_ = l => !l || !l.length ? '' : '\n\nCheck the crew of these shows, and book again whoever should be on:\n  ' + l.slice(0, 15).join('\n  ') + (l.length > 15 ? '\n  and ' + (l.length - 15) + ' more (the whole list is in Google Drive, ' + FULL_.FOLDER + ' > Restores)' : '');
 // The sign-in accounts of the copy: only those that are missing come back.
 function compareLogins_(q, back) {
   const have = loginsNow_(), c = q.n.logins = { missing: 0, different: 0, same: 0 };
@@ -1425,11 +1498,19 @@ function compareGo_() {
     const plan = newPlan_();
     s.parts.forEach(function (id) {
       const q = ungz_(id)[0];
-      ['todo', 'before', 'power', 'back', 'choice'].forEach(function (k) { q[k].forEach(function (x) { plan[k].push(x); }); });
+      ['todo', 'before', 'power', 'back', 'choice', 'gone'].forEach(function (k) { (q[k] || []).forEach(function (x) { plan[k].push(x); }); });
       Object.keys(q.n).forEach(function (c) { plan.n[c] = plan.n[c] || { missing: 0, different: 0, same: 0 }; Object.keys(q.n[c]).forEach(function (k) { plan.n[c][k] += q.n[c][k]; }); });
     });
     return { plan: Object.assign(plan, { name: s.name, groups: s.groups, prime: s.prime || '', primeName: s.primeName || '', compared: s.of, power: mostFirst_(plan.power) }) };
   } finally { lock.releaseLock(); }
+}
+// No settings record at all: the database then lets everybody book. A record that only pauses booking is put there before anything else.
+function pauseIfGone_() {
+  if (docNow_('settings/app')) return;
+  const made = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/' + DB_() + ':commit', { method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: ownerAuth_(),
+    payload: JSON.stringify({ writes: [{ update: { name: DB_() + '/settings/app', fields: { bookingPaused: { booleanValue: true } } }, currentDocument: { exists: false } }] }) });
+  if (made.getResponseCode() !== 200) throw dbFailed_(made);
+  say_('The app\'s settings were gone, so anybody could book. Booking has just been paused.');
 }
 function bookingPaused_() {
   const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/' + DB_() + '/settings/app', { headers: ownerAuth_(), muteHttpExceptions: true });
@@ -1463,11 +1544,18 @@ function swapPrimary_(plan, todo) {
 function restoreStart_(plan, change) {
   const root = sub_(fullRoot_(), 'Restores'), tag = sgt_(new Date()).replace(/:/g, ''), yes = change || {};
   let todo = plan.todo.map(function (t) { return t.c ? { p: t.p, t: t.t, f: yes[t.c.k] ? t.c.f : t.f } : t; });
-  if (plan.groups.indexOf('people') >= 0 && primaryNow_().id !== (plan.prime || '')) throw new Error('The Primary Admin changed since the comparison, so nothing was put back. Choose "Forget an unfinished restore" and start again.');
-  if (yes.primary && plan.prime) todo = swapPrimary_(plan, todo);
+  const nowPrime = plan.groups.indexOf('people') >= 0 ? primaryNow_().id : (plan.prime || '');
+  // Cut off just after the change of Primary Admin: the copy's one has the right already, so that step is done.
+  const its = plan.todo.filter(function (t) { return t.c && t.c.k === 'primary'; })[0], swapped = !!its && !!plan.prime && nowPrime !== plan.prime && its.p === 'users/' + nowPrime;
+  if (swapped) todo = todo.filter(function (t) { return t.p !== its.p; });
+  else {
+    if (nowPrime !== (plan.prime || '')) throw new Error('The Primary Admin changed since the comparison, so nothing was put back. Choose "Forget an unfinished restore" and start again.');
+    if (yes.primary && plan.prime) todo = swapPrimary_(plan, todo);
+  }
   if (plan.before.length) root.createFile(gz_('before restore ' + tag + '.json.gz', plan.before));
+  if ((plan.gone || []).length) root.createFile('crew to check ' + tag + '.txt', plan.gone.join('\n'), 'text/plain');      // the message shows only the start
   const f = root.createFile(gz_('plan ' + tag + '.json.gz', todo.map(function (t) { return JSON.stringify(t); })));
-  props_().setProperty('restoreRun', JSON.stringify({ file: f.getId(), from: plan.name, groups: plan.groups, at: 0, of: todo.length, done: yes.primary && plan.prime ? 1 : 0, left: 0 }));
+  props_().setProperty('restoreRun', JSON.stringify({ file: f.getId(), from: plan.name, groups: plan.groups, at: 0, of: todo.length, done: yes.primary && plan.prime ? 1 : 0, left: 0, gone: (plan.gone || []).slice(0, 16).map(function (x) { return x.slice(0, 150); }) }));
   props_().deleteProperty('restoreCmp');
   return restoreGo_();
 }
@@ -1482,6 +1570,13 @@ function restoreGo_() {
     if (!s) throw new Error('No restore is waiting.');
     if (s.groups.indexOf('roster') >= 0 && !bookingPaused_()) throw new Error('Tick "Pause booking" in the app first (Settings, Release check).');
     const todo = ungz_(s.file), want = todo.slice(s.at).filter(function (t) { return !t.login; }).length, got = want ? takeWrites_(want) : 0;
+    // After a loss there is no invMeta/changes, and without it every phone downloads the whole stock, one read per asset, as assets come back.
+    // An empty list is put there first: the app shows no stock until Rebuild.
+    if (s.groups.indexOf('stock') >= 0 && todo.slice(s.at).some(function (t) { return t.p && t.p.indexOf('inventory/') === 0; }) && !docNow_('invMeta/changes')) {
+      const res = UrlFetchApp.fetch('https://firestore.googleapis.com/v1/' + DB_() + ':commit', { method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: ownerAuth_(),
+        payload: JSON.stringify({ writes: [{ update: { name: DB_() + '/invMeta/changes', fields: { seq: { integerValue: String(Math.floor(Date.now() / 1000)) }, bundles: { mapValue: { fields: {} } }, recent: { arrayValue: {} }, updatedAt: { stringValue: new Date().toISOString() } } }, currentDocument: { exists: false } }] }) });
+      if ([200, 400, 409].indexOf(res.getResponseCode()) < 0) throw dbFailed_(res);
+    }
     if (want && !got && !todo[s.at].login) return { done: false, why: 'writes', s: s };
     let room = got;
     // A plan can wait for days: whoever is Primary Admin by now stays the only one.
@@ -1501,6 +1596,10 @@ function restoreGo_() {
       if (code === 400 || code === 404 || code === 409) { console.error(res.getContentText().slice(0, 500)); return false; }
       throw dbFailed_(res);
     };
+    // Assets that are replaced (a missing one is caught by the count): the stock groups still hold what was there before, the nightly copy must not be taken from them until they are rebuilt.
+    const replaces = s.groups.indexOf('stock') >= 0 && todo.slice(s.at).some(function (t) { return t.p && t.p.indexOf('inventory/') === 0 && t.t; });
+    const mark = function () { const b = docNow_('work/rebuild'); props_().setProperty('stockRestored', String((b && b.v.id) || 'none')); };
+    if (replaces) mark();
     let why = '';
     try { while (s.at < todo.length && !why) {
       if (todo[s.at].login) {
@@ -1513,12 +1612,13 @@ function restoreGo_() {
         while (s.at + list.length < todo.length && list.length < Math.min(200, room) && size < 3000000 && !todo[s.at + list.length].login) { const t = todo[s.at + list.length]; size += JSON.stringify(t).length; list.push(t); }
         // one of them was changed or added meanwhile: the others one by one, that one is left as it is. (Sent before, with the answer lost: it is there already.)
         if (send(list)) s.done += list.length;
-        else { const cur = readNow_(list.map(function (t) { return t.p; })); list.forEach(function (t) { if (cur[t.p] && fsStr_(cur[t.p].f, 'updatedAt') !== fsStr_(t.f, 'updatedAt') && sameBut_(cur[t.p].f, t.f)) s.done++; else if (send([t])) s.done++; else s.left++; }); }
+        else { const cur = readNow_(list.map(function (t) { return t.p; })); list.forEach(function (t) { if (send([t])) s.done++; else if (cur[t.p] && sameBut_(cur[t.p].f, t.f)) s.done++; else s.left++; }); }
         s.at += list.length; room -= list.length;
       }
       props_().setProperty('restoreRun', JSON.stringify(s));
       if (s.at < todo.length) { if (room <= 0 && !todo[s.at].login) why = 'writes'; else if (Date.now() - t0 > FULL_.SECS * 600) why = 'time'; }
-    } } finally { if (room > 0) try { takeWrites_(-room); } catch (e) { console.error(e); } }      // not given back: counted too high until tomorrow
+    } } finally { if (replaces) try { mark(); } catch (e) { console.error(e); }       // again: one may have begun while this ran
+      if (room > 0) try { takeWrites_(-room); } catch (e) { console.error(e); } }      // not given back: counted too high until tomorrow
     if (why) return { done: false, why: why, s: s };
     // the app's working copies of the people, free days and bookings are thrown away: the app makes new ones from the records
     if (s.groups.indexOf('people') >= 0 || s.groups.indexOf('roster') >= 0) ['peopleCopy', 'availMonths', 'bookingMonths'].forEach(function (c) {
@@ -1538,8 +1638,8 @@ const LATER_ = 'go on after 5 PM Singapore time with "Continue a restore"';
 function restoreText_(r) {
   const s = r.s;
   if (!r.done) return num_(s.at) + ' of ' + num_(s.of) + ' done. ' + (r.why === 'writes' ? 'The rest of the day\'s free writes is kept for the app: ' + LATER_ + '.' : 'Google stops a script after a few minutes: choose "Continue a restore" now.');
-  return 'Done: ' + num_(s.done) + ' records put back.' + (s.left ? ' ' + num_(s.left) + ' were left alone, because someone had changed them meanwhile (or the address is already in use).' : '') +
-    (s.groups.indexOf('stock') >= 0 ? '\n\nNext: in the app, Settings > Rebuild inventory bundles. Until then the app does not show the assets that came back, and the nightly backup reports the stock as not complete. A rebuild reads every asset once: if this restore was large, do it after 5 PM Singapore time on another day than the comparison, and no large import that day.' : '') +
+  return 'Done: ' + num_(s.done) + ' records put back.' + goneText_(s.gone) + (s.left ? ' ' + num_(s.left) + ' were left alone, because someone had changed them meanwhile (or the address is already in use).' : '') +
+    (s.groups.indexOf('stock') >= 0 ? '\n\nNext: in the app, Settings > Rebuild inventory bundles. Until then the app does not show the assets that came back (or still shows the newer version of replaced ones), and the nightly backup reports the stock as not complete. A rebuild reads every asset once: if this restore was large, do it after 5 PM Singapore time on another day than the comparison, and no large import that day.' : '') +
     (s.groups.indexOf('roster') >= 0 ? '\n\nThen, while booking is still paused: the Primary Admin presses Prepare months (Settings > Release check) and looks at the roster. Untick Pause booking only when it is right.' : '') +
     (s.groups.indexOf('logins') >= 0 ? '\n\nAccounts that came back have no password: each person uses "Forgot password", or you give them a temporary one.' : '') +
     '\n\nNot in any copy, so not put back: ' + NOT_COPIED_ + '\n\nEverybody should close and reopen the app.';
@@ -1572,6 +1672,7 @@ function restoreFromBackup() {
   if (m === null) return;
   if (m !== '1' && m !== '2') { ui.alert('Type 1 or 2. Nothing was changed.'); return; }
   try {
+    pauseIfGone_();
     if (groups.indexOf('roster') >= 0 && !bookingPaused_()) { ui.alert('First tick "Pause booking" in the app (Settings, Release check), so nobody books while the roster is put back. Nothing was changed.'); return; }
     const back = recordsAt_(pick.name, groups);                 // from the files: no reads
     if (ask('Restore, step 4 of 5: compare?', costText_(back) + '\n\nNothing has been compared yet and nothing is changed by comparing. Type COMPARE to go on.') !== 'COMPARE') { ui.alert('Nothing was compared and nothing was changed.'); return; }
@@ -1610,7 +1711,7 @@ function restoreAsk_(r) {
       names += '\nThe whole list is in Google Drive: ' + FULL_.FOLDER + ' > Restores > ' + file;
     }
   }
-  const yes = ask('Restore, step 5 of 5: really?', 'From ' + p.name + ':\n' + text + '\n\n' + num_(count) + ' records would be written.' + (sure.length ? '\n' + sure.join('\n') : '') + names +
+  const yes = ask('Restore, step 5 of 5: really?', 'From ' + p.name + ':\n' + text + '\n\n' + num_(count) + ' records would be written.' + (sure.length ? '\n' + sure.join('\n') : '') + names + goneText_(p.gone) +
     (p.power.length ? '\n\nThese people would get access they don\'t have now:\n  ' + p.power.slice(0, 30).join('\n  ') + (p.power.length > 30 ? '\n  and ' + (p.power.length - 30) + ' more' : '') : '') + '\n\nType RESTORE to do it.');
   if (yes !== 'RESTORE') { restoreNo_(p); return; }
   ui.alert(restoreText_(restoreStart_(p, change)));

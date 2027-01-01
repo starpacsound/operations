@@ -59,7 +59,7 @@ function openApp(uid) {
         Date: FakeDate, setTimeout: setTimeoutF, clearTimeout: clearTimeoutF, localStorage, fetch: fetchF, document: doc,
         window: { APP_CONFIG: { showsWebAppUrl: URL_ } }, authUser: uid ? { uid } : null,
         $: () => null, toast: (msg, kind, ms) => toasts.push({ msg, kind, ms }), friendlyError: e => String(e && e.message || e),
-        nowIso: () => new FakeDate().toISOString(), myEmail: () => "me@x.com", myName: () => "Me", profile: { casualId: "SC0001" },
+        nowIso: () => new FakeDate().toISOString(), nowMs: () => FakeDate.now(), myEmail: () => "me@x.com", myName: () => "Me", profile: { casualId: "SC0001" },
         availMine: [], commits: [],
         // v6.5's saveMine sends list changes (bundles.js Fv) and waits for the list of my months to have answered
         uniq: arr => [...new Set(arr)], Fv: { union: (...v) => ({ __fv: "union", v }), remove: (...v) => ({ __fv: "remove", v }) }

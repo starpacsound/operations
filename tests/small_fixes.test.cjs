@@ -156,7 +156,7 @@ const check = (name, ok) => { ok ? pass++ : fail++; console.log((ok ? "PASS " : 
     const at = gs.indexOf("function hostUpsert_("), end = gs.indexOf("\n}\n", at);
     let sent = null;
     const g = { console: { log() {} }, JSON, Object, Date, CFG: { HOST_USERNAME: "host", FIREBASE_PROJECT_ID: "p" },
-        idt_: () => ({ users: [{ localId: "h1" }] }), ownerAuth_: () => ({}),
+        idt_: () => ({ users: [{ localId: "h1" }] }), ownerAuth_: () => ({}), primaryNow_: () => ({ id: "", name: "" }),
         UrlFetchApp: { fetch: (u, o) => { sent = JSON.parse(o.payload).fields; return { getResponseCode: () => 200 }; } } };
     vm.createContext(g);
     vm.runInContext(gs.slice(at, end + 2) + "\nthis.hostUpsert_ = hostUpsert_;", g);

@@ -401,7 +401,9 @@ async function saveDay(row, day, state, draft, currentJobs) {
     if (state === "S" || state === "C") currentJobs.filter(x => !(draft && draft.job && draft.job.id === x.id)).forEach(x => {
         const e = (x.crew || []).find(c => c.uid === row.uid), is = draft ? isNow(x) : crewStatus(x, row.uid);
         if (!e) return;
-        if (!["S", "C"].includes(is)) { if (draft) ops.push(jobCrewOp(x.id, row.uid, null)); return; }
+        if (draft && !["S", "C"].includes(is)) { ops.push(jobCrewOp(x.id, row.uid, null)); return; }
+        // (no show added, and they withdrew before: booked again for what is listed here, so its own status goes along with the day)
+        if (!["S", "C"].includes(is) && x.kind === "show" && x !== currentJobs.find(y => y.kind === "show")) return;
         if (draft) { if (is === "C") dayKind = "C"; if (e.st !== is) ops.push(jobStOp(x, row.uid, row.name, is, true)); }
         else if (is !== state || e.st !== state) ops.push(jobStOp(x, row.uid, row.name, state));
     });
@@ -916,9 +918,9 @@ function jobDateProblem(dates) {
 }
 const jobMinutes = (start, end) => { const min = t => t === "23:59" ? 1440 : +t.slice(0, 2) * 60 + +t.slice(3), n = min(end) - min(start); return n > 0 ? n : n + 1440; };
 function jobDoubts(dates, start, end) {
-    const out = [], old = dates.filter(d => d < today()), far = dates.filter(d => d.slice(0, 7) > addMonths(thisMonth(), 18)), n = start && end ? jobMinutes(start, end) : 0;
+    const out = [], old = dates.filter(d => d < today()), last = addMonths(thisMonth(), monthsAhead() - 1), far = dates.filter(d => d.slice(0, 7) > last), n = start && end ? jobMinutes(start, end) : 0;
     if (old.length) out.push(`${old.map(fmtDate).join(", ")} ${old.length === 1 ? "is" : "are"} in the past.`);
-    if (far.length) out.push(`${far.map(fmtDate).join(", ")} ${far.length === 1 ? "is" : "are"} more than a year and a half away.`);
+    if (far.length) out.push(`${far.map(fmtDate).join(", ")} ${far.length === 1 ? "is" : "are"} after ${monthTitle(last)}, the last month the app shows now. ${far.length === 1 ? "It" : "They"} can't be opened until that month is nearer.`);
     if (n > 720) out.push(start === end ? `It starts and ends at ${fmtTime(start)}, so it would last 24 hours.` : `From ${fmtTime(start)} to ${fmtTime(end)} is ${+(n / 60).toFixed(1)} hours${min0(end) <= min0(start) ? ", ending the next day" : ""}.`);
     return out;
 }

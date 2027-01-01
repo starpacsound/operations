@@ -12,7 +12,9 @@ const jobSort = (a, b) => (a.date + (a.start || "")).localeCompare(b.date + (b.s
 // Today's first, then the next ones (shows before maintenance calls on the same day).
 // A show I withdrew from is not my next show any more (B37).
 const iWithdrew = j => { const d = myAvailDoc(j.month), day = jobDay(j); return !!d && (d.withdrawn || []).includes(day) && !["S", "C"].includes(dayState(d, day)); };
-const upcomingJobs = () => myJobs.filter(j => j.date >= today() && !iWithdrew(j)).sort((a, b) => a.date.localeCompare(b.date) || (a.kind === "show" ? 0 : 1) - (b.kind === "show" ? 0 : 1) || String(a.start).localeCompare(String(b.start)));
+// One that started yesterday evening and runs past midnight stays until its end.
+const stillRunning = j => j.date === addDays(-1) && !!j.start && !!j.end && j.end !== "23:59" && j.end <= j.start && new Date(nowMs() + SG_MS).toISOString().slice(11, 16) < j.end;
+const upcomingJobs = () => myJobs.filter(j => (j.date >= today() || stillRunning(j)) && !iWithdrew(j)).sort((a, b) => a.date.localeCompare(b.date) || (a.kind === "show" ? 0 : 1) - (b.kind === "show" ? 0 : 1) || String(a.start).localeCompare(String(b.start)));
 // Roles still short on a job (booked people by role vs the manpower asked for). v7.2: someone who withdrew no longer fills a
 // place: known from the month record when it is loaded (this week's months, see syncToday).
 const stillOn = (j, uid) => { const d = todayWeekGrid.find(x => x.uid === uid && x.month === j.month); return !d || ["S", "C"].includes(dayState(d, jobDay(j))); };
@@ -142,7 +144,7 @@ function todayTiles() {
     const out = shows.filter(s => s.status === "out" && (can("shows", "viewAll") || s.createdByUid === authUser.uid || onShowCrew(s)))
         .sort((a, b) => String(a.showDate).localeCompare(String(b.showDate)));
     if (out.length) tiles.push(todayTile(out.some(s => s.showDate < today()) ? "t-warn" : "", "Gear still signed out", out.map(s => li(`${s.showDate < today() ? "⚠ " : ""}${esc(s.title)}`, `${esc(fmtDate(s.showDate))}${s.venue ? " · " + esc(s.venue) : ""}`, `data-today-show="${esc(s.id)}"`)), "shows", "Open Show Sign-Out"));
-    if (canBook() && todayGridMonth) {
+    if (canBook() && todayGridMonth && !bookChecking(todayGridMonth)) {      // until the month's list is there, nobody is said to be missing
         const missing = rosterPeople(todayNextGrid).filter(p => !monthFilled(p.doc) && !availOptional(p.uid));
         if (missing.length) tiles.push(todayTile("", `${missing.length === 1 ? "1 person hasn't" : missing.length + " people haven't"} filled ${monthTitle(todayGridMonth)}`,
             missing.sort(rosterCmp).map(p => li(esc(p.name), esc(p.casualId))), "", "",

@@ -219,10 +219,19 @@ function checkIdle() {
     const mins = idleMinutes();
     if (appRunning && accessEnded(profile)) return onProfile(profile);      // their last day ended while the app was open
     if (!appRunning || !mins || (typeof importRunning !== "undefined" && importRunning)) return idleWarn(0);
-    const left = mins * 60000 - (Date.now() - idleLast());
+    let left = mins * 60000 - (Date.now() - idleLast());
+    // R13: a form with typed text is not thrown away at the idle limit. It waits up to IDLE_TYPED_MS more, with the warning on screen
+    // (Stay signed in keeps it); then the normal sign-out happens.
+    if (left <= 0 && (formTyped($("dyn-modal")) || formTyped($("asset-modal")))) {
+        if (!idleHoldUntil) idleHoldUntil = Date.now() + IDLE_TYPED_MS;
+        if (Date.now() < idleHoldUntil) { left = idleHoldUntil - Date.now(); return idleWarn(left); }
+    }
+    idleHoldUntil = 0;
     if (left <= 0) return idleSignOut(mins);
     idleWarn(left <= IDLE_WARN_MS ? left : 0);
 }
+let idleHoldUntil = 0;
+const IDLE_TYPED_MS = 10 * 60 * 1000;
 function idleWarn(left) {
     let el = $("idle-warn");
     if (!left) { if (el) el.remove(); return; }
@@ -260,6 +269,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) chec
 idleTick = setInterval(checkIdle, 5000);
 
 function teardown() {
+    Upkeep.clear();
     stopData();
     Pack.close(); loanHandover = false; swComparing = false;
     if (profileUnsub) { profileUnsub(); profileUnsub = null; }
@@ -477,6 +487,7 @@ function openApp() {
     const key = JSON.stringify([p.role, p.viewCats || [], effectivePerm(p), backLimit()]);
     if (!appRunning || key !== permKey) { permKey = key; startApp(); }
     else { applyRoleVisibility(); renderAll(); }
+    Upkeep.sync();
 }
 // v7.3 (S14): the settings (Sheet, import and guide addresses, published months, crew roles) are for approved people only, so they are
 // asked for after signing in, before the lists (which depend on the published months). The sign-in screen reads settings/brand: just the
@@ -490,6 +501,7 @@ function watchAppSettings(then) {
         settings.app = d; publishedChanged(); if (appRunning) ListCrew.again(); applyBranding(); if (d) { keepBrand(brandOf(d)); if (!brandUnsub) settings.brand = brandOf(d); }
         if (!brandUnsub && ["brand", "colours", "idle"].some(coTool)) watchBrand(); else shareBrand();
         if (appRunning && profile) openApp();       // how far back this person may see was changed: the lists are asked for again
+        Upkeep.sync();
         if (currentView === "branding" && appRunning) renderBranding();
         go();
     }, err => { console.error("settings", err); applyBranding(); go(); });
@@ -713,12 +725,12 @@ function startData() {
     };
     const crewLists = ["array-contains", uid], own = ["createdByUid", "==", uid];
     if (limited && seesAllShows) {
-        lazy("showsOut", () => monthly("showsOut", on => { const ms = monthsFrom(addMonths(thisMonth(), -12)), soon = ms.filter(m => m >= thisMonth()); return !on
+        lazy("showsOut", () => monthly("showsOut", on => { const ms = monthsFrom(addMonths(thisMonth(), -12)), soon = ms.filter(m => m >= thisMonth()); showsOut = []; showsCrew = []; return !on
             ? [{ q: { where: [["status", "==", "out"]] }, set: rows => { showsOut = rows; } }]
             : [{ q: { where: [["status", "==", "out"], ["month", "in", ["", ...ms]]] }, set: rows => { showsOut = rows; } },
                 ...(soon.length ? [{ q: { where: [["crewUids", ...crewLists], ["month", "in", soon]] }, set: rows => { showsCrew = rows; } }] : [])]; }));
         lazy("shows", () => { let plain = [], jobs = []; const got = () => { showsOwn = [...plain, ...jobs]; };
-            monthly("shows", on => { const ms = monthsFrom(back.slice(0, 7)); return !on ? [{ q: { where: [["showDate", ">=", back]] }, set: rows => { showsOwn = rows; } }]
+            monthly("shows", on => { const ms = monthsFrom(back.slice(0, 7)); plain = []; jobs = []; showsOwn = []; return !on ? [{ q: { where: [["showDate", ">=", back]] }, set: rows => { showsOwn = rows; } }]
                 : [{ q: { where: [["month", "==", ""], ["showDate", ">=", back]] }, set: rows => { plain = rows; got(); } }, ...(ms.length ? [{ q: { where: [["month", "in", ms]] }, set: rows => { jobs = rows; got(); } }] : [])]; }); });
     } else if (limited) lazy("shows", () => { let crewOld = [], crewNew = []; const got = () => { showsCrew = [...crewOld, ...crewNew]; };
         monthly("shows", on => {
@@ -880,6 +892,7 @@ function publishedChanged() {
     if (key === publishedKey) return;
     publishedKey = key;
     if (!appRunning) return;
+    publishArrived();
     if (listOn.has("myJobs")) startMyJobs();
     if (listOn.has("availMine")) startMyBooks();
     mergeMine();
@@ -1052,7 +1065,7 @@ function watchBounded(col, q, oldQ, cb, onErr, onOld) {
         unsub = store.watchCol(col, query, cb, err => {
             if (!last && !stopped && missingIndex(col, query, err)) { try { unsub(); } catch (e) { /* already ended */ } if (onOld) onOld(); return start(oldQ, true); }
             if (onErr) onErr(err);
-        });
+        }, true);      // true: also told when the database confirms an empty list, or a page opened with a poor signal says "Loading…" for ever
     };
     if (oldQ && indexMissing.has(boundKey(col, q))) { if (onOld) onOld(); start(oldQ, true); }
     else start(q, !oldQ);
@@ -1161,6 +1174,7 @@ if (window.MutationObserver) {
 
 // Escape and the phone's Back button close what is on top, one at a time. A form with something typed in it asks first.
 function closeTop() {
+    if ($("upkeep-screen")) return;        // Maintenance in progress covers the page: Escape or Back closes nothing that the person cannot see
     if ($("dialog-host").innerHTML) {
         const b = $("dlg-cancel"), i = $("dlg-input"), say = $("dlg-err");
         // a reason that was typed isn't dropped by one press on Back
@@ -1451,6 +1465,10 @@ function boot() {
         authUser = user;
         // Nobody signed in, or someone else than last time: what the last person's app kept here goes, unless it is their own phone.
         if (!user ? !ownDevice() && lsGet(LAST_KEY) : lsGet(LAST_KEY) && lsGet(LAST_KEY) !== user.uid) await wipeDevice(!user);
+        // X7.1: on a shared device the signed-out person's "new bookings seen" marks and favourites/venue memory go too (they only show the
+        // person's own bookings). Unsent booking notices, the summary emails still to send, the gear lists still to update, and unsaved
+        // pack-down ticks / check places stay: losing them would lose work.
+        if (!user && !ownDevice() && lsGet(LAST_KEY)) ["sb_av_seen_", "sb_fav_", "sb_venue_"].forEach(p => lsSet(p + lsGet(LAST_KEY), null));
         if (user) dayStore.keepOnly(user.uid);
         if (user) lsSet(LAST_KEY, user.uid);        // stays after a sign-out, so the next person is known to be someone else
         if (authUser !== user) return;
@@ -1494,7 +1512,11 @@ function showUpdateBar() {
     el.style.cssText = "bottom:auto;top:1.2rem;border-color:var(--accent)";      // above the sign-out warning when both show
     el.innerHTML = `<span>A new version of the app is ready.</span><button type="button" class="btn btn-primary btn-sm" id="update-bar-reload">Reload</button>`;
     document.body.appendChild(el);
-    $("update-bar-reload").addEventListener("click", () => location.reload());
+    // N-B-1: Reload with a form that has typed text in it would throw that text away; it waits until the form is saved or closed
+    $("update-bar-reload").addEventListener("click", () => {
+        if (formTyped($("dyn-modal")) || formTyped($("asset-modal"))) return toast("Save or close what you typed first, then press Reload.", "err");
+        location.reload();
+    });
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkNewVersion(); });
 

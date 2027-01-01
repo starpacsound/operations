@@ -73,20 +73,20 @@ const lists = () => ({
     check("the right rules are named too", new RegExp(`Database rules[\\s\\S]*?found ${needed.replace("rules-", "").replace(/-/g, "\\.")}`).test(h.R.panelHtml()));
     const k = world({}, { rules: [] }); await k.R.checkAll(false); check("rules from before the versions had names", /found an older version/.test(k.R.panelHtml()));
 
-    await (async () => {     // v7.3.6: on top of 7.3.5, with the same scripts
-    const urls = { sheetsWebAppUrl: "B", showsWebAppUrl: "S" }, sheet = { settings: { app: { sheetImportUrl: "I" } } }, at = new Date().toISOString(), scripts = { B: "7.3.5", S: "7.3.4", I: "7.3.5" }, more = { B: { full: at } };
-    const a = world(clone(sheet), { rules: ["rules-7-3-5", "rules-7-3-4"], urls, scripts, more });
+    await (async () => {     // v7.3.7: on top of 7.3.6, with a new backup and guides script
+    const urls = { sheetsWebAppUrl: "B", showsWebAppUrl: "S" }, sheet = { settings: { app: { sheetImportUrl: "I" } } }, at = new Date().toISOString(), scripts = { B: "7.3.7", S: "7.3.4", I: "7.3.5" }, more = { B: { full: at } };
+    const a = world(clone(sheet), { rules: ["rules-7-3-6", "rules-7-3-5"], urls, scripts, more });
     await a.R.checkAll(false); const p = a.R.panelHtml();
-    check("7.3.6 needs its own rules: the ones of 7.3.5 are named as older, the scripts of 7.3.5 are right", /Database rules<\/b> is an older version[\s\S]*?needs 7\.3\.6 · found 7\.3\.5/.test(p) && (p.match(/is an older version/g) || []).length === 1);
-    check("...while those are in, bookings keep getting the database's own time", JSON.stringify(a.w.stamps) === "[[true,true]]" && JSON.parse(a.w.box.sb_rules_seen).r === "rules-7-3-5");
-    for (const from of ["rules-7-3-4", "rules-7-3-5"]) {
-        const seen = JSON.stringify({ r: from, at: 5 }), b = world(clone(sheet), { rules: ["rules-7-3-6", "rules-7-3-5"], urls, scripts, box: { sb_rules_seen: seen }, more });
+    check("7.3.7 needs its own rules: the ones of 7.3.6 are named as older, the scripts are right", /Database rules<\/b> is an older version[\s\S]*?needs 7\.3\.7 · found 7\.3\.6/.test(p) && (p.match(/is an older version/g) || []).length === 1);
+    check("...while those are in, bookings keep getting the database's own time", JSON.stringify(a.w.stamps) === "[[true,true]]" && JSON.parse(a.w.box.sb_rules_seen).r === "rules-7-3-6");
+    for (const from of ["rules-7-3-4", "rules-7-3-5", "rules-7-3-6"]) {
+        const seen = JSON.stringify({ r: from, at: 5 }), b = world(clone(sheet), { rules: ["rules-7-3-7", "rules-7-3-6"], urls, scripts, box: { sb_rules_seen: seen }, more });
         await b.R.checkAll(false); const q = b.R.panelHtml();
         check(`...put in: everything matches, and the week since the rules came is not counted from the start again (${from})`, !/older version|✗/.test(q) && b.w.box.sb_rules_seen === seen);
     }
-    const c = world({}, { rules: ["rules-7-3-6"], urls, scripts, more: { B: { full: at, fullFailed: true } } }); await c.R.checkAll(false);
+    const c = world({}, { rules: [needed], urls, scripts, more: { B: { full: at, fullFailed: true } } }); await c.R.checkAll(false);
     check("a copy that was not complete is a red line, and says the good one was kept", /✗<\/span> <b>Backup of everything<\/b> the last try was not complete\. last made/.test(c.R.panelHtml()) && /good copy was kept/.test(c.R.panelHtml()));
-    const paused = primary => world({ settings: { app: { bookingPaused: true } } }, { rules: ["rules-7-3-6"], primary }), d = paused(true), e = paused(false);
+    const paused = primary => world({ settings: { app: { bookingPaused: true } } }, { rules: [needed], primary }), d = paused(true), e = paused(false);
     await d.R.prepare(); await e.R.prepare();
     check("Prepare months while booking is paused: the Primary Admin may, another Admin may not", d.w.prepared === true && e.w.prepared === undefined && /Primary Admin/.test(e.w.toasts[0][0]));
 })();

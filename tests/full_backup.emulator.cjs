@@ -99,7 +99,7 @@ const everything = Object.values(byId).filter(f => f.data).map(f => /gz$/.test(f
 check("no passwords and no phone push addresses are in it", !/SECRET|passwordHash|PRIVATE-PUSH/.test(everything));
 const asked = calls.filter(c => /runQuery/.test(c)).length;
 check(`it asks in pages (${asked} questions) and as one moment of the database`, asked < 40 && !!m1.moment);
-check("the script's own address says when the last copy was finished, and nothing else about it", (r => r.ok && r.full.slice(0, 10) === "2026-12-29" && r.release === "7.3.5" && Object.keys(r).length === 4)(JSON.parse(run("doGet()").s)));
+check("the script's own address says when the last copy was finished, and nothing else about it", (r => r.ok && r.full.slice(0, 10) === "2026-12-29" && r.release === "7.3.7" && Object.keys(r).length === 4)(JSON.parse(run("doGet()").s)));
 says = []; run("fullBackupStatus()"); check("the menu says how it is", /is ON/.test(says[0]) && /users: 700/.test(says[0]));
 
 // ------------------------------------------------ the next nights: only what changed
@@ -292,6 +292,51 @@ now(); drop(["settings/app"]); t = menu("1", "3", "1", "COMPARE", "", "RESTORE")
 drop(["settings/app"]); t = menu("1", "3", "1", "COMPARE", "CHANGE MONTHS", "RESTORE"); check("...they do when the owner says so", S("settings/app").publishedMonths.length === 2);
 wipe(); put({ "settings/app": { bookingPaused: true } }); t = menu("1", "1", "1", "COMPARE", "RESTORE"); check("...nobody left at all: the copy's Primary Admin comes back", S("users/old").isPrimary === true && !/Who is Primary/.test(t));
 says = []; run("fullBackupStatus()"); check("the menu says what is in a copy and what is not", /In the copy: .*loans/.test(says[0]) && /NOT in the copy: Passwords, .*notifications, alerts .*Google Drive.*tabs/.test(says[0]));
+}
+
+if (part !== "large") {
+// ------------------------------------------------ restore fixes of 7.3.7, each on a few records
+const at = T(-2).toISOString(), P = (n, primary) => ({ displayName: n, email: n + "@x.com", role: "Admin", status: "active", isPrimary: primary, perm: {}, updatedAt: at });
+const rec = p => run("(p) => docNow_(p)")(p), S = p => rec(p) && rec(p).v;
+const menu = (...a) => { says = []; answers = a; run("restoreFromBackup()"); return says.join("\n"); };
+const fresh = docs => { wipe(); drive.subs.length = 0; Object.keys(props).forEach(k => { delete props[k]; }); refuse = between = null; logins = []; night(1); run("FULL_.READS = 15000; FULL_.WRITES = 12000"); put(docs); run("setUpFullBackup()"); };
+const nightly = () => { night(1); try { run("nightlyFullBackup()"); return ""; } catch (e) { return e.message; } };
+const day = T(30).toISOString().slice(0, 10), month = day.slice(0, 7), dd = day.slice(8);
+const book = (u, show) => ({ uid: u, month, soft: [], conf: show ? [dd] : [], shows: show ? { [dd]: show } : {}, updatedAt: at, chg: T(-1) });
+const app = { appName: "S", bookingPaused: true, publishedMonths: [month] };
+
+fresh({ "settings/app": app, "users/a": P("A", true), "jobs/G": { title: "Gala", date: day, month, kind: "show", crewUids: ["p", "q"], crew: [{ uid: "p", name: "Pat" }, { uid: "q", name: "Quinn" }], updatedAt: at },
+    [`bookings/p_${month}`]: book("p", "G"), [`bookings/q_${month}`]: book("q", "G") });
+drop(["jobs/G"]); put({ [`bookings/p_${month}`]: book("p", "OTHER"), [`bookings/q_${month}`]: book("q", "") });
+let t = menu("1", "2", "1", "COMPARE", "RESTORE");
+check("a restored show leaves off only crew who are on another show by now; the others stay on its list and are named", S("jobs/G").crewUids.join() === "q" && S("jobs/G").crew.length === 1 && /LEFT OFF, on another show: Pat/.test(t) && /NOT booked: Quinn/.test(t));
+
+drop(["settings/app"]); t = menu("1", "3", "1", "no");
+check("the settings are lost: booking is paused before anything else, even if the restore is then given up", S("settings/app").bookingPaused === true && /just been paused/.test(t) && /Nothing was compared/.test(t)); run("forgetRestore()");
+
+const maint = { on: true, by: "a@x", at };
+put({ "settings/app": { ...app, appName: "changed", maint } }); menu("1", "3", "2", "COMPARE", "RESTORE");
+check("maintenance on now, off in the copy: a restore leaves it on", S("settings/app").appName === "S" && S("settings/app").maint.on === true);
+drop(["settings/app"]); put({ "settings/app": { bookingPaused: true, maint } }); menu("1", "3", "1", "COMPARE", "CHANGE MONTHS", "RESTORE");
+check("...settings lost and Maintenance pressed since: they still count as gone and come back, maintenance stays on", S("settings/app").appName === "S" && S("settings/app").maint.on === true);
+fresh({ "settings/app": { ...app, maint }, "users/a": P("A", true) }); put({ "settings/app": { ...app, appName: "changed" } }); menu("1", "3", "2", "COMPARE", "RESTORE");
+check("...on in the copy, off now: a restore does not switch it on", S("settings/app").appName === "S" && !S("settings/app").maint);
+
+const asset = model => ({ category: "c", model, updatedAt: at });
+fresh({ "settings/app": app, "users/a": P("A", true), "invMeta/changes": { seq: 2, bundles: { g: { v: 1 } } }, "invBundles/g": { v: 1, items: { i1: asset("M") } }, "inventory/i1": asset("M") });
+put({ "inventory/i1": asset("CHANGED") }); menu("1", "8", "2", "COMPARE", "RESTORE"); const e1 = nightly(), e2 = nightly();
+check("assets replaced by a restore: no nightly copy from the old stock groups until they are rebuilt", S("inventory/i1").model === "M" && /not been rebuilt/.test(e1) && /not been rebuilt/.test(e2) && run("copies_()").filter(c => c.m).length === 1);
+put({ "work/rebuild": { id: "r2", done: true, at, by: "a", name: "A", day: at } }); const e3 = nightly();
+check("...and kept again after the rebuild", !e3 && !props.stockRestored && run("copies_()").filter(c => c.m).length === 2);
+
+fresh({ "settings/app": app, "users/old": P("Olive", true), "users/neo": P("Neo", false), "venueCards/v1": { name: "V", updatedAt: at } });
+put({ "users/old": P("Olive", false), "users/neo": P("Neo", true) }); drop(["venueCards/v1"]); logins = [{ localId: "old", email: "o@x.com" }, { localId: "neo", email: "n@x.com" }];
+{ const gzip = ctx.Utilities.gzip; let swapped = false; between = (u, o) => { if (/:commit$/.test(u) && /isPrimary/.test(o.payload)) swapped = true; };
+    ctx.Utilities.gzip = (...a) => { if (swapped) throw new Error("cut off"); return gzip(...a); };
+    t = menu("1", "1,3", "2", "COMPARE", "CHANGE PRIMARY ADMIN", "RESTORE"); ctx.Utilities.gzip = gzip; between = null; }
+const half = /cut off/.test(t) && S("users/old").isPrimary === true && S("users/neo").isPrimary === false && !S("venueCards/v1") && !!props.restoreCmp;
+says = []; answers = ["CHANGE PRIMARY ADMIN", "RESTORE"]; run("continueRestore()"); t = says.join("\n");
+check("cut off just after the change of Primary Admin: Continue a restore goes on, still exactly one", half && /Done/.test(t) && S("users/old").isPrimary === true && S("users/neo").isPrimary === false && !!S("venueCards/v1") && !props.restoreCmp && !props.restoreRun);
 }
 
 wipe();

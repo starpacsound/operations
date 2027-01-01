@@ -7,7 +7,12 @@
 const pdfText = s => String(s === undefined || s === null ? "" : s)
     .replace(/[→⇒]/g, "->").replace(/[←]/g, "<-").replace(/[×]/g, "x").replace(/[“”]/g, '"').replace(/[‘’]/g, "'")
     .replace(/[–—]/g, "-").replace(/[·•]/g, "|").replace(/∅/g, "(blank)").replace(/…/g, "...").replace(/✓/g, "Yes").replace(/✗/g, "No")
-    .replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/g, "");
+    // R14: a letter outside Latin-1 keeps its base letter when it has one (Vietnamese ễ becomes e, đ becomes d); anything else shows as "?"
+    .replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/gu, ch => {
+        if (ch === "đ") return "d"; if (ch === "Đ") return "D";
+        const base = ch.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+        return base !== ch && /^[\x20-\x7E\xA0-\xFF]+$/.test(base) ? base : "?";
+    });
 
 async function logoAsPng() {
     const src = settings.app && settings.app.logo;

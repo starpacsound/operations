@@ -32,7 +32,7 @@ const load = () => { const c = vm.createContext({ console: { log() {}, warn() {}
     }
     {   // the page's side of it
         const av = require("fs").readFileSync(require("path").join(__dirname, "../public/js/availability.js"), "utf8"), i = av.indexOf("const bookChecks"), j = av.indexOf("// ---------- New-booking notices"), cbs = [], out = [];
-        const c = vm.createContext({ console, Promise, Map, Set, Date, setTimeout, PUBLISH_FROM: "2027-01", canSeeAll: () => true, memberBlind: () => false, uniq: a => [...new Set(a)], store: {}, Release: { booksStamped: () => true }, Hidden: { COL: "bookings", isOn: () => true, check: async () => true, join: (a, d, id) => ({ id }) },
+        const c = vm.createContext({ console, Promise, Map, Set, Date, setTimeout, clearTimeout, requestRender() {}, PUBLISH_FROM: "2027-01", canSeeAll: () => true, seesHidden: () => true, memberBlind: () => false, uniq: a => [...new Set(a)], store: {}, Release: { booksStamped: () => true }, Hidden: { COL: "bookings", isOn: () => true, check: async () => true, join: (a, d, id) => ({ id }) },
             Bundles: { watchAvailMonth: (s, m, o, cb, er) => { cbs[0] = cb; cbs[2] = er; return () => {}; }, watchCopy: (s, o, cb) => { cbs[1] = cb; return () => {}; } } });
         vm.runInContext(i < 0 ? "" : av.slice(i, j) + "\nthis.watch = watchBookMonth; this.busy = bookChecking; this.wait = booksChecked;", c);
         const has = !!c.watch, before = has && !c.busy("2027-02"), stop = has && c.watch("2027-02", r => out.push(c.busy("2027-02")), () => {}); await tick(5);
@@ -46,7 +46,7 @@ const load = () => { const c = vm.createContext({ console: { log() {}, warn() {}
     }
     {   // the database's own list for this is not made yet: the plain question instead. Its answer can equal this device's memory, so it must ask to be told
         const av = require("fs").readFileSync(require("path").join(__dirname, "../public/js/availability.js"), "utf8"), i = av.indexOf("const bookChecks"), j = av.indexOf("// ---------- New-booking notices"), cb = {};
-        const c = vm.createContext({ console, Promise, Map, Set, Date, setTimeout, PUBLISH_FROM: "2027-01", canSeeAll: () => true, memberBlind: () => false, uniq: a => [...new Set(a)], Release: { booksStamped: () => true }, Hidden: { COL: "bookings", isOn: () => true, check: async () => true, join: (a, d, id) => ({ id }) },
+        const c = vm.createContext({ console, Promise, Map, Set, Date, setTimeout, clearTimeout, requestRender() {}, PUBLISH_FROM: "2027-01", canSeeAll: () => true, seesHidden: () => true, memberBlind: () => false, uniq: a => [...new Set(a)], Release: { booksStamped: () => true }, Hidden: { COL: "bookings", isOn: () => true, check: async () => true, join: (a, d, id) => ({ id }) },
             store: { watchCol: (col, q, f, er, sure) => { f([{ id: "a" }], true); if (sure) f([{ id: "a" }], false); return () => {}; } },      // as Firestore: an equal answer is only reported to who asked for it
             Bundles: { watchAvailMonth: (s, m, o, f) => { f([{ id: "a" }], true); return () => {}; }, watchCopy: (s, o, f, er) => { cb.er = er; return () => {}; } } });
         vm.runInContext(av.slice(i, j) + "\nthis.watch = watchBookMonth; this.busy = bookChecking;", c);

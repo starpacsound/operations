@@ -176,7 +176,7 @@ const today = () => localDate();
 const addDays = (n, from = new Date(nowMs())) => { return localDate(new Date(+new Date(from) + n * 86400000)); };
 const fmtDateTime = iso => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? esc(iso) : d.toLocaleString("en-GB", { timeZone: SG, day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }); };
 const fmtDate = iso => { if (!iso) return "—"; const d = new Date(isDay(iso) ? dayMs(iso) : iso); return isNaN(d) ? esc(iso) : d.toLocaleDateString("en-GB", { timeZone: isDay(iso) ? "UTC" : SG, weekday: "short", day: "2-digit", month: "short", year: "numeric" }); };
-const daysSince = iso => iso ? Math.floor((Date.now() - new Date(iso).getTime()) / 86400000) : 0;
+const daysSince = iso => iso ? Math.floor((nowMs() - new Date(iso).getTime()) / 86400000) : 0;      // R20: the corrected clock, as the saves use
 const daysBetween = (a, b) => Math.round((dayMs(b) - dayMs(a)) / 86400000);
 const groupKeyOf = it => `${it.category || "Unassigned"} - ${it.brand || "Generic"} - ${it.model || "Unknown Model"}`;
 const assetLabel = a => dv(a.internalAssetNo) || `${dv(a.brand)} ${dv(a.model)}`.trim() || "Unnamed asset";
@@ -252,8 +252,10 @@ function importRoom() {
 }
 function importUsed(n) {
     if (store.mode !== "cloud") return;
-    try { localStorage.setItem(IMPORT_DAY_KEY, JSON.stringify({ until: quotaResetTime().toISOString(), n: IMPORT_DAY - importRoom() + n })); } catch (e) { /* storage blocked */ }
+    try { localStorage.setItem(IMPORT_DAY_KEY, JSON.stringify({ until: quotaResetTime().toISOString(), n: IMPORT_DAY - importRoom() + importCost(n) })); } catch (e) { /* storage blocked */ }
 }
+// Everyone but an Admin saves stock 4 at a time (the rules look each one up), with 2 more saves for the copies: 1.5 saves for each asset.
+const importCost = n => isAdmin() ? n : Math.ceil(n * 1.5);
 // the allowance is one for the whole team, kept in the record work/imports, and taken before the save starts, so two people importing at
 // once share it and an import that stops part-way still counts. Older rules don't know that record: then it is counted per device, as before.
 const IMPORT_TAKEN = "Someone else is importing too, and together it would be too much for today. Nothing was saved. Try again to see how many can still go in.";
@@ -267,13 +269,14 @@ async function importTeam(change) {           // change(used today) => the new n
         return now;
     } catch (err) { if (err && err.code === "permission-denied") return null; throw err; }
 }
-const importTake = n => store.mode !== "cloud" ? null : importTeam(used => { if (used + n > IMPORT_DAY) throw new Error(IMPORT_TAKEN); return used + n; });
-const importGiveBack = n => { if (store.mode === "cloud" && n > 0) importTeam(used => used - n).catch(() => { /* counted too high until tomorrow */ }); };
+const importTake = n => store.mode !== "cloud" ? null : importTeam(used => { if (used + importCost(n) > IMPORT_DAY) throw new Error(IMPORT_TAKEN); return used + importCost(n); });
+const importGiveBack = n => { if (store.mode === "cloud" && n > 0) importTeam(used => used - importCost(n)).catch(() => { /* counted too high until tomorrow */ }); };
 // Ask before a part import. Answers how many to save now (0 = none).
 async function importShare(total) {
     let room = importRoom();
     if (store.mode === "cloud") { const used = await importTeam(x => x); if (used !== null) room = Math.min(room, Math.max(0, IMPORT_DAY - used)); }
-    if (total <= room) return total;
+    if (importCost(total) <= room) return total;
+    room = isAdmin() ? room : Math.floor(room / 1.5);        // from saves to assets
     if (room < 100) { toast(`Today's room for imports is used up (${IMPORT_DAY.toLocaleString()} assets a day, so everyone else can keep working). Import the same rows again after ${quotaResetText()}.`, "err", Infinity); return 0; }
     return await uiConfirm({ title: "This import takes more than one day", confirmText: `Import ${room.toLocaleString()} now`,
         message: `The free plan has 20,000 saves a day for everyone together. To leave room for normal work, ${room.toLocaleString()} of these ${total.toLocaleString()} assets are saved now.\n\nAfter ${quotaResetText()}, run the same import again. It goes on where it stopped, without duplicates.` }) ? room : 0;
@@ -329,7 +332,7 @@ function plainError(err) {
         "auth/wrong-password": "Invalid email or password.",
         "auth/user-not-found": "Invalid email or password.",
         "auth/email-already-in-use": "That email already has an account. Try signing in.",
-        "auth/weak-password": "Password must be at least 6 characters.",
+        "auth/weak-password": "Password must be at least 8 characters.",   // R18: the app asks for 8 before it gets here (PW_MIN)
         "auth/invalid-email": "That email address doesn't look right.",
         "auth/too-many-requests": "Too many attempts. Wait a moment and try again.",
         "auth/configuration-not-found": "Sign-in isn't set up yet: in the Firebase console open Authentication → Get started, then enable Email/Password.",
@@ -473,6 +476,8 @@ function watchTyping(box) {
         const el = e.target;
         if (e.isTrusted && el.matches && el.matches("input, textarea, select") && el.type !== "search" && !/search|find/i.test((el.id || "") + (el.placeholder || ""))) box.dataset.typed = "1";
     }));
+    // R15: a value picked from a list (combo.js dispatches untrusted events) counts as typed too
+    box.addEventListener("combo:pick", e => { if (e.target && e.target.type !== "search") box.dataset.typed = "1"; });
 }
 const formTyped = box => !!(box && box.dataset.typed && box.querySelector("form"));
 let leaveAsking = false;
@@ -574,8 +579,10 @@ async function fixDamagedLines(col, r) {
         toast("Saved");
     } catch (er) { toast(friendlyError(er), "err"); }
 }
+let dlgLeave = null;      // R22: the question on screen; a new one answers the old one "no" first, so no caller waits for ever
 function uiConfirm(opts) {
     return new Promise(resolve => {
+        if (dlgLeave) dlgLeave(false);
         const host = $("dialog-host");
         const inp = opts.input;
         host.innerHTML = `<div class="modal-backdrop dialog-layer"><div class="modal sm" role="alertdialog" aria-modal="true">
@@ -592,7 +599,8 @@ function uiConfirm(opts) {
                     <button type="submit" class="btn ${opts.danger ? "btn-danger-solid" : "btn-primary"}" id="dlg-ok">${esc(opts.confirmText || "Confirm")}</button>
                 </div>
             </form></div></div>`;
-        const done = v => { host.innerHTML = ""; document.removeEventListener("keydown", onKey, true); resolve(v); };
+        const done = v => { if (dlgLeave === done) dlgLeave = null; host.innerHTML = ""; document.removeEventListener("keydown", onKey, true); resolve(v); };
+        dlgLeave = done;
         const onKey = e => { if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(false); } };
         document.addEventListener("keydown", onKey, true);
         $("dlg-cancel").addEventListener("click", () => done(false));
@@ -700,8 +708,13 @@ async function commitOps(ops, opts) {
             if (r === true) throw new Error("Your first try was saved after all, as you typed it then. Close this and look at it, then make your change there.");
             if (r === null) throw new Error("It can't be told if your first try was saved, because someone changed the same record since. Look at it first. If yours is missing, press the button again and it is saved now.");
         }
-        try { return await sendOps(ops, opts); }
-        catch (err) {
+        try {
+            const out = await sendOps(ops, opts), here = new Set(ops.map(o => `${o.col}/${o.id}`));
+            // The same record was saved again since: an earlier try without an answer says nothing any more (Publish, Hide, Publish: the last one is a new save).
+            // (One that made or removed a record can still be looked up by that record: it is kept, or the same report typed again would be doubled.)
+            unsureSaves.forEach((u, k) => { if (!u.probes.some(p => p.made || p.gone) && u.probes.some(p => here.has(`${p.col}/${p.id}`))) unsureSaves.delete(k); });
+            return out;
+        } catch (err) {
             if (err && err.unsure && !err.partial && err.unsure.of === 1) { err.unsure.key = key; if (key) unsureSaves.set(key, err.unsure); if (form) form._unsure = err.unsure; }
             throw err;
         }
@@ -796,7 +809,7 @@ const meta = () => ({ updatedAt: nowIso(), updatedBy: myEmail() });
 
 // v7.3 (B6): saved only while the stored asset still holds, in the fields being changed, what this person was looking at (seen =
 // the asset as it was when they opened it). If someone changed the same field meanwhile, they are asked. No extra reads.
-async function updateAsset(id, patch, note, seen, force) {
+async function updateAsset(id, patch, note, seen, force, guard) {
     const it = assetById(id);
     if (!it) return false;
     const blocked = Object.keys(patch).filter(k => !canEditCell(it, k));
@@ -813,8 +826,10 @@ async function updateAsset(id, patch, note, seen, force) {
     try {
         await commitOps([
             { op: "update", col: "inventory", id, data: { ...clean, ...meta() }, make: cur => {
+                if (guard) guard(cur);          // (throws: nothing is saved)
                 const c = force ? [] : clash(cur);
                 if (c.length) { theirs = { cur, c }; throw Object.assign(new Error("Changed by someone else."), { code: "changed-meanwhile" }); }
+                if (typeof qtyFits === "function") qtyFits(cur, clean.qty);
                 return { ...clean, ...meta() };
             } },
             makeLog(classifyChange(changes), it, changes, note)
@@ -826,7 +841,7 @@ async function updateAsset(id, patch, note, seen, force) {
             const show = v => dv(v).trim() || "(blank)";
             const ok = await uiConfirm({ title: `${assetLabel(it)} was changed by someone else`, confirmText: "Save mine", cancelText: "Keep theirs",
                 message: `${theirs.c.map(k => `${FIELD_LABEL[k] || k}: they saved ${show(theirs.cur[k])}, you entered ${show(clean[k])}`).join("\n")}\n\nNothing is saved yet.` });
-            if (ok) return updateAsset(id, patch, note, seen, true);
+            if (ok) return updateAsset(id, patch, note, seen, true, guard);
             requestRender(true);
             return false;
         }

@@ -18,7 +18,7 @@ function hiddenPaperwork(it) {
     if (!it || isGeneral(it)) return "";      // a bulk line's condition isn't moved by its tickets or loans
     const step = String(it.wfStep || "");
     if (!seesAllTickets() && !openTicketFor(it.id) && (it.faultStatus || (it.condition === "On Repair" && it.wfCol === "maintenance" && step.startsWith("repairing:")))) return "ticket";
-    if (!seesAllLoans() && !openLoanFor(it.id) && it.condition === "On Loan" && it.wfCol === "loans" && /^(approved|lent):/.test(step)) return "loan";
+    if (!seesAllLoans() && !openLoanFor(it.id) && it.condition === "On Loan" && (it.wfCol === "maintenance" || (it.wfCol === "loans" && /^(approved|lent):/.test(step)))) return "loan";   // (a repair or a rejected report put it back On Loan)
     return "";
 }
 const hiddenPaperworkText = (it, kind) => kind === "loan"
@@ -271,7 +271,7 @@ function renderCatalogue() {
     const firsts = place && new Map(Object.keys(groups).map(g => [g, groups[g].reduce((m, x) => placeCompare(x, m, place, placeDir) < 0 ? x : m)]));
     const keys = Object.keys(groups).sort((a, b) => {
         if (sortVal.startsWith("brand")) {
-            const cmp = sortCollator.compare((groups[a][0].brand || "").trim(), (groups[b][0].brand || "").trim());
+            const cmp = sortCollator.compare(String(groups[a][0].brand || "").trim(), String(groups[b][0].brand || "").trim());
             if (cmp !== 0) return sortVal.endsWith("_desc") ? -cmp : cmp;
         }
         if (place) {
@@ -428,6 +428,11 @@ function qtyProblem(it, v) {
     if (it && n < tiedUnits(it) && loanedUnits(it)) return `${plural(loanedUnits(it), "piece")} of this item ${loanedUnits(it) === 1 ? "is" : "are"} on loan${faultyUnits(it) ? ` and ${faultyUnits(it)} faulty` : ""}, so the quantity can't be less than ${tiedUnits(it)}. The quantity counts every piece, also those on loan.`;
     if (it && n < faultyUnits(it)) return `${plural(faultyUnits(it), "piece")} of this item ${faultyUnits(it) === 1 ? "is" : "are"} counted as faulty, so the quantity can't be less than that. Close the repair in Maintenance first.`;
     return "";
+}
+// The same look on the asset as stored when the save lands: pieces may have been lent or reported since this screen was drawn.
+function qtyFits(cur, v) {
+    const bad = v === undefined || !isGeneral(cur) ? "" : qtyProblem(cur, v);
+    if (bad) throw new Error(`${assetLabel(cur)}: ${bad} Nothing was saved.`);
 }
 async function changeQty(inp, v) {
     const it = assetById(inp.dataset.id);
@@ -791,6 +796,8 @@ function openAddGeneralModal() {
     });
 }
 
+// What a delete goes by: changed, lent or reported since it was shown = another text.
+const asSeen = a => JSON.stringify(["updatedAt", "wfStep", "condition", "qty", "loanQty", "faultyQty", "faultStatus"].map(k => dv(a[k])));
 async function deleteAsset(id) {
     if (!can("catalogue", "delete")) return;
     const it = assetById(id);
@@ -803,9 +810,15 @@ async function deleteAsset(id) {
     const ok = await uiConfirm({ title: `Delete ${assetLabel(it)}?`, danger: true, confirmText: "Delete asset",
         message: `${it.brand} ${it.model}${isGeneral(it) ? ` · ${it.qty} pcs` : ` · S/N ${dv(it.serialNo) || "-"}`}\n\nThis can't be undone. The Sheets backup keeps a copy marked as deleted.` });
     if (!ok) return;
+    // the window may have been open for a while: lent, reported or changed meanwhile = not deleted (looked at on the stored asset, 1 read)
+    const late = openPaperwork([assetById(id) || it]), was = asSeen(it);
+    if (late.length) return toast(`Not deleted. ${late[0]}.`, "err", 8000);
     try {
         await commitOps([
-            { op: "delete", col: "inventory", id },
+            { op: "delete", col: "inventory", id, data: {}, make: cur => {
+                if (asSeen(cur) !== was) throw new Error(`${assetLabel(cur)} was changed by someone else a moment ago. Nothing was deleted; look at it again first.`);
+                return true;
+            } },
             makeLog("Asset deleted", it, [], `${it.category} · ${it.brand} ${it.model}${isGeneral(it) ? ` · ${it.qty} pcs` : ` · S/N ${dv(it.serialNo) || "-"}`}`)
         ]);
         toast("Asset deleted");
@@ -913,7 +926,8 @@ function csvRowsToItems(rows) {
     const header = rows[0].map(h => /\d/.test(String(h)) ? null : (HEADER_ALIASES[String(h).toLowerCase().replace(/[^a-z]/g, "")] || null));   // v6.2: helper columns like "Software 1" / "IP 2" are never read; the grey joined columns are
     // No header we know: the built-in column order, but only as far as the rows go, so an old 15 or 17 column file
     // doesn't count as having (blank) Designation, Drawer, Software or IP columns.
-    const fields = header.filter(Boolean).length >= 3 ? header : CSV_FIELDS.slice(0, rows.reduce((n, r) => Math.max(n, r.length), 0));
+    const guessed = header.filter(Boolean).length < 3;
+    const fields = !guessed ? header : CSV_FIELDS.slice(0, rows.reduce((n, r) => Math.max(n, r.length), 0));
     const cols = new Set(fields.filter(Boolean));       // v6.4: the columns this file has (a repeat import updates only these)
     const items = [];
     let skipped = 0, fixedCondition = 0;
@@ -938,7 +952,7 @@ function csvRowsToItems(rows) {
         });
         importNote.set(items[items.length - 1], { id: String(rec.assetId || "").trim(), line: at + 2, qty: String(rec.qty || "").trim(), condBlank: !rec.condition });
     });
-    return { items, skipped, fixedCondition, cols };
+    return { items, skipped, fixedCondition, cols, guessed, fields };
 }
 
 // v6.4: what is still open on these assets, in plain words with the page that closes it. Loans, tickets and check
@@ -1088,8 +1102,12 @@ async function parseCSVAndImport() {
         try { text = await file.text(); } catch (err) { return importErr("Couldn't read that file."); }
         const rows = parseCSV(text);
         if (rows.length < 2) return importErr("The CSV is empty or has no data rows.");
-        const { items, skipped, fixedCondition, cols } = csvRowsToItems(rows);
+        const { items, skipped, fixedCondition, cols, guessed, fields } = csvRowsToItems(rows);
         if (!items.length) return importErr("No valid rows found (each row needs at least a brand or model).");
+        // no headings we know: the columns are only guessed by their place, so the person looks at a row first
+        if (guessed && !(await uiConfirm({ title: "The column headings were not recognised", confirmText: "It is right, go on", cancelText: "Cancel",
+            message: `The first row (${rows[0].filter(Boolean).slice(0, 4).join(", ").slice(0, 80)}) is left out as headings, and the columns are taken in the app's own order. The next row would become:\n`
+                + `${fields.map((f, i) => [f, String(rows[1][i] || "").trim()]).filter(([, v]) => v).slice(0, 10).map(([f, v]) => `• ${CSV_HEADERS[CSV_FIELDS.indexOf(f)] || f}: ${v.slice(0, 60)}`).join("\n")}\n\nIf that is wrong, cancel and use the headings of an exported file.` }))) return;
         if (items.some(isGeneral) && !can("catalogue", "addGeneral")) return importErr("This file has general (bulk) rows, and you can't add general assets.");
         if (!isAdmin() && pList("editCats").length) {
             const bad = items.filter(i => !pList("editCats").includes(i.category));
@@ -1144,6 +1162,7 @@ async function parseCSVAndImport() {
         // Software / IP dates: set when the value is set or really changes (as the asset form and the Sheet import do).
         const stamp = meta();
         let newer = 0;
+        const tight = new Set();
         const dates = d => ({ ...d, ...(d.software ? { softwareAt: stamp.updatedAt } : {}), ...(d.ips ? { ipsAt: stamp.updatedAt } : {}) });
         const ops = [...plan.add.map(([id, r]) => ({ op: "set", col: "inventory", id, data: { ...dates(r), ...stamp } })),
             ...plan.change.map(([id, patch]) => {
@@ -1152,12 +1171,12 @@ async function parseCSVAndImport() {
                 return { op: "update", col: "inventory", id, data: full(patch), make: cur => {
                     const p = Object.fromEntries(Object.entries(patch).filter(([k]) => dv(cur[k]).trim() === dv(was[k]).trim()));
                     newer += Object.keys(patch).length - Object.keys(p).length;
+                    if (p.qty !== undefined && isGeneral(cur) && qtyProblem(cur, p.qty)) { delete p.qty; tight.add(id); }       // fewer than are lent or faulty by now
                     return Object.keys(p).length ? full(p) : null;
                 } };
             })];
         // an asset someone changed, lent or reported after this list was shown is not deleted unseen (looked at inside the save: 1 read each)
         const kept = new Set();       // left alone: changed since the check
-        const asSeen = a => JSON.stringify(["updatedAt", "wfStep", "condition", "qty", "loanQty", "faultyQty", "faultStatus"].map(k => dv(a[k])));
         gone.forEach(it => { const was = asSeen(it); ops.push({ op: "delete", col: "inventory", id: it.id, data: {}, make: cur => asSeen(cur) === was || !kept.add(it.id) }); });
         const all = ops.length, share = await importShare(all);
         if (!share) return;
@@ -1181,6 +1200,7 @@ async function parseCSVAndImport() {
         if (skipped) msg += `, skipped ${skipped} blank`;
         if (spared) msg += `, ${plural(spared, "asset")} not removed because someone changed ${spared === 1 ? "it" : "them"} meanwhile (import the file again to look at ${spared === 1 ? "it" : "them"})`;
         if (newer) msg += `, ${plural(newer, "value")} left because someone changed ${newer === 1 ? "it" : "them"} meanwhile`;
+        if (tight.size) msg += `, ${plural(tight.size, "quantity")} left because more pieces are on loan or faulty by now than the file says there are`;
         if (fixedCondition) msg += `, ${fixedCondition} unknown condition(s) set to To Check`;
         toast(msg);
         bigImportToast(big, total);

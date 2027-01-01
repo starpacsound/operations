@@ -146,7 +146,7 @@ const PERM_MODULES = [
         { key: "colours", label: "Change the roster and Crew Schedule Sheet colours", srv: true },
         { key: "crewRoles", label: "Edit the crew role list", srv: true },
         { key: "idle", label: "Change the auto sign-out time", srv: true },
-        { key: "importSource", label: "Change which Google Sheet assets are imported from", srv: true, hint: "Not the script's address" },
+        { key: "importSource", label: "Change which Google Sheet assets are imported from", srv: true, hint: "⚠ Not the script's address. They can have the import script read any Sheet its owner can open that has an Assets tab" },
         { key: "fullBackup", label: "Run a Full backup", srv: true, hint: "Checked by the backup script" },
         { key: "reads", label: "See the database reads panel" }
     ] }

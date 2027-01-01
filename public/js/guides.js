@@ -164,7 +164,9 @@ async function gdPrefetch(manual) {
         for (let i = 0; i < todo.length; i++) {
             if (gen !== gd.gen || !navigator.onLine) break;
             gd.prefetch = `Saving guides to this device… ${i + 1} of ${todo.length}`; gdPaint();
-            try { await gdBytes(todo[i]); if (gd.noRoom) { failed = todo.length - i; break; } } catch (e) { failed++; if (manual) toast(`Couldn't save "${todo[i].name}": ${e.message}`, "err"); }
+            try { await gdBytes(todo[i]); if (gd.noRoom) { failed = todo.length - i; break; } } catch (e) {
+                if (/^Too many requests/.test(e.message)) { failed = todo.length - i; if (manual) toast(`The rest are saved later. ${e.message}`, "err"); break; }      // asking on only uses them up
+                failed++; if (manual) toast(`Couldn't save "${todo[i].name}": ${e.message}`, "err"); }
         }
     } finally { gdPrefetching = false; if (gen === gd.gen) { gd.prefetch = ""; gdPaint(); if (gd.noRoom) toast("This device has no room to keep the guides. They still open when you are online.", "err"); else if (manual && !failed) toast("Guides saved on this device"); else if (manual) toast(`${failed} of ${todo.length} guides could not be saved`, "err"); } }
 }
@@ -462,6 +464,8 @@ function renderGuidesManage() {
     if (!$("view-guidesmanage") || !gdCanManage()) return;
     document.querySelectorAll("#view-guidesmanage .gd-admin-only").forEach(b => b.classList.toggle("hidden", !isAdmin()));
     if ($("gdm-url") && document.activeElement !== $("gdm-url")) $("gdm-url").value = gdUrl();
+    // the database lets only the Primary Admin change the script's address
+    if ($("gdm-url")) { const u = $("gdm-url"); u.disabled = u.nextElementSibling.disabled = !isPrimary(); u.title = isPrimary() ? "" : "Only the Primary Admin can change this."; }
     const body = $("gdm-body");
     if (!gdOn()) { $("gdm-health").innerHTML = ""; body.innerHTML = `<div class="empty-state">Paste the Guides script address above and press Save to begin.</div>`; return; }
     if (!gd.chk && !gd.mgrLoading && !gd.mgrErr) gdMgrLoad();
@@ -570,12 +574,19 @@ function gdVisEditor(kind, id) {
         onMount(root) {
             const sync = () => { const m = (root.querySelector("[name=gdv-mode]:checked") || {}).value; $("gdv-roles").hidden = m !== "roles"; $("gdv-people").hidden = m !== "people" && m !== "except"; };
             root.addEventListener("change", sync); sync();
-            if (!people.length) setTimeout(() => { if ($("gdv-people") && document.body.contains(root)) gdVisEditor(kind, id); }, 1500);
+            // R21: redraw only once, when the staff list has arrived and nothing was picked yet (a redraw wipes the picks, and each
+            // redraw used to start another one while the list stayed empty)
+            if (!people.length) setTimeout(() => {
+                if (!$("gdv-people") || !document.body.contains(root) || !gdPeople().length) return;
+                if (root.querySelector("[data-person]:checked, [data-role]:checked")) return;
+                gdVisEditor(kind, id);
+            }, 1500);
             $("gdv-whobtn").onclick = async () => {
                 const box = $("gdv-who"); box.textContent = "Checking…";
                 try {
                     const ppl = gdPeople();
-                    const ed = u => u.role === "Admin" || (u.role === "Co-Admin" && !!(u.perm && u.perm.guides && u.perm.guides.manage));
+                    // R45: the same test as manageOk_ in apps-script/guides/Code.gs, so a Member with Manage guides is listed as able to see
+                    const ed = u => u.role === "Admin" || ((u.role === "Co-Admin" || (u.role === "Member" && u.permV >= 2)) && !!(u.perm && u.perm.guides && u.perm.guides.manage === true));
                     const r = await gdCall("who", { kind, id, people: ppl.map(u => ({ id: u.id, ed: ed(u) })) });
                     const nm = u => esc(u.displayName || u.email || u.id);
                     const yes = ppl.filter(u => r.can[u.id]), no = ppl.filter(u => !r.can[u.id]);
@@ -607,7 +618,7 @@ async function gdMgrRefresh() {
 }
 // Settings of folders and guides that are gone stay until an Admin says so: a folder may only look empty for a moment.
 async function gdForget() {
-    if (!isAdmin() || !confirm("Remove the kept settings? If one of those folders or guides comes back, it starts as “Not shared yet”.")) return;
+    if (!isAdmin() || !await uiConfirm({ title: "Remove the kept settings?", message: "If one of those folders or guides comes back, it starts as “Not shared yet”.", confirmText: "Remove", danger: true })) return;
     try { gd.chk = await gdCall("forget"); toast("Removed"); } catch (e) { toast(e.message, "err"); }
     gdPaint();
 }
